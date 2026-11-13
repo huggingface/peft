@@ -225,6 +225,23 @@ class DoraLinearVariant(LoraVariant):
         return new_weight
 
     @staticmethod
+    def get_additive_delta(module: Linear, active_adapter: str) -> torch.Tensor:
+        # Merging DoRA scales the base weight and the LoRA delta by the magnitude factor, so W' - W is not just
+        # get_delta_weight. Mirror the computation used by merge_safe/merge_unsafe here.
+        adapter_dtype = module.lora_A[active_adapter].weight.dtype
+        delta_weight = module.get_delta_weight(active_adapter)
+        with module._unmerged_base_weight() as base_weight:
+            weight_norm = (
+                module.lora_magnitude_vector[active_adapter]
+                .get_weight_norm(base_weight, transpose(delta_weight, module.fan_in_fan_out), scaling=1)
+                .detach()
+            )
+            dora_factor = module.lora_magnitude_vector[active_adapter].weight / weight_norm
+            dora_factor = transpose(dora_factor.view(-1, 1), module.fan_in_fan_out)
+            merged_weight = dora_factor * (base_weight + delta_weight)
+        return (merged_weight - base_weight).to(adapter_dtype)
+
+    @staticmethod
     def forward(
         module: Linear,
         active_adapter: str,

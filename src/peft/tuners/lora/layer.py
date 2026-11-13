@@ -71,6 +71,15 @@ class LoraVariant:
         return True
 
     @staticmethod
+    def get_additive_delta(module: LoraLayer, adapter_name: str) -> torch.Tensor:
+        """Return `W' - W`, i.e. the difference between the merged and the base weight, for this variant.
+
+        The default is correct for variants whose merge is just the base weight plus `get_delta_weight`. Variants with a
+        different merge, e.g. DoRA, must override this.
+        """
+        return module.get_delta_weight(adapter_name)
+
+    @staticmethod
     def init(module: LoraLayer, adapter_name: str) -> None:
         """Initialization code for the LoRA variant, it's called within `update_layer`"""
         raise NotImplementedError
@@ -1224,6 +1233,9 @@ class Linear(nn.Module, LoraLayer):
         return True
 
     def _get_additive_delta(self, adapter_name: str = "default") -> torch.Tensor:
+        variant = self.lora_variant.get(adapter_name)
+        if variant is not None:
+            return variant.get_additive_delta(self, adapter_name)
         return self.get_delta_weight(adapter_name)
 
     def __repr__(self) -> str:

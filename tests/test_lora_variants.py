@@ -221,6 +221,34 @@ class TestLoraVariants:
 
         assert torch.allclose(base_layer.weight, original_weight, atol=1e-4, rtol=1e-4)
 
+    @pytest.mark.parametrize("fan_in_fan_out", [False, True])
+    def test_dora_get_additive_delta_matches_merge_after_magnitude_moves(self, fan_in_fan_out):
+        # Regression test: DoRA's merged weight scales both the base weight and the LoRA delta by the magnitude
+        # factor, so W' - W is only equal to get_delta_weight while the magnitude is still at its initial value.
+        # Perturb the magnitude to emulate a trained adapter and check the contract of get_additive_delta.
+        if fan_in_fan_out:
+            model = ModelWithConv1D(out_features=4, in_features=4)
+            config = LoraConfig(target_modules=["c"], use_dora=True, fan_in_fan_out=True)
+            layer_name = "c"
+        else:
+            model = nn.Sequential(nn.Linear(4, 4))
+            config = LoraConfig(target_modules=["0"], use_dora=True)
+            layer_name = "0"
+
+        peft_model = get_peft_model(model, config)
+        layer = peft_model.base_model.model.get_submodule(layer_name)
+        with torch.no_grad():
+            layer.lora_magnitude_vector["default"].weight.add_(0.5)
+
+        weight_before = layer.get_base_layer().weight.detach().clone()
+        delta = layer.get_additive_delta("default").clone()
+
+        peft_model.merge_adapter()
+        weight_after = layer.get_base_layer().weight.detach().clone()
+        peft_model.unmerge_adapter()
+
+        assert torch.allclose(delta, weight_after - weight_before, atol=1e-4, rtol=1e-4)
+
     def test_kasa_params_have_gradients(self):
         """Ensure that the lora_diag parameter added by the KaSA variant participates in the output computation."""
         layer_names = ["linear1", "linear2"]
