@@ -27,7 +27,7 @@ The abstract from the paper is:
 
 ## Usage
 
-For the task of sequence classification, one can initialize the LN Tuning config as follows:
+For the task of sequence classification, one can initialize the LN Tuning config as follows. BERT has no entry in PEFT's LN Tuning target-module mapping, so `target_modules` must be set explicitly:
 
 ```py
 from transformers import AutoModelForSequenceClassification
@@ -39,6 +39,7 @@ model = AutoModelForSequenceClassification.from_pretrained(
 )
 peft_config = LNTuningConfig(
     task_type=TaskType.SEQ_CLS,
+    target_modules=["LayerNorm"],
 )
 model = get_peft_model(model, peft_config)
 model.print_trainable_parameters()
