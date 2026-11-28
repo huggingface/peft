@@ -53,14 +53,14 @@ config = LoraConfig(
     target_modules=["q_proj", "v_proj"],
     bayesian_lora_config=BayesianLoraConfig(),
 )
-model = get_peft_model(base_model, config)
+peft_model = get_peft_model(base_model, config)
 ```
 
 During training, add the KL divergence to the task loss:
 
 ```py
 task_loss = ...  # standard loss returned by your model, averaged over the batch
-kl = model.base_model._get_bayesian_lora_loss()  # call once after each forward pass
+kl = peft_model.base_model._get_bayesian_lora_loss()  # call once after each forward pass
 loss = task_loss + kl_weight / steps_per_epoch * kl
 loss.backward()
 ```
@@ -75,14 +75,16 @@ For Monte Carlo prediction, use [`helpers.enable_probabilistic_sampling`]:
 ```py
 from peft.helpers import enable_probabilistic_sampling
 
-model.eval()
-with torch.no_grad(), enable_probabilistic_sampling(model):
-    probs = torch.stack([model(**batch).logits.softmax(-1) for _ in range(10)]).mean(0)
+peft_model.eval()
+with torch.no_grad(), enable_probabilistic_sampling(peft_model):
+    probs = torch.stack([peft_model(**batch).logits.softmax(-1) for _ in range(10)]).mean(0)
 ```
 
-Outside of the context manager, the model is deterministic again. Merged adapters are deterministic, so sampling requires unmerged adapters.
+Outside of the context manager, the model is deterministic again. Merged adapters are deterministic, so sampling requires unmerged adapters. If the model has several adapters, all adapters that support probabilistic sampling are sampled by default; pass `adapter_names` to restrict this to specific adapters.
 
 Bayesian-LoRA supports `nn.Linear` layers, including bitsandbytes 4-bit and 8-bit quantized layers. `add_weighted_adapter` is not supported.
+
+The regular LoRA weights `lora_A` and `lora_B` are not used by Bayesian-LoRA, as the factors are given by the inducing weights. They are still created, kept frozen and saved in the checkpoint, because other parts of PEFT rely on their presence. The checkpoint is therefore somewhat larger than strictly necessary.
 
 A complete working example is available at [`examples/bayesian_lora_finetuning`](https://github.com/huggingface/peft/tree/main/examples/bayesian_lora_finetuning). A benchmark on ARC-Easy and ARC-Challenge with Llama-2-7B, comparing Bayesian-LoRA with MonteCLoRA, is available [here](https://github.com/moulelin/Bayesian-LoRA/tree/main/peft_experiments).
 

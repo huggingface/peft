@@ -1622,9 +1622,11 @@ class BayesianLoraLinearVariant(LoraVariant):
             module.lora_bayesian_A = nn.ModuleDict()
             module.lora_bayesian_B = nn.ModuleDict()
         if not hasattr(module, "probabilistic_sampling"):
-            # in eval mode, the point estimate is used unless sampling is explicitly enabled; the flag is not specific
-            # to Bayesian-LoRA, see `LoraModel._enable_probabilistic_sampling`
-            module.probabilistic_sampling = False
+            # one flag per adapter; it is not specific to Bayesian-LoRA, see `LoraModel._enable_probabilistic_sampling`
+            module.probabilistic_sampling = {}
+            module.other_param_names = module.other_param_names + ("probabilistic_sampling",)
+        # in eval mode, the point estimate is used unless sampling is explicitly enabled
+        module.probabilistic_sampling[adapter_name] = False
 
         r = module.r[adapter_name]
         lora_A = module.lora_A[adapter_name]
@@ -1667,7 +1669,7 @@ class BayesianLoraLinearVariant(LoraVariant):
 
     @staticmethod
     def forward(module: Linear, active_adapter: str, x: torch.Tensor, result: torch.Tensor, **kwargs) -> torch.Tensor:
-        sample = module.training or module.probabilistic_sampling
+        sample = module.training or module.probabilistic_sampling[active_adapter]
         # one weight sample per forward pass, shared across the batch
         weight_A = module.lora_bayesian_A[active_adapter](sample=sample)
         weight_B = module.lora_bayesian_B[active_adapter](sample=sample)

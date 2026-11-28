@@ -74,7 +74,8 @@ class LoraVariant:
         """
         Whether the weights of this variant can be sampled at inference time (see
         `peft.helpers.enable_probabilistic_sampling`). A variant that supports this must sample its weights in
-        `forward` if `module.training` or `module.probabilistic_sampling` is `True`.
+        `forward` if `module.training` or `module.probabilistic_sampling[adapter_name]` is `True`, and register that
+        flag (default `False`) in `init`.
         """
         return False
 

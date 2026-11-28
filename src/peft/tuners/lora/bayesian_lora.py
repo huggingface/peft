@@ -140,6 +140,8 @@ class InducingWeight(nn.Module):
         if self.use_flow:
             self._init_flow(inducing_cols, config.flow_hidden_features)
 
+        # Sample of the last sampling forward pass, (u0, u, logdet). It hands the sample over from `forward` to
+        # `kl_divergence`, which needs it to estimate the KL divergence and discards it afterwards.
         self._kl_cache: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None
 
     # ------------------------------------------------------------------ flow
@@ -151,8 +153,9 @@ class InducingWeight(nn.Module):
                 is_output = j == _NUM_MADE_LAYERS - 1
                 mask = (out_degrees[:, None] > in_degrees) if is_output else (out_degrees[:, None] >= in_degrees)
                 linear = nn.Linear(len(in_degrees), len(out_degrees))
-                if j in (2, 4):
-                    # the second layer of each residual block starts close to zero, so that the block is close to
+                if 0 < j < _NUM_MADE_LAYERS - 1 and j % 2 == 0:
+                    # the second layer of each residual block (the residual blocks span the layers 1 to
+                    # _NUM_MADE_LAYERS - 2, two layers per block) starts close to zero, so that the block is close to
                     # identity
                     nn.init.uniform_(linear.weight, a=-1e-3, b=1e-3)
                     nn.init.uniform_(linear.bias, a=-1e-3, b=1e-3)

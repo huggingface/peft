@@ -59,6 +59,10 @@ A comparison with MonteCLoRA on Llama-2-7B (ARC-Easy and ARC-Challenge) is avail
 - Bayesian-LoRA supports `nn.Linear` layers, including bitsandbytes 4-bit and 8-bit quantized layers. `add_weighted_adapter` is not supported.
 - Merged adapters are deterministic, so Monte Carlo prediction requires unmerged adapters.
 
+## Acknowledgements
+
+This work was funded by the European Union's Horizon Europe programme under the Marie Skłodowska-Curie Doctoral Network RELAX (Grant Agreement No. 101072456).
+
 ## Citation
 
 ```bibtex

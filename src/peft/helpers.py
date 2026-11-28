@@ -225,7 +225,9 @@ def rescale_adapter_scale(model: nn.Module, multiplier: Union[float, int]) -> It
 
 
 @contextmanager
-def enable_probabilistic_sampling(model: nn.Module) -> Iterator[None]:
+def enable_probabilistic_sampling(
+    model: nn.Module, adapter_names: Optional[Union[str, list[str]]] = None
+) -> Iterator[None]:
     """
     Context manager that samples the weights of a probabilistic PEFT adapter in every forward pass, also in eval mode.
 
@@ -241,10 +243,15 @@ def enable_probabilistic_sampling(model: nn.Module) -> Iterator[None]:
     Args:
         model (`nn.Module`):
             The [`PeftModel`] (or the underlying tuner model) containing the probabilistic adapter.
+        adapter_names (`str` or `list[str]`, *optional*):
+            Name(s) of the adapter(s) whose weights should be sampled. If `None` (the default), all adapters that
+            support probabilistic sampling are sampled. Adapters that are not active do not affect the output.
 
     Raises:
         TypeError: If the PEFT method of the model does not support probabilistic sampling.
-        ValueError: If the model does not contain any adapter that supports probabilistic sampling.
+        ValueError:
+            If the model does not contain any adapter that supports probabilistic sampling, or if one of the given
+            adapters does not exist or does not support it.
 
     Example:
 
@@ -263,7 +270,7 @@ def enable_probabilistic_sampling(model: nn.Module) -> Iterator[None]:
             f"Probabilistic sampling is not supported for {type(tuner).__name__}. Currently, only LoRA with "
             "Bayesian-LoRA (`LoraConfig(bayesian_lora_config=...)`) is supported."
         )
-    with tuner._enable_probabilistic_sampling():
+    with tuner._enable_probabilistic_sampling(adapter_names=adapter_names):
         yield
 
 

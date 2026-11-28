@@ -1303,8 +1303,8 @@ class LoraModel(BaseTuner):
         the number of training batches per epoch:
 
         ```py
-        task_loss = model(**batch).loss
-        total_loss = task_loss + kl_weight / steps_per_epoch * model._get_bayesian_lora_loss()
+        task_loss = peft_model(**batch).loss
+        total_loss = task_loss + kl_weight / steps_per_epoch * peft_model.base_model._get_bayesian_lora_loss()
         ```
 
         Args:
@@ -1333,35 +1333,58 @@ class LoraModel(BaseTuner):
         return kl
 
     @contextmanager
-    def _enable_probabilistic_sampling(self):
+    def _enable_probabilistic_sampling(self, adapter_names: Optional[Union[str, list[str]]] = None):
         """
         Sample the weights of the probabilistic LoRA variants (currently Bayesian-LoRA) in every forward pass, also in
         eval mode. Use it through [`peft.helpers.enable_probabilistic_sampling`].
 
-        This sets the `probabilistic_sampling` flag of all LoRA layers with a variant whose
-        `supports_probabilistic_sampling()` returns `True`.
+        Sampling is enabled per adapter: each LoRA layer has a `probabilistic_sampling` dict with one flag for each
+        adapter whose variant returns `True` from `supports_probabilistic_sampling()`.
+
+        Args:
+            adapter_names (`str` or `list[str]`, *optional*):
+                Name(s) of the adapter(s) to sample. If `None` (the default), all adapters that support probabilistic
+                sampling are sampled.
         """
-        layers = [
-            module
-            for module in self.modules()
-            if isinstance(module, LoraLayer)
-            and any(variant.supports_probabilistic_sampling() for variant in module.lora_variant.values())
-        ]
-        if not layers:
+        if isinstance(adapter_names, str):
+            adapter_names = [adapter_names]
+
+        # (layer, adapter name) pairs that support probabilistic sampling
+        targets = []
+        for module in self.modules():
+            if not isinstance(module, LoraLayer):
+                continue
+            for adapter_name, variant in module.lora_variant.items():
+                if variant.supports_probabilistic_sampling() and (
+                    adapter_names is None or adapter_name in adapter_names
+                ):
+                    targets.append((module, adapter_name))
+
+        if adapter_names is not None:
+            unsupported = sorted(set(adapter_names) - {adapter_name for _, adapter_name in targets})
+            if unsupported:
+                raise ValueError(
+                    f"Adapter(s) {unsupported} do not exist or do not support probabilistic sampling. Currently, only "
+                    "Bayesian-LoRA (`LoraConfig(bayesian_lora_config=...)`) is supported."
+                )
+        if not targets:
             raise ValueError(
                 "No layers supporting probabilistic sampling found. Currently, only Bayesian-LoRA "
                 "(`LoraConfig(bayesian_lora_config=...)`) is supported."
             )
-        if any(layer.merged for layer in layers):
-            warnings.warn("Some probabilistic LoRA layers are merged; their output stays deterministic.")
-        previous = [layer.probabilistic_sampling for layer in layers]
-        for layer in layers:
-            layer.probabilistic_sampling = True
+        if any(adapter_name in layer.merged_adapters for layer, adapter_name in targets):
+            warnings.warn("Some probabilistic LoRA adapters are merged; their output stays deterministic.")
+
+        previous = [layer.probabilistic_sampling[adapter_name] for layer, adapter_name in targets]
+        for layer, adapter_name in targets:
+            layer.probabilistic_sampling[adapter_name] = True
         try:
             yield
         finally:
-            for layer, value in zip(layers, previous):
-                layer.probabilistic_sampling = value
+            for (layer, adapter_name), value in zip(targets, previous):
+                # the adapter could have been deleted in the meantime
+                if adapter_name in layer.probabilistic_sampling:
+                    layer.probabilistic_sampling[adapter_name] = value
 
     def _get_kasa_loss(self, adapter_names: Optional[Union[str, list[str]]] = None) -> torch.Tensor | float:
         """

@@ -9814,7 +9814,7 @@ class TestEnableProbabilisticSampling:
             with enable_probabilistic_sampling(model):
                 raise RuntimeError("boom")
         layers = [m for m in model.modules() if hasattr(m, "probabilistic_sampling")]
-        assert layers and not any(layer.probabilistic_sampling for layer in layers)
+        assert layers and not any(layer.probabilistic_sampling["default"] for layer in layers)
 
     def test_nested_context_keeps_sampling_enabled(self):
         model = self.get_model()
@@ -9847,6 +9847,52 @@ class TestEnableProbabilisticSampling:
             assert not torch.allclose(model(X), model(X))
             model.set_adapter("plain")
             assert torch.allclose(model(X), model(X))
+
+    def test_adapter_names_selects_adapters(self):
+        # with two probabilistic adapters, only the ones passed as adapter_names are sampled
+        model = self.get_model()
+        config = LoraConfig(
+            target_modules=["lin0"], init_lora_weights=False, bayesian_lora_config=BayesianLoraConfig()
+        )
+        model.add_adapter("other", config)
+        X = torch.randn(4, 10)
+        with torch.no_grad():
+            with enable_probabilistic_sampling(model, adapter_names="other"):
+                # the active adapter "default" was not selected
+                assert torch.allclose(model(X), model(X))
+                model.set_adapter("other")
+                assert not torch.allclose(model(X), model(X))
+            # without adapter_names, all probabilistic adapters are sampled
+            with enable_probabilistic_sampling(model):
+                assert not torch.allclose(model(X), model(X))
+                model.set_adapter("default")
+                assert not torch.allclose(model(X), model(X))
+            with enable_probabilistic_sampling(model, adapter_names=["default", "other"]):
+                assert not torch.allclose(model(X), model(X))
+        layers = [m for m in model.modules() if hasattr(m, "probabilistic_sampling")]
+        assert not any(value for layer in layers for value in layer.probabilistic_sampling.values())
+
+    def test_adapter_names_unsupported_raises(self):
+        model = self.get_model()
+        model.add_adapter("plain", LoraConfig(target_modules=["lin0"]))
+        for adapter_names in ("plain", ["default", "does-not-exist"]):
+            with pytest.raises(ValueError, match="do not exist or do not support probabilistic sampling"):
+                with enable_probabilistic_sampling(model, adapter_names=adapter_names):
+                    pass
+
+    def test_delete_adapter(self):
+        # the per-adapter flag is removed together with the adapter
+        model = self.get_model()
+        config = LoraConfig(
+            target_modules=["lin0"], init_lora_weights=False, bayesian_lora_config=BayesianLoraConfig()
+        )
+        model.add_adapter("other", config)
+        model.delete_adapter("other")
+        layers = [m for m in model.modules() if hasattr(m, "probabilistic_sampling")]
+        assert layers and all(list(layer.probabilistic_sampling) == ["default"] for layer in layers)
+        with pytest.raises(ValueError, match="do not exist or do not support probabilistic sampling"):
+            with enable_probabilistic_sampling(model, adapter_names="other"):
+                pass
 
     def test_non_lora_raises(self):
         model = get_peft_model(MLP(), IA3Config(target_modules=["lin0"], feedforward_modules=[]))

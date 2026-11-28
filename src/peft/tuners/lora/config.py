@@ -523,7 +523,7 @@ class BayesianLoraConfig:
 
     Usage:
         - In training mode, the factors are sampled in every forward pass, and the KL divergence returned by
-          `model._get_bayesian_lora_loss()` must be added to the loss (typically scaled by the inverse of the number
+          `peft_model.base_model._get_bayesian_lora_loss()` must be added to the loss (typically scaled by the inverse of the number
           of training batches per epoch).
         - In eval mode, a deterministic point estimate of the factors is used, so the adapter behaves like a regular
           LoRA adapter and can be merged.
@@ -550,13 +550,13 @@ class BayesianLoraConfig:
             Standard deviation of the prior over the adapter weights. It scales the adapter weights: with larger
             values, the adapter changes the output of the base model faster during training, similar to a larger
             learning rate; with smaller values, the adapter stays closer to the base model. The default lets the
-            adapter train at a similar pace to LoRA. The paper used 0.1 together with `sqrt_width_scaling=True` and
-            `init_lora_weights=False`; with the default zero initialization of B, these values keep the adapter nearly
-            frozen.
+            adapter train at a similar pace to LoRA. Note that the experiments of the paper used 0.1 together with
+            `sqrt_width_scaling=True` and a random initialization of both factors; with the default zero initialization
+            of B, these values keep the adapter nearly frozen, so they are not recommended here.
         sqrt_width_scaling (`bool`, defaults to `False`):
             Whether to divide `prior_sd` by the square root of the input dimension of each factor, as is common for
-            priors of Bayesian neural networks. If you enable this, increase `prior_sd` accordingly or use
-            `init_lora_weights=False`.
+            priors of Bayesian neural networks. If you enable this, increase `prior_sd` accordingly, as the effective
+            standard deviation becomes much smaller.
         max_lambda (`Optional[float]`, defaults to 0.03):
             Upper bound of lambda, the scale of the noise of the weights that is not explained by the inducing weights.
             Lambda is learned and starts at a small value. A larger bound allows for noisier weights, i.e. more
@@ -643,20 +643,34 @@ class BayesianLoraConfig:
             )
         if self.prior_sd <= 0:
             raise ValueError(f"`prior_sd` must be positive; got {self.prior_sd}.")
-        for name in ("max_lambda", "max_inducing_sd"):
-            value = getattr(self, name)
-            if value is not None and value <= 0:
-                raise ValueError(f"`{name}` must be positive or `None`; got {value}.")
+        if self.max_lambda is not None and self.max_lambda <= 0:
+            raise ValueError(f"`max_lambda` must be positive or `None`; got {self.max_lambda}.")
+        if self.max_inducing_sd is not None and self.max_inducing_sd <= 0:
+            raise ValueError(f"`max_inducing_sd` must be positive or `None`; got {self.max_inducing_sd}.")
+
         # the defaults of the arguments of the flow are `None`, so that setting them without the flow can be detected
-        for name, default in (("num_flow_layers", 1), ("flow_hidden_features", 16)):
-            value = getattr(self, name)
-            if not self.use_flow:
-                if value is not None:
-                    raise ValueError(f"`{name}` is only used by the flow, but `use_flow=False`; got `{name}={value}`.")
-            elif value is None:
-                setattr(self, name, default)
-            elif value <= 0:
-                raise ValueError(f"`{name}` must be a positive integer; got {value}.")
+        if not self.use_flow:
+            if self.num_flow_layers is not None:
+                raise ValueError(
+                    "`num_flow_layers` is only used by the flow, but `use_flow=False`; got "
+                    f"`num_flow_layers={self.num_flow_layers}`."
+                )
+            if self.flow_hidden_features is not None:
+                raise ValueError(
+                    "`flow_hidden_features` is only used by the flow, but `use_flow=False`; got "
+                    f"`flow_hidden_features={self.flow_hidden_features}`."
+                )
+        else:
+            if self.num_flow_layers is None:
+                self.num_flow_layers = 1
+            elif self.num_flow_layers <= 0:
+                raise ValueError(f"`num_flow_layers` must be a positive integer; got {self.num_flow_layers}.")
+            if self.flow_hidden_features is None:
+                self.flow_hidden_features = 16
+            elif self.flow_hidden_features <= 0:
+                raise ValueError(
+                    f"`flow_hidden_features` must be a positive integer; got {self.flow_hidden_features}."
+                )
 
 
 @dataclass
