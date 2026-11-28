@@ -51,7 +51,7 @@ from peft.utils import (
 )
 from peft.utils.integrations import TpInfo
 from peft.utils.merge_utils import dare_linear, dare_ties, magnitude_prune, task_arithmetic, ties
-from peft.utils.other import get_pattern_key
+from peft.utils.other import _copy_modules_to_save, get_pattern_key
 from peft.utils.save_and_load import _maybe_shard_state_dict_for_tp
 
 from .aqlm import dispatch_aqlm
@@ -856,6 +856,7 @@ class LoraModel(BaseTuner):
             svd_rank=svd_rank,
         )
 
+        modules_to_save = [name for adapter in adapters for name in self.peft_config[adapter].modules_to_save or []]
         # The scaling of each source adapter is already folded into the combined lora_A/lora_B weights below, so the
         # new adapter must have a scaling of exactly 1. With lora_alpha == r this only holds when use_rslora=False
         # (otherwise scaling would be r / sqrt(r) = sqrt(r)), so don't inherit use_rslora from adapters[0].
@@ -866,10 +867,12 @@ class LoraModel(BaseTuner):
             use_rslora=False,
             lora_bias=any(self.peft_config[adapter].lora_bias for adapter in adapters),
             target_modules=new_target_modules,
+            modules_to_save=list(dict.fromkeys(modules_to_save)) or None,
             alpha_pattern={},
             rank_pattern={},
         )
         self.inject_adapter(self.model, adapter_name)
+        _copy_modules_to_save(self.model, adapters, adapter_name)
 
         # Do we really need that?
         _freeze_adapter(self.model, adapter_name)

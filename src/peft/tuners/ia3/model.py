@@ -29,6 +29,7 @@ from peft.utils import (
     _freeze_adapter,
     _get_submodules,
 )
+from peft.utils.other import _copy_modules_to_save
 
 from .layer import Conv2d, Conv3d, IA3Layer, Linear
 
@@ -294,12 +295,15 @@ class IA3Model(BaseTuner):
             adapters=adapters,
         )
 
+        modules_to_save = [name for adapter in adapters for name in self.peft_config[adapter].modules_to_save or []]
         self.peft_config[adapter_name] = replace(
             self.peft_config[adapters[0]],
             target_modules=new_target_modules,
             feedforward_modules=new_feedforward_modules,
+            modules_to_save=list(dict.fromkeys(modules_to_save)) or None,
         )
         self.inject_adapter(self.model, adapter_name)
+        _copy_modules_to_save(self.model, adapters, adapter_name)
 
         # Do we really need that?
         _freeze_adapter(self.model, adapter_name)

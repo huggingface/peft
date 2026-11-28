@@ -4744,24 +4744,36 @@ class TestPeftCustomModel(PeftCommonTester):
         model.set_adapter("other")
         model(**inputs)
 
-    def test_multiple_adapters_mixed_modules_to_save_merging_adapters(self):
+    @pytest.mark.parametrize("config_cls", [IA3Config, LoraConfig])
+    @pytest.mark.parametrize("source_first", [True, False])
+    def test_multiple_adapters_mixed_modules_to_save_merging_adapters(self, config_cls, source_first):
         # See issue 1574
         # This test is similar to test_multiple_adapters_mixed_modules_to_save, but it also checks that merging adapter
         # weights works when one adapter has a modules_to_save and the other hasn't
-        config0 = LoraConfig(target_modules=["lin0"], modules_to_save=["lin1"])
-        config1 = LoraConfig(target_modules=["lin0"])
+        if config_cls == IA3Config:
+            config_cls = partial(config_cls, feedforward_modules=["lin0"])
+        config0 = config_cls(target_modules=["lin0"], modules_to_save=["lin1"])
+        config1 = config_cls(target_modules=["lin0"])
         model = MLP()
         model = get_peft_model(model, config0).to(self.torch_device)
         model.add_adapter("other", config1)
+        lin1 = model.base_model.model.lin1
+        # simulate training of the modules_to_save copy
+        with torch.no_grad():
+            lin1.modules_to_save["default"].weight.add_(1.0)
 
         # check that this does not raise
-        model.add_weighted_adapter(["default", "other"], weights=[1.0, 1.0], adapter_name="merged")
+        adapters = ["default", "other"] if source_first else ["other", "default"]
+        model.add_weighted_adapter(adapters, weights=[1.0, 1.0], adapter_name="merged")
 
         # since one of the adapters that was merged has a modules_to_save, that one should be used for the merged
         # adapter
-        assert "default" in model.base_model.model.lin1.modules_to_save
-        assert "other" not in model.base_model.model.lin1.modules_to_save
-        assert "merged" in model.base_model.model.lin1.modules_to_save
+        assert "default" in lin1.modules_to_save
+        assert "other" not in lin1.modules_to_save
+        assert "merged" in lin1.modules_to_save
+        assert torch.equal(lin1.modules_to_save["merged"].weight, lin1.modules_to_save["default"].weight)
+        assert lin1.modules_to_save["merged"].weight is not lin1.modules_to_save["default"].weight
+        assert model.peft_config["merged"].modules_to_save == ["lin1"]
 
         # check that using the merged adapter does not raise
         model.set_adapter("merged")

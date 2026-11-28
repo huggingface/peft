@@ -1127,6 +1127,16 @@ def _freeze_adapter(model: torch.nn.Module, adapter_name: str) -> None:
             p.requires_grad = False
 
 
+def _copy_modules_to_save(model: torch.nn.Module, adapters: list[str], adapter_name: str) -> None:
+    """Give the combined adapter `adapter_name` the trained modules_to_save copy of the adapter in `adapters` that has
+    one (`add_weighted_adapter` allows at most one per module)."""
+    for module in model.modules():
+        if isinstance(module, ModulesToSaveWrapper) and adapter_name in module.modules_to_save:
+            sources = [adapter for adapter in adapters if adapter in module.modules_to_save]
+            if sources:
+                module.modules_to_save[adapter_name].load_state_dict(module.modules_to_save[sources[0]].state_dict())
+
+
 def _set_trainable(
     model,
     adapter_name,
