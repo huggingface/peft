@@ -189,3 +189,8 @@ To use 🤗 PEFT in your publication, please cite it by using the following BibT
   year =         {2022}
 }
 ```
+
+
+## FAQ
+
+See the documentation for more information and examples.
