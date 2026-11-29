@@ -1,4 +1,4 @@
-# Copyright 2023-present the HuggingFace Inc. team.
+﻿# Copyright 2023-present the HuggingFace Inc. team.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -829,13 +829,24 @@ def load_peft_weights(
                     f"Please check that the file {WEIGHTS_NAME} or {SAFETENSORS_WEIGHTS_NAME} is present at {model_id}."
                 )
 
-    if use_safetensors:
-        if hasattr(torch.backends, "mps") and (device == torch.device("mps")):
-            adapters_weights = safe_load_file(filename, device="cpu")
-        else:
-            adapters_weights = safe_load_file(filename, device=device)
+    # Safetensors only supports a fixed list of device types; anything else
+    # (e.g. out-of-tree backends like torch-neuronx's "neuron") must be loaded
+    # to CPU and the weights will be moved to the adapter layers' device later
+    # by set_peft_model_state_dict. See: huggingface/peft#4242
+    SAFETENSORS_SUPPORTED_DEVICES = {"cpu", "cuda", "mps", "npu", "xpu", "xla", "mlu", "musa", "hpu"}
+    # `device` may be a string or a torch.device; coerce to the type string
+    if isinstance(device, torch.device):
+        device_type = device.type
+    elif isinstance(device, str):
+        device_type = device.split(":", 1)[0]
     else:
-        adapters_weights = torch.load(filename, map_location=torch.device(device), weights_only=True)
+        device_type = "cpu"
+    safetensors_device = device_type if device_type in SAFETENSORS_SUPPORTED_DEVICES else "cpu"
+
+    if use_safetensors:
+        adapters_weights = safe_load_file(filename, device=safetensors_device)
+    else:
+        adapters_weights = torch.load(filename, map_location=safetensors_device, weights_only=True)
 
     if not key_mapping:
         remapped_adapters_weights = adapters_weights
@@ -1054,3 +1065,4 @@ def set_base_model_state_dict(
 
     model.base_model.model.load_state_dict(peft_state_dict, strict=False)
     return _IncompatibleKeys(missing_keys=missing_keys, unexpected_keys=unexpected_keys)
+
