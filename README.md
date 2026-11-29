@@ -28,6 +28,8 @@ PEFT is integrated with Transformers for easy model training and inference, Diff
 
 Check the PEFT Adapters API Reference section for a list of supported PEFT methods, and read the [Adapters](https://huggingface.co/docs/peft/en/conceptual_guides/adapter), [Soft prompts](https://huggingface.co/docs/peft/en/conceptual_guides/prompting), and [IA3](https://huggingface.co/docs/peft/en/conceptual_guides/ia3) conceptual guides to learn more about how these methods work.
 
+[![Stars](https://img.shields.io/github/stars/huggingface/peft?style=social)](https://github.com/huggingface/peft) 
+
 ## Quickstart
 
 Install PEFT from pip:
