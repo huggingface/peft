@@ -75,7 +75,7 @@ class DummyLayer(BaseTunerLayer):
         if r <= 0:
             raise ValueError(f"`r` should be a positive integer value but the value passed is {r}")
         self.r[adapter_name] = r
-        self.scaling[adapter_name] = config.alpha / r
+        self.reset_scale(adapter_name)
         self.dummy_lora_dropout[adapter_name] = nn.Dropout(p=config.dropout)
 
         self._create_adapter_modules(adapter_name, r, config)
@@ -161,6 +161,14 @@ class DummyLayer(BaseTunerLayer):
             # Ignore the case where the adapter is not in the layer
             return
         self.scaling[adapter] = scale
+
+    def reset_scale(self, adapter: str) -> None:
+        if adapter not in self.scaling:
+            # Ignore the case where the adapter is not in the layer
+            return
+        alpha = self.peft_config[adapter].alpha
+        r = self.peft_config[adapter].r
+        self.scaling[adapter] = alpha / r
 
     def get_delta_weight(self, adapter: str) -> torch.Tensor:
         """
