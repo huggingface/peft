@@ -144,7 +144,7 @@ if __name__ == "__main__":
     parser.add_argument("--num_epochs", type=int, default=4, help="Number of training epochs")
     parser.add_argument("--learning_rate", type=float, default=1e-4, help="Learning rate")
     parser.add_argument("--min_lr_rate", type=float, default=0.1, help="Ratio of final learning rate to initial")
-    parser.add_argument("--warmup_steps", type=int, default=100, help="Number of warmup steps for the LR scheduler")
+    parser.add_argument("--warmup_steps", type=float, default=0.1, help="Warmup steps, or ratio of total steps if < 1")
     parser.add_argument("--weight_decay", type=float, default=0.0, help="Optimizer weight decay")
     parser.add_argument("--max_seq_length", type=int, default=1024, help="Maximum sequence length")
     parser.add_argument("--max_grad_norm", type=float, default=1.0, help="Maximum norm for gradient clipping")

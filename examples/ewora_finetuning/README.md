@@ -69,7 +69,7 @@ The default hyperparameters of the script follow the paper:
 | Target modules | `q_proj,k_proj,v_proj,o_proj,gate_proj,up_proj,down_proj` |
 | Epochs | 4 |
 | Learning rate | 1e-4 (mixed setting), cosine annealing with `min_lr_rate=0.1` |
-| Warmup steps | 100 (the paper specifies warmup as a ratio, 0.1 of total training steps; adjust `--warmup_steps` accordingly for an exact reproduction) |
+| Warmup ratio | 0.1 (passed as `--warmup_steps 0.1`; a value below 1 is read as a ratio of the total training steps) |
 | Weight decay | 0 |
 | Sequence length | 1024 (with packing) |
 | Optimizer | AdamW |
@@ -92,7 +92,7 @@ Evaluation in the paper uses [lm-evaluation-harness](https://github.com/Eleuther
 ## Additional Notes
 
 - EWoRA shines when the finetuning corpus is heterogeneous (mixed domains, tasks, or styles); on a single narrow task it generally matches LoRA at the same parameter budget.
-- There is no `alpha` parameter: the learned routing scores act as an input-dependent scaling of the expert outputs, taking the place of LoRA's static `alpha/r` factor.
+- There is no `alpha` parameter: the expert outputs are scaled only by the learned, input-dependent routing scores.
 - EWoRA adapters cannot be merged into the base model (`merge_and_unload()` raises an error); keep the adapter loaded for inference, or use `unload()` to drop it.
 
 ## Citation

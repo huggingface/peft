@@ -159,8 +159,7 @@ class Linear(nn.Linear, EworaLayer):
                 scores = weighting(F.relu(intermediate.reshape(*intermediate.shape[:-2], -1)))
                 final = torch.einsum("... e r, e r o -> ... e o", intermediate, ewora_Bs)
 
-                # the learned routing scores act as the input-dependent scaling of the expert outputs, taking the
-                # place of LoRA's static alpha/r factor
+                # weight each expert's output by its routing score for this input
                 final = final * scores.unsqueeze(-1)
                 result = result + final.sum(dim=-2)
 

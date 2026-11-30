@@ -1635,13 +1635,14 @@ class PeftCommonTester:
             # TODO: no gradients on the "dense" layer, other layers work, not sure why
             pytest.skip("AdaLora with RoBERTa does not work correctly")
         if config_cls == EworaConfig:
-            # Gradient checkpointing itself works correctly for EWoRA: with identical RNG seeding, the grads with
-            # and without GC are bit-identical (the recorded RNG state makes the recomputed forward, incl. the
-            # router scores, exact). This test is nevertheless flaky for EWoRA because it compares the non-zero-grad
-            # sets of two *independent* forward passes, which draw different base-model dropout masks (train mode).
-            # If a module's ReLU-gated routing goes all-dead in only one of the two passes, that module's EWoRA
-            # params have exactly-zero grads in that pass only, so the two sets differ. The same mismatch occurs at
-            # the same rate between two plain passes without any GC.
+            # This test compares which parameters receive a non-zero gradient in two separate passes, which draw
+            # different base-model dropout masks in train mode. For an EWoRA layer, the gradients of ewora_As,
+            # ewora_Bs and the routing weight are exactly zero when, for every token position that receives a
+            # gradient at that layer, all inputs to the routing ReLU are <= 0: the ReLU output and derivative are
+            # then zero and the routing scores equal the zero-initialized routing bias. With the tiny test setup
+            # (r=2, num_experts=2, inputs that are almost all the same token), this can happen in only one of the
+            # two passes, which makes the test flaky. It is unrelated to gradient checkpointing: two passes without
+            # it mismatch about as often, and with the same seed for both passes the mismatch does not occur.
             pytest.skip("The non-zero-grad set comparison across independent forward passes is flaky for EWoRA.")
 
         with hub_online_once(model_id):

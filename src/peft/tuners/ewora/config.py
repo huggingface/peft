@@ -29,7 +29,9 @@ class EworaConfig(PeftConfig):
     Args:
         r (`int`):
             The rank of each individual expert adapter (defaults to 8). EWoRA partitions the adaptation into
-            `num_experts` independent rank-`r` experts, so the LoRA-equivalent total rank is `r * num_experts`.
+            `num_experts` independent rank-`r` experts, so the LoRA-equivalent total rank is `r * num_experts`. This
+            differs from the notation in the paper, where `r` is the total rank and each of the `n` experts has rank
+            `r/n`: the paper's `r=32`, `n=4` corresponds to `r=8`, `num_experts=4` here.
         target_modules (`Optional[Union[List[str], str]]`):
             The names of the modules to apply the adapter to. If this is specified, only the modules with the specified
             names will be replaced. When passing a string, a regex match will be performed. When passing a list of
