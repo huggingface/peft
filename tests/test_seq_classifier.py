@@ -25,7 +25,7 @@ from peft import (
     C3AConfig,
     DeftConfig,
     DeloraConfig,
-    DummyConfig,
+    ExemplaryConfig,
     FourierFTConfig,
     FrodConfig,
     GloraConfig,
@@ -117,7 +117,7 @@ ALL_CONFIGS = [
         },
     ),
     (
-        DummyConfig,
+        ExemplaryConfig,
         {
             "task_type": "SEQ_CLS",
             "target_modules": None,

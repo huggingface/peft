@@ -21,13 +21,13 @@ from peft.utils import PeftType
 
 
 @dataclass
-class DummyConfig(PeftConfig):
+class ExemplaryConfig(PeftConfig):
     """
-    This is the configuration class to store the configuration of a [`DummyModel`].
+    This is the configuration class to store the configuration of an [`ExemplaryModel`].
 
-    The Dummy method is not a research method. It is a minimal, deliberately trivial tuner that serves as a template
-    for contributors who want to add a new PEFT method and as a test vehicle for PEFT features that any tuner should
-    support (saving, loading, merging, quantization, ...).
+    The Exemplary method is not a research method. It is a minimal, deliberately trivial tuner that serves as a
+    template for contributors who want to add a new PEFT method and as a test vehicle for PEFT features that any tuner
+    should support (saving, loading, merging, quantization, ...).
 
     Its implementation is essentially a plain LoRA without any of the optimizations or extras that LoRA offers: an
     adapter consists of a down-projection `A` and an up-projection `B`, and the effective weight of an adapted layer is
@@ -37,10 +37,10 @@ class DummyConfig(PeftConfig):
 
         ```py
         >>> from transformers import AutoModelForCausalLM
-        >>> from peft import DummyConfig, get_peft_model
+        >>> from peft import ExemplaryConfig, get_peft_model
 
         >>> base_model = AutoModelForCausalLM.from_pretrained("facebook/opt-125m")
-        >>> config = DummyConfig(target_modules=["q_proj", "v_proj"])
+        >>> config = ExemplaryConfig(target_modules=["q_proj", "v_proj"])
         >>> model = get_peft_model(base_model, config)
         ```
 
@@ -63,11 +63,11 @@ class DummyConfig(PeftConfig):
             zero). Set this to False to randomly initialize both `A` and `B`, which gives the adapter a non-zero effect
             right away.
         modules_to_save (`List[str]`):
-            List of modules apart from Dummy layers to be set as trainable and saved in the final checkpoint.
+            List of modules apart from Exemplary layers to be set as trainable and saved in the final checkpoint.
         layers_to_transform (`Union[List[int],int]`):
-            The layer indexes to transform, if this argument is specified, it will apply the Dummy transformations on
-            the layer indexes that are specified in this list. If a single integer is passed, it will apply the Dummy
-            transformations on the layer at this index.
+            The layer indexes to transform, if this argument is specified, it will apply the Exemplary transformations
+            on the layer indexes that are specified in this list. If a single integer is passed, it will apply the
+            Exemplary transformations on the layer at this index.
         layers_pattern (`Optional[Union[List[str], str]]`):
             The layer pattern name, used only if `layers_to_transform` is different from `None`. This should target the
             `nn.ModuleList` of the model, which is often called `'layers'` or `'h'`.
@@ -77,7 +77,7 @@ class DummyConfig(PeftConfig):
         default=None,
         metadata={
             "help": (
-                "List of module names or regex expression of the module names to replace with Dummy."
+                "List of module names or regex expression of the module names to replace with Exemplary."
                 "For example, ['q', 'v'] or '.*decoder.*(SelfAttention|EncDecAttention).*(q|v)$'. "
                 "Supported modules are nn.Linear, transformers.pytorch_utils.Conv1D, nn.Conv1d/2d/3d, and nn.Embedding."
             )
@@ -85,7 +85,7 @@ class DummyConfig(PeftConfig):
     )
     exclude_modules: Optional[Union[list[str], str]] = field(
         default=None,
-        metadata={"help": "List of module names or regex expression of the module names to exclude from Dummy."},
+        metadata={"help": "List of module names or regex expression of the module names to exclude from Exemplary."},
     )
     r: int = field(default=8, metadata={"help": "The rank of the low-rank update matrices"})
     alpha: float = field(default=8, metadata={"help": "The scaling factor of the low-rank update matrices"})
@@ -104,7 +104,7 @@ class DummyConfig(PeftConfig):
         default=None,
         metadata={
             "help": (
-                "List of modules apart from Dummy layers to be set as trainable and saved in the final checkpoint. For"
+                "List of modules apart from Exemplary layers to be set as trainable and saved in the final checkpoint. For"
                 " example, in Sequence Classification or Token Classification tasks, the final layer"
                 " `classifier/score` are randomly initialized and as such need to be trainable and saved."
             )
@@ -133,7 +133,7 @@ class DummyConfig(PeftConfig):
 
     def __post_init__(self):
         super().__post_init__()
-        self.peft_type = PeftType.DUMMY
+        self.peft_type = PeftType.EXEMPLARY
         self.target_modules = (
             set(self.target_modules) if isinstance(self.target_modules, list) else self.target_modules
         )

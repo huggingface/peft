@@ -23,12 +23,12 @@ from transformers.pytorch_utils import Conv1D
 
 from peft.tuners.tuners_utils import BaseTuner, BaseTunerLayer
 from peft.utils import (
-    TRANSFORMERS_MODELS_TO_DUMMY_TARGET_MODULES_MAPPING,
+    TRANSFORMERS_MODELS_TO_EXEMPLARY_TARGET_MODULES_MAPPING,
     get_quantization_kwargs,
     resolve_quantization_backend,
 )
 
-from .layer import Conv1d, Conv2d, Conv3d, DummyLayer, Embedding, Linear
+from .layer import Conv1d, Conv2d, Conv3d, Embedding, ExemplaryLayer, Linear
 
 
 def _adapter_names_pre_forward_hook(target, args, kwargs, adapter_names):
@@ -50,8 +50,8 @@ def _get_encoder(model: nn.Module) -> nn.Module | None:
     return encoder
 
 
-def _get_tuner_layer_class(target_base_layer: torch.nn.Module) -> type[DummyLayer] | None:
-    layer_cls: type[DummyLayer] | None = None
+def _get_tuner_layer_class(target_base_layer: torch.nn.Module) -> type[ExemplaryLayer] | None:
+    layer_cls: type[ExemplaryLayer] | None = None
     if isinstance(target_base_layer, (torch.nn.Linear, Conv1D)):
         layer_cls = Linear
     elif isinstance(target_base_layer, torch.nn.Conv1d):
@@ -68,40 +68,40 @@ def _get_tuner_layer_class(target_base_layer: torch.nn.Module) -> type[DummyLaye
     return layer_cls
 
 
-class DummyModel(BaseTuner):
+class ExemplaryModel(BaseTuner):
     """
-    Creates a Dummy adapter model from a pretrained model.
+    Creates an Exemplary adapter model from a pretrained model.
 
-    The Dummy method is not a research method. It is a minimal, deliberately trivial tuner that serves as a template
-    for contributors who want to add a new PEFT method and as a test vehicle for PEFT features that any tuner should
-    support (saving, loading, merging, quantization, ...).
+    The Exemplary method is not a research method. It is a minimal, deliberately trivial tuner that serves as a
+    template for contributors who want to add a new PEFT method and as a test vehicle for PEFT features that any tuner
+    should support (saving, loading, merging, quantization, ...).
 
     Its implementation is essentially a plain LoRA without any of the optimizations or extras that LoRA offers, see
-    [`DummyConfig`] for details, which also contains a usage example.
+    [`ExemplaryConfig`] for details, which also contains a usage example.
 
     Args:
         model (`torch.nn.Module`):
             The model to which the adapter tuner layers will be attached.
-        peft_config ([`DummyConfig`]): The configuration of the Dummy model.
+        peft_config ([`ExemplaryConfig`]): The configuration of the Exemplary model.
         adapter_name (`str`): The name of the adapter, defaults to `"default"`.
         low_cpu_mem_usage (`bool`, `optional`, defaults to `False`):
             Create empty adapter weights on meta device. Useful to speed up the loading process.
 
     Returns:
-        `torch.nn.Module`: The Dummy model.
+        `torch.nn.Module`: The Exemplary model.
 
     **Attributes**:
         - **model** ([`~torch.nn.Module`]) -- The model to be adapted.
-        - **peft_config** ([`DummyConfig`]): The configuration of the Dummy model.
+        - **peft_config** ([`ExemplaryConfig`]): The configuration of the Exemplary model.
     """
 
-    prefix: str = "dummy_"
-    tuner_layer_cls = DummyLayer
-    target_module_mapping = TRANSFORMERS_MODELS_TO_DUMMY_TARGET_MODULES_MAPPING
+    prefix: str = "exemplary_"
+    tuner_layer_cls = ExemplaryLayer
+    target_module_mapping = TRANSFORMERS_MODELS_TO_EXEMPLARY_TARGET_MODULES_MAPPING
 
     def _create_and_replace(
         self,
-        dummy_config,
+        exemplary_config,
         adapter_name,
         target,
         target_name,
@@ -112,18 +112,18 @@ class DummyModel(BaseTuner):
         kwargs = {}
         kwargs.update(get_quantization_kwargs(self))
 
-        # If it is not a DummyLayer, create a new module, else update it with new adapters
-        if isinstance(target, DummyLayer):
-            target.update_layer(adapter_name, config=dummy_config, **kwargs)
+        # If it is not a ExemplaryLayer, create a new module, else update it with new adapters
+        if isinstance(target, ExemplaryLayer):
+            target.update_layer(adapter_name, config=exemplary_config, **kwargs)
         else:
-            new_module = self._create_new_module(dummy_config, adapter_name, target, **kwargs)
+            new_module = self._create_new_module(exemplary_config, adapter_name, target, **kwargs)
             if adapter_name not in self.active_adapters:
                 # adding an additional adapter: it is not automatically trainable
                 new_module.requires_grad_(False)
             self._replace_module(parent, target_name, new_module, target)
 
     @staticmethod
-    def _create_new_module(dummy_config, adapter_name, target, **kwargs):
+    def _create_new_module(exemplary_config, adapter_name, target, **kwargs):
         if isinstance(target, BaseTunerLayer):
             target_base_layer = target.get_base_layer()
         else:
@@ -142,12 +142,12 @@ class DummyModel(BaseTuner):
         if isinstance(target_base_layer, Conv1D):
             kwargs["fan_in_fan_out"] = True
 
-        new_module = layer_cls(target, adapter_name, config=dummy_config, **kwargs)
+        new_module = layer_cls(target, adapter_name, config=exemplary_config, **kwargs)
         return new_module
 
     @contextmanager
     def _enable_peft_forward_hooks(self, *args, **kwargs):
-        # If adapter_names is passed as an argument, we inject it into the forward arguments of the Dummy layers.
+        # If adapter_names is passed as an argument, we inject it into the forward arguments of the Exemplary layers.
         adapter_names = kwargs.pop("adapter_names", None)
         if adapter_names is None:
             # nothing to do
@@ -162,8 +162,8 @@ class DummyModel(BaseTuner):
         # to check that there is at least one layer with the given name, or else something like typos can easily slip.
         expected_adapters = set()
         for layer in self.modules():
-            if isinstance(layer, DummyLayer):
-                expected_adapters |= layer.dummy_lora_A.keys()
+            if isinstance(layer, ExemplaryLayer):
+                expected_adapters |= layer.exemplary_A.keys()
         unique_adapters = {name for name in adapter_names if name != "__base__"}
         unexpected_adapters = unique_adapters - expected_adapters
         if unexpected_adapters:
@@ -183,7 +183,7 @@ class DummyModel(BaseTuner):
 
         hook_handles = []
         for module in self.modules():
-            if isinstance(module, DummyLayer):
+            if isinstance(module, ExemplaryLayer):
                 pre_forward = partial(_adapter_names_pre_forward_hook, adapter_names=adapter_names)
                 handle = module.register_forward_pre_hook(pre_forward, with_kwargs=True)
                 hook_handles.append(handle)
@@ -193,7 +193,7 @@ class DummyModel(BaseTuner):
             # For encoder-decoder models, even when applying beam search, the encoder part of the model should not use
             # the extended adapter_names. This is because the encoder still uses the original, non-extended samples.
             for module in encoder.modules():
-                if isinstance(module, DummyLayer):
+                if isinstance(module, ExemplaryLayer):
                     # Add another hook to overwrite the kwargs with the original adapter names -- this is easier than
                     # trying to exclude the encoder.
                     pre_forward = partial(_adapter_names_pre_forward_hook, adapter_names=original_adapter_names)

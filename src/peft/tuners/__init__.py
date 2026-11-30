@@ -22,7 +22,7 @@ from .cartridge import CartridgeConfig, CartridgeEncoder
 from .cpt import CPTConfig, CPTEmbedding
 from .deft import DeftConfig, DeftModel
 from .delora import DeloraConfig, DeloraModel
-from .dummy import DummyConfig, DummyModel
+from .exemplary import ExemplaryConfig, ExemplaryModel
 from .fourierft import FourierFTConfig, FourierFTModel
 from .frod import FrodConfig, FrodModel
 from .glora import GloraConfig, GloraModel
@@ -103,9 +103,9 @@ __all__ = [
     "DeftModel",
     "DeloraConfig",
     "DeloraModel",
-    "DummyConfig",
-    "DummyModel",
     "EvaConfig",
+    "ExemplaryConfig",
+    "ExemplaryModel",
     "FourierFTConfig",
     "FourierFTModel",
     "FrodConfig",
