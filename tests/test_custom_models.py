@@ -51,7 +51,7 @@ from peft import (
     C3AConfig,
     DeftConfig,
     DeloraConfig,
-    DummyConfig,
+    ExemplaryConfig,
     FourierFTConfig,
     FrodConfig,
     GloraConfig,
@@ -1418,34 +1418,39 @@ TEST_CASES = [
         {"target_modules": ["conv2d", "lin0"], "init_lora_weights": False, "total_step": 1},
     ),
     #########
-    # Dummy #
+    # Exemplary #
     #########
     # Note: the config kwargs must not set `init_weights=False` here: some tests (e.g. test_disable_adapters) use the
     # raw kwargs and expect the adapter to be an identity transform at init. Tests that require a non-identity adapter
     # apply `set_init_weights_false` themselves.
-    ("Vanilla MLP 1 Dummy", "MLP", DummyConfig, {"target_modules": "lin0"}),
-    ("Vanilla MLP 2 Dummy", "MLP", DummyConfig, {"target_modules": ["lin0"]}),
-    ("Vanilla MLP 3 Dummy", "MLP", DummyConfig, {"target_modules": ["lin1"]}),
-    ("Vanilla MLP 4 Dummy", "MLP", DummyConfig, {"target_modules": ["lin0", "lin1"]}),
-    ("Vanilla MLP 5 Dummy", "MLP", DummyConfig, {"target_modules": ["lin0"], "r": 2, "alpha": 4}),
-    ("Vanilla MLP 6 Dummy", "MLP", DummyConfig, {"target_modules": ["lin0"], "modules_to_save": ["lin1"]}),
+    ("Vanilla MLP 1 Exemplary", "MLP", ExemplaryConfig, {"target_modules": "lin0"}),
+    ("Vanilla MLP 2 Exemplary", "MLP", ExemplaryConfig, {"target_modules": ["lin0"]}),
+    ("Vanilla MLP 3 Exemplary", "MLP", ExemplaryConfig, {"target_modules": ["lin1"]}),
+    ("Vanilla MLP 4 Exemplary", "MLP", ExemplaryConfig, {"target_modules": ["lin0", "lin1"]}),
+    ("Vanilla MLP 5 Exemplary", "MLP", ExemplaryConfig, {"target_modules": ["lin0"], "r": 2, "alpha": 4}),
+    ("Vanilla MLP 6 Exemplary", "MLP", ExemplaryConfig, {"target_modules": ["lin0"], "modules_to_save": ["lin1"]}),
     (
-        "Embedding + transformers Conv1D 1 Dummy",
+        "Embedding + transformers Conv1D 1 Exemplary",
         "EmbConv1D",
-        DummyConfig,
+        ExemplaryConfig,
         {"target_modules": ["conv1d"]},
     ),
-    ("Embedding + transformers Conv1D 2 Dummy", "EmbConv1D", DummyConfig, {"target_modules": ["emb"]}),
-    ("Embedding + transformers Conv1D 3 Dummy", "EmbConv1D", DummyConfig, {"target_modules": ["emb", "conv1d"]}),
-    ("Conv1d 1 Dummy", "Conv1d", DummyConfig, {"target_modules": ["conv1d"]}),
-    ("Conv1d Groups Dummy", "Conv1dGroups", DummyConfig, {"target_modules": ["conv1d"]}),
-    ("Conv2d 1 Dummy", "Conv2d", DummyConfig, {"target_modules": ["conv2d"]}),
-    ("Conv2d 2 Dummy", "Conv2d", DummyConfig, {"target_modules": ["conv2d", "lin0"]}),
-    ("Conv2d Groups Dummy", "Conv2dGroups", DummyConfig, {"target_modules": ["conv2d"]}),
-    ("Conv2d Groups2 Dummy", "Conv2dGroups2", DummyConfig, {"target_modules": ["conv2d"]}),
-    ("Conv3d 1 Dummy", "Conv3d", DummyConfig, {"target_modules": ["conv3d"]}),
-    ("Conv3d 2 Dummy", "Conv3d", DummyConfig, {"target_modules": ["conv3d", "lin0"]}),
-    ("Conv3d 1x1 Dummy", "Conv3d1x1", DummyConfig, {"target_modules": ["conv3d"]}),
+    ("Embedding + transformers Conv1D 2 Exemplary", "EmbConv1D", ExemplaryConfig, {"target_modules": ["emb"]}),
+    (
+        "Embedding + transformers Conv1D 3 Exemplary",
+        "EmbConv1D",
+        ExemplaryConfig,
+        {"target_modules": ["emb", "conv1d"]},
+    ),
+    ("Conv1d 1 Exemplary", "Conv1d", ExemplaryConfig, {"target_modules": ["conv1d"]}),
+    ("Conv1d Groups Exemplary", "Conv1dGroups", ExemplaryConfig, {"target_modules": ["conv1d"]}),
+    ("Conv2d 1 Exemplary", "Conv2d", ExemplaryConfig, {"target_modules": ["conv2d"]}),
+    ("Conv2d 2 Exemplary", "Conv2d", ExemplaryConfig, {"target_modules": ["conv2d", "lin0"]}),
+    ("Conv2d Groups Exemplary", "Conv2dGroups", ExemplaryConfig, {"target_modules": ["conv2d"]}),
+    ("Conv2d Groups2 Exemplary", "Conv2dGroups2", ExemplaryConfig, {"target_modules": ["conv2d"]}),
+    ("Conv3d 1 Exemplary", "Conv3d", ExemplaryConfig, {"target_modules": ["conv3d"]}),
+    ("Conv3d 2 Exemplary", "Conv3d", ExemplaryConfig, {"target_modules": ["conv3d", "lin0"]}),
+    ("Conv3d 1x1 Exemplary", "Conv3d1x1", ExemplaryConfig, {"target_modules": ["conv3d"]}),
 ]
 ALL_PEFT_CONFIG_CLASSES = sorted({row[2] for row in TEST_CASES}, key=lambda cls: cls.__name__)
 ALL_PEFT_CONFIG_CASES = [
@@ -1999,16 +2004,16 @@ MULTIPLE_ACTIVE_ADAPTERS_TEST_CASES = [
         {"target_modules": ["lin1"], "r": 2, "num_subspaces": 2, "init_weights": False},
     ),
     (
-        "Dummy Same",
-        "dummy",
-        DummyConfig,
+        "Exemplary Same",
+        "exemplary",
+        ExemplaryConfig,
         {"target_modules": ["lin0"], "init_weights": False},
         {"target_modules": ["lin0"], "init_weights": False},
     ),
     (
-        "Dummy Different",
-        "dummy",
-        DummyConfig,
+        "Exemplary Different",
+        "exemplary",
+        ExemplaryConfig,
         {"target_modules": ["lin0"], "init_weights": False},
         {"target_modules": ["lin1"], "init_weights": False},
     ),
@@ -3809,7 +3814,7 @@ class TestPeftCustomModel(PeftCommonTester):
             # Grouped LoHa/LoKr merges need a wider tolerance than a LoRA `B @ A` merge.
             atol, rtol = 1e-3, 1e-3
 
-        if issubclass(config_cls, DummyConfig) and model_id.startswith(("Conv", "Emb")):
+        if issubclass(config_cls, ExemplaryConfig) and model_id.startswith(("Conv", "Emb")):
             # more instability with Conv, like for the other methods above
             atol, rtol = 1e-3, 1e-3
 
@@ -9622,14 +9627,14 @@ class TestFsdp2UnshardedParams:
                 id="ia3-safe-merge",
             ),
             pytest.param(
-                lambda: DummyConfig(target_modules=["lin0", "lin1"], init_weights=False),
+                lambda: ExemplaryConfig(target_modules=["lin0", "lin1"], init_weights=False),
                 False,
-                id="dummy",
+                id="exemplary",
             ),
             pytest.param(
-                lambda: DummyConfig(target_modules=["lin0", "lin1"], init_weights=False),
+                lambda: ExemplaryConfig(target_modules=["lin0", "lin1"], init_weights=False),
                 True,
-                id="dummy-safe-merge",
+                id="exemplary-safe-merge",
             ),
         ],
     )
@@ -9748,16 +9753,16 @@ class TestFsdp2UnshardedParams:
             pytest.param(
                 ModelConv2D,
                 "conv2d",
-                DummyConfig(target_modules=["conv2d"], init_weights=False),
+                ExemplaryConfig(target_modules=["conv2d"], init_weights=False),
                 torch.rand(2, 45),
-                id="dummy-conv2d",
+                id="exemplary-conv2d",
             ),
             pytest.param(
                 ModelEmbConv1D,
                 "emb",
-                DummyConfig(target_modules=["emb", "conv1d"], init_weights=False),
+                ExemplaryConfig(target_modules=["emb", "conv1d"], init_weights=False),
                 torch.arange(90).view(9, 10),
-                id="dummy-embedding-conv1d",
+                id="exemplary-embedding-conv1d",
             ),
         ],
     )

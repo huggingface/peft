@@ -1,5 +1,5 @@
 {
-  "alpha": 32,
+  "alpha": 64,
   "auto_mapping": null,
   "base_model_name_or_path": null,
   "dropout": 0.0,
@@ -9,22 +9,10 @@
   "layers_pattern": null,
   "layers_to_transform": null,
   "modules_to_save": null,
-  "peft_type": "DUMMY",
+  "peft_type": "EXEMPLARY",
   "peft_version": "1.0.0.dev0@UNKNOWN",
   "r": 32,
   "revision": null,
-  "target_modules": [
-    "linear_in",
-    "to_k",
-    "to_q",
-    "linear_out",
-    "to_out.0",
-    "to_qkv_mlp_proj",
-    "to_v",
-    "add_q_proj",
-    "add_k_proj",
-    "to_add_out",
-    "add_v_proj"
-  ],
-  "task_type": null
+  "target_modules": null,
+  "task_type": "CAUSAL_LM"
 }

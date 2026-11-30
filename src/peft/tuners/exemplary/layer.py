@@ -23,26 +23,27 @@ from peft.tuners.tuners_utils import BaseTunerLayer, _get_in_out_features, check
 from peft.utils import quantization_extra_repr, resolve_quantization_backend
 from peft.utils.other import transpose
 
-from .config import DummyConfig
+from .config import ExemplaryConfig
 
 
-class DummyLayer(BaseTunerLayer):
+class ExemplaryLayer(BaseTunerLayer):
     # List all names of layers that may contain (trainable) adapter weights. Note that the names contain the prefix of
-    # the method ("dummy_"), which is relied upon when filtering adapter weights from a state dict.
-    adapter_layer_names = ("dummy_lora_A", "dummy_lora_B")
+    # the method ("exemplary_"), which is relied upon when filtering adapter weights from a state dict.
+    adapter_layer_names = ("exemplary_A", "exemplary_B")
     # All names of other adapter-related attributes (no trainable parameters)
-    other_param_names = ("r", "scaling", "dummy_lora_dropout")
+    other_param_names = ("r", "scaling", "initial_scaling", "exemplary_dropout")
 
     def __init__(self, base_layer: nn.Module, **kwargs) -> None:
         self.base_layer = base_layer
         self.quantization_backend = resolve_quantization_backend(
             self.get_base_layer(), get_apply_tensor_subclass=kwargs.get("get_apply_tensor_subclass")
         )
-        self.dummy_lora_A = nn.ModuleDict({})
-        self.dummy_lora_B = nn.ModuleDict({})
-        self.dummy_lora_dropout = nn.ModuleDict({})
+        self.exemplary_A = nn.ModuleDict({})
+        self.exemplary_B = nn.ModuleDict({})
+        self.exemplary_dropout = nn.ModuleDict({})
         self.r = {}
         self.scaling = {}
+        self.initial_scaling = {}
 
         # Mark the weight as unmerged
         self._disable_adapters = False
@@ -59,24 +60,25 @@ class DummyLayer(BaseTunerLayer):
     def update_layer(
         self,
         adapter_name: str,
-        config: DummyConfig,
+        config: ExemplaryConfig,
         inference_mode: bool = False,
         **kwargs,
     ) -> None:
-        """Internal function to create a dummy adapter and its weights based
+        """Internal function to create an exemplary adapter and its weights based
         on its name and config. Will be called by __init__ and when adding additional adapters.
 
         Args:
             adapter_name (`str`): Name for the adapter to add.
-            config ([`DummyConfig`]): The Dummy configuration object holding the layer hyperparameters.
+            config ([`ExemplaryConfig`]): The Exemplary configuration object holding the layer hyperparameters.
             inference_mode (`bool`, defaults to `False`): Whether to start the adapter in inference mode.
         """
         r = config.r
         if r <= 0:
             raise ValueError(f"`r` should be a positive integer value but the value passed is {r}")
         self.r[adapter_name] = r
-        self.reset_scale(adapter_name)
-        self.dummy_lora_dropout[adapter_name] = nn.Dropout(p=config.dropout)
+        self.initial_scaling[adapter_name] = config.alpha / r
+        self.scaling[adapter_name] = self.initial_scaling[adapter_name]
+        self.exemplary_dropout[adapter_name] = nn.Dropout(p=config.dropout)
 
         self._create_adapter_modules(adapter_name, r, config)
         self._init_adapter_weights(adapter_name, config)
@@ -84,11 +86,11 @@ class DummyLayer(BaseTunerLayer):
         self._move_adapter_to_device_of_base_layer(adapter_name)
         self.set_adapter(self.active_adapters, inference_mode=inference_mode)
 
-    def _create_adapter_modules(self, adapter_name: str, r: int, config: DummyConfig) -> None:
+    def _create_adapter_modules(self, adapter_name: str, r: int, config: ExemplaryConfig) -> None:
         # Implemented by subclasses; creates the low-rank update modules for the given adapter.
         raise NotImplementedError
 
-    def _init_adapter_weights(self, adapter_name: str, config: DummyConfig) -> None:
+    def _init_adapter_weights(self, adapter_name: str, config: ExemplaryConfig) -> None:
         """Initialize the adapter weights.
 
         With the default init_weights=True, one of the two factors is randomly initialized but the other is zero, so
@@ -97,11 +99,11 @@ class DummyLayer(BaseTunerLayer):
         init_weights=False, both factors are randomly initialized, so the adapter has a non-zero effect right away;
         this is mainly useful for testing.
         """
-        nn.init.kaiming_uniform_(self.dummy_lora_A[adapter_name].weight, a=math.sqrt(5))
+        nn.init.kaiming_uniform_(self.exemplary_A[adapter_name].weight, a=math.sqrt(5))
         if config.init_weights:
-            nn.init.zeros_(self.dummy_lora_B[adapter_name].weight)
+            nn.init.zeros_(self.exemplary_B[adapter_name].weight)
         else:
-            nn.init.kaiming_uniform_(self.dummy_lora_B[adapter_name].weight, a=math.sqrt(5))
+            nn.init.kaiming_uniform_(self.exemplary_B[adapter_name].weight, a=math.sqrt(5))
 
     def _check_forward_args(self, x, *args, **kwargs):
         """Checks whether the forward args and kwargs are compatible with the state of the adapter and the
@@ -146,7 +148,7 @@ class DummyLayer(BaseTunerLayer):
         for i, active_adapter in enumerate(unique_adapters):
             if active_adapter == "__base__":
                 continue
-            if active_adapter not in self.dummy_lora_A.keys():
+            if active_adapter not in self.exemplary_A.keys():
                 continue
 
             # getting the sub-batch and updating the corresponding indices of the layer output
@@ -166,9 +168,7 @@ class DummyLayer(BaseTunerLayer):
         if adapter not in self.scaling:
             # Ignore the case where the adapter is not in the layer
             return
-        alpha = self.peft_config[adapter].alpha
-        r = self.peft_config[adapter].r
-        self.scaling[adapter] = alpha / r
+        self.scaling[adapter] = self.initial_scaling[adapter]
 
     def get_delta_weight(self, adapter: str) -> torch.Tensor:
         """
@@ -179,8 +179,8 @@ class DummyLayer(BaseTunerLayer):
             adapter (`str`):
                 The name of the adapter for which the delta weight should be computed.
         """
-        device = self.dummy_lora_B[adapter].weight.device
-        dtype = self.dummy_lora_A[adapter].weight.dtype
+        device = self.exemplary_B[adapter].weight.device
+        dtype = self.exemplary_A[adapter].weight.dtype
 
         # In case users want to merge adapter weights that are in (b)float16 while being on CPU, we need to cast the
         # weights to float32, perform the merge, and then cast back. Historically, this was a compatibility measure:
@@ -189,8 +189,8 @@ class DummyLayer(BaseTunerLayer):
         # copy is affordable on CPU, where memory is abundant, unlike on accelerators.
         cast_to_fp32 = device.type == "cpu" and (dtype == torch.float16 or dtype == torch.bfloat16)
 
-        weight_a = self.dummy_lora_A[adapter].weight
-        weight_b = self.dummy_lora_B[adapter].weight
+        weight_a = self.exemplary_A[adapter].weight
+        weight_b = self.exemplary_B[adapter].weight
 
         if cast_to_fp32:
             weight_a = weight_a.float()
@@ -251,7 +251,7 @@ class DummyLayer(BaseTunerLayer):
             return
 
         for active_adapter in adapter_names:
-            if active_adapter in self.dummy_lora_A.keys():
+            if active_adapter in self.exemplary_A.keys():
                 if safe_merge:
                     # Note that safe_merge will be slower than the normal merge because of the copy operation.
                     orig_weight = self.get_base_weight().clone()
@@ -285,31 +285,31 @@ class DummyLayer(BaseTunerLayer):
 
         while len(self.merged_adapters) > 0:
             active_adapter = self.merged_adapters.pop()
-            if active_adapter in self.dummy_lora_A.keys():
+            if active_adapter in self.exemplary_A.keys():
                 orig_weight = self.get_base_weight()
                 orig_weight -= self.get_delta_weight(active_adapter)
                 self.set_base_weight(orig_weight)
 
 
-class Linear(nn.Module, DummyLayer):
-    """Dummy implemented in a dense layer, supporting `torch.nn.Linear` and `transformers.pytorch_utils.Conv1D`."""
+class Linear(nn.Module, ExemplaryLayer):
+    """Exemplary implemented in a dense layer, supporting `torch.nn.Linear` and `transformers.pytorch_utils.Conv1D`."""
 
     def __init__(
         self,
         base_layer: nn.Module,
         adapter_name: str,
-        config: DummyConfig,
+        config: ExemplaryConfig,
         **kwargs,
     ) -> None:
         super().__init__()
         self.fan_in_fan_out = kwargs.pop("fan_in_fan_out", False)
-        DummyLayer.__init__(self, base_layer, **kwargs)
+        ExemplaryLayer.__init__(self, base_layer, **kwargs)
         self._active_adapter = adapter_name
         self.update_layer(adapter_name, config=config)
 
-    def _create_adapter_modules(self, adapter_name: str, r: int, config: DummyConfig) -> None:
-        self.dummy_lora_A[adapter_name] = nn.Linear(self.in_features, r, bias=False)
-        self.dummy_lora_B[adapter_name] = nn.Linear(r, self.out_features, bias=False)
+    def _create_adapter_modules(self, adapter_name: str, r: int, config: ExemplaryConfig) -> None:
+        self.exemplary_A[adapter_name] = nn.Linear(self.in_features, r, bias=False)
+        self.exemplary_B[adapter_name] = nn.Linear(r, self.out_features, bias=False)
 
     def _compose_delta_weight(self, adapter: str, weight_a: torch.Tensor, weight_b: torch.Tensor) -> torch.Tensor:
         # weight_a has shape (r, in_features), weight_b has shape (out_features, r); transpose for Conv1D layers, which
@@ -324,9 +324,9 @@ class Linear(nn.Module, DummyLayer):
         # Implementation of the Linear forward case for _mixed_adapter_forward. The only difference to the
         # 'normal' forward case is that `x` is a subset of the original batch and that we only activate
         # a single adapter at a time instead of aggregating over all active adapters.
-        a = self.dummy_lora_A[adapter_name]
-        b = self.dummy_lora_B[adapter_name]
-        dropout = self.dummy_lora_dropout[adapter_name]
+        a = self.exemplary_A[adapter_name]
+        b = self.exemplary_B[adapter_name]
+        dropout = self.exemplary_dropout[adapter_name]
         x = self._cast_input_dtype(x, a.weight.dtype)
         return b(dropout(a(x))) * self.scaling[adapter_name]
 
@@ -355,12 +355,12 @@ class Linear(nn.Module, DummyLayer):
                 result = self.quantization_backend.maybe_clone_base_result(result)
 
             for active_adapter in self.active_adapters:
-                if active_adapter not in self.dummy_lora_A.keys():
+                if active_adapter not in self.exemplary_A.keys():
                     continue
-                a = self.dummy_lora_A[active_adapter]
-                b = self.dummy_lora_B[active_adapter]
+                a = self.exemplary_A[active_adapter]
+                b = self.exemplary_B[active_adapter]
                 scaling = self.scaling[active_adapter]
-                dropout = self.dummy_lora_dropout[active_adapter]
+                dropout = self.exemplary_dropout[active_adapter]
                 x = self._cast_input_dtype(x, a.weight.dtype)
                 result = result + b(dropout(a(x))) * scaling
             result = result.to(orig_dtype)
@@ -369,28 +369,28 @@ class Linear(nn.Module, DummyLayer):
 
     def __repr__(self) -> str:
         rep = super().__repr__()
-        return "dummy." + rep
+        return "exemplary." + rep
 
     def extra_repr(self) -> str:
         return quantization_extra_repr(self)
 
 
-class _ConvNd(nn.Module, DummyLayer):
-    """Dummy implemented in a convNd layer, supporting `torch.nn.Conv1d`, `torch.nn.Conv2d`, and `torch.nn.Conv3d`."""
+class _ConvNd(nn.Module, ExemplaryLayer):
+    """Exemplary implemented in a convNd layer, supporting `torch.nn.Conv1d`, `torch.nn.Conv2d`, and `torch.nn.Conv3d`."""
 
     def __init__(
         self,
         base_layer: nn.Module,
         adapter_name: str,
-        config: DummyConfig,
+        config: ExemplaryConfig,
         **kwargs,
     ) -> None:
         super().__init__()
-        DummyLayer.__init__(self, base_layer, **kwargs)
+        ExemplaryLayer.__init__(self, base_layer, **kwargs)
         self._active_adapter = adapter_name
         self.update_layer(adapter_name, config=config)
 
-    def _create_adapter_modules(self, adapter_name: str, r: int, config: DummyConfig) -> None:
+    def _create_adapter_modules(self, adapter_name: str, r: int, config: ExemplaryConfig) -> None:
         base_layer = self.get_base_layer()
         kernel_dim = base_layer.weight.dim()
 
@@ -412,7 +412,7 @@ class _ConvNd(nn.Module, DummyLayer):
             )
 
         conv_layer = type(base_layer)
-        self.dummy_lora_A[adapter_name] = conv_layer(
+        self.exemplary_A[adapter_name] = conv_layer(
             base_layer.in_channels,
             r,
             base_layer.kernel_size,
@@ -423,7 +423,7 @@ class _ConvNd(nn.Module, DummyLayer):
             groups=base_layer.groups,
             bias=False,
         )
-        self.dummy_lora_B[adapter_name] = conv_layer(
+        self.exemplary_B[adapter_name] = conv_layer(
             r,
             base_layer.out_channels,
             (1,) * (kernel_dim - 2),
@@ -449,9 +449,9 @@ class _ConvNd(nn.Module, DummyLayer):
         return output_tensor
 
     def _mixed_adapter_forward_single(self, x: torch.Tensor, adapter_name: str) -> torch.Tensor:
-        a = self.dummy_lora_A[adapter_name]
-        b = self.dummy_lora_B[adapter_name]
-        dropout = self.dummy_lora_dropout[adapter_name]
+        a = self.exemplary_A[adapter_name]
+        b = self.exemplary_B[adapter_name]
+        dropout = self.exemplary_dropout[adapter_name]
         x = self._cast_input_dtype(x, a.weight.dtype)
         return b(dropout(a(x))) * self.scaling[adapter_name]
 
@@ -473,11 +473,11 @@ class _ConvNd(nn.Module, DummyLayer):
             orig_dtype = result.dtype
 
             for active_adapter in self.active_adapters:
-                if active_adapter not in self.dummy_lora_A.keys():
+                if active_adapter not in self.exemplary_A.keys():
                     continue
-                a = self.dummy_lora_A[active_adapter]
-                b = self.dummy_lora_B[active_adapter]
-                dropout = self.dummy_lora_dropout[active_adapter]
+                a = self.exemplary_A[active_adapter]
+                b = self.exemplary_B[active_adapter]
+                dropout = self.exemplary_dropout[active_adapter]
                 x = self._cast_input_dtype(x, a.weight.dtype)
                 result = result + b(dropout(a(x))) * self.scaling[active_adapter]
             result = result.to(orig_dtype)
@@ -486,14 +486,14 @@ class _ConvNd(nn.Module, DummyLayer):
 
     def __repr__(self) -> str:
         rep = super().__repr__()
-        return "dummy." + rep
+        return "exemplary." + rep
 
     def extra_repr(self) -> str:
         return quantization_extra_repr(self)
 
 
 class Conv1d(_ConvNd):
-    # Dummy implemented in a conv1d layer
+    # Exemplary implemented in a conv1d layer
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         if not self.get_base_layer().weight.dim() == 3:
@@ -501,7 +501,7 @@ class Conv1d(_ConvNd):
 
 
 class Conv2d(_ConvNd):
-    # Dummy implemented in a conv2d layer
+    # Exemplary implemented in a conv2d layer
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         if not self.get_base_layer().weight.dim() == 4:
@@ -509,35 +509,35 @@ class Conv2d(_ConvNd):
 
 
 class Conv3d(_ConvNd):
-    # Dummy implemented in a conv3d layer
+    # Exemplary implemented in a conv3d layer
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         if not self.get_base_layer().weight.dim() == 5:
             raise ValueError(f"Conv3d layer kernel must have 5 dimensions, not {self.get_base_layer().weight.dim()}")
 
 
-class Embedding(nn.Module, DummyLayer):
-    """Dummy implemented in an embedding layer, supporting `torch.nn.Embedding`."""
+class Embedding(nn.Module, ExemplaryLayer):
+    """Exemplary implemented in an embedding layer, supporting `torch.nn.Embedding`."""
 
     def __init__(
         self,
         base_layer: nn.Module,
         adapter_name: str,
-        config: DummyConfig,
+        config: ExemplaryConfig,
         **kwargs,
     ) -> None:
         super().__init__()
-        DummyLayer.__init__(self, base_layer, **kwargs)
+        ExemplaryLayer.__init__(self, base_layer, **kwargs)
         self._active_adapter = adapter_name
         self.update_layer(adapter_name, config=config)
 
-    def _create_adapter_modules(self, adapter_name: str, r: int, config: DummyConfig) -> None:
+    def _create_adapter_modules(self, adapter_name: str, r: int, config: ExemplaryConfig) -> None:
         # A is an embedding that maps a token id to r dimensions, B is a linear layer mapping those r dimensions to the
         # embedding dimension, mirroring the structure of the Linear layer adapter.
-        self.dummy_lora_A[adapter_name] = nn.Embedding(self.in_features, r)
-        self.dummy_lora_B[adapter_name] = nn.Linear(r, self.out_features, bias=False)
+        self.exemplary_A[adapter_name] = nn.Embedding(self.in_features, r)
+        self.exemplary_B[adapter_name] = nn.Linear(r, self.out_features, bias=False)
 
-    def _init_adapter_weights(self, adapter_name: str, config: DummyConfig) -> None:
+    def _init_adapter_weights(self, adapter_name: str, config: ExemplaryConfig) -> None:
         r"""Initialize the adapter weights.
 
         The roles of A and B are swapped compared to the Linear layer: A (the embedding lookup) is initialized with
@@ -556,12 +556,12 @@ class Embedding(nn.Module, DummyLayer):
         With init_weights=False, both factors are randomly initialized, giving the adapter a non-zero effect right
         away.
         """
-        nn.init.zeros_(self.dummy_lora_A[adapter_name].weight)
+        nn.init.zeros_(self.exemplary_A[adapter_name].weight)
         if config.init_weights:
-            nn.init.normal_(self.dummy_lora_B[adapter_name].weight)
+            nn.init.normal_(self.exemplary_B[adapter_name].weight)
         else:
-            nn.init.normal_(self.dummy_lora_A[adapter_name].weight)
-            nn.init.normal_(self.dummy_lora_B[adapter_name].weight)
+            nn.init.normal_(self.exemplary_A[adapter_name].weight)
+            nn.init.normal_(self.exemplary_B[adapter_name].weight)
 
     def _compose_delta_weight(self, adapter: str, weight_a: torch.Tensor, weight_b: torch.Tensor) -> torch.Tensor:
         # weight_a is the lookup table of A with shape (num_embeddings, r), weight_b has shape (embedding_dim, r),
@@ -572,9 +572,9 @@ class Embedding(nn.Module, DummyLayer):
         return output_tensor
 
     def _mixed_adapter_forward_single(self, x: torch.Tensor, adapter_name: str) -> torch.Tensor:
-        a = self.dummy_lora_A[adapter_name]
-        b = self.dummy_lora_B[adapter_name]
-        dropout = self.dummy_lora_dropout[adapter_name]
+        a = self.exemplary_A[adapter_name]
+        b = self.exemplary_B[adapter_name]
+        dropout = self.exemplary_dropout[adapter_name]
         # Note: no input dtype cast here, unlike in Linear: x contains token ids that must stay integers.
         return b(dropout(a(x))) * self.scaling[adapter_name]
 
@@ -594,12 +594,12 @@ class Embedding(nn.Module, DummyLayer):
             orig_dtype = result.dtype
 
             for active_adapter in self.active_adapters:
-                if active_adapter not in self.dummy_lora_A.keys():
+                if active_adapter not in self.exemplary_A.keys():
                     continue
-                a = self.dummy_lora_A[active_adapter]
-                b = self.dummy_lora_B[active_adapter]
+                a = self.exemplary_A[active_adapter]
+                b = self.exemplary_B[active_adapter]
                 scaling = self.scaling[active_adapter]
-                dropout = self.dummy_lora_dropout[active_adapter]
+                dropout = self.exemplary_dropout[active_adapter]
                 # Note: no input dtype cast here, unlike in Linear: x contains token ids that must stay integers.
                 result = result + b(dropout(a(x))) * scaling
             result = result.to(orig_dtype)
@@ -608,7 +608,7 @@ class Embedding(nn.Module, DummyLayer):
 
     def __repr__(self) -> str:
         rep = super().__repr__()
-        return "dummy." + rep
+        return "exemplary." + rep
 
     def extra_repr(self) -> str:
         return quantization_extra_repr(self)

@@ -68,7 +68,7 @@ PR descriptions for AI-assisted work must include:
 
 ### Example implementations
 
-The exemplary tuner in src/peft/tuners/exemplary can and should be used as a reference implementation for PEFT tuners. It is used to explore and implement new library-wide features. If you are planning to integrate a new feature that targets all PEFT tuners in the future, you should explore these changes with the excemplary tuner.
+The exemplary tuner in src/peft/tuners/exemplary can and should be used as a reference implementation for PEFT tuners. It is used to explore and implement new library-wide features. If you are planning to integrate a new feature that targets all PEFT tuners in the future, you should explore these changes with the exemplary tuner.
 
 ### Code comments
 
