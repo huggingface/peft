@@ -151,13 +151,13 @@ class Linear(nn.Linear, EworaLayer):
                     *expert_inputs.shape[:-1], num_experts, expert_inputs.shape[-1]
                 )
 
-                # einsum indices: ... = leading dims (batch, sequence, ...), i = expert,
-                # d = in_features, j = rank, k = out_features
-                intermediate = torch.einsum("...id, idj -> ...ij", dropout(expert_inputs), ewora_As)
+                # einsum indices: ... = leading dims (batch, sequence, ...), e = experts, i = in_features,
+                # r = rank, o = out_features
+                intermediate = torch.einsum("... e i, e i r -> ... e r", dropout(expert_inputs), ewora_As)
                 # while not mentioned in the paper, the ReLU non-linearity before the routing layer is part of the
                 # reference implementation that produced the published results
                 scores = weighting(F.relu(intermediate.reshape(*intermediate.shape[:-2], -1)))
-                final = torch.einsum("...ij, ijk -> ...ik", intermediate, ewora_Bs)
+                final = torch.einsum("... e r, e r o -> ... e o", intermediate, ewora_Bs)
 
                 # the learned routing scores act as the input-dependent scaling of the expert outputs, taking the
                 # place of LoRA's static alpha/r factor

@@ -86,3 +86,14 @@ class EworaModel(BaseTuner):
             f"Target module {target} is not supported. Currently, only the following modules are supported: "
             "`torch.nn.Linear`, `transformers.pytorch_utils.Conv1D`."
         )
+
+    def _check_merge_allowed(self):
+        """Verify that the configuration supports merging.
+
+        EWoRA weights its experts dynamically for each input, so it has no static weight delta that could be merged.
+        """
+        super()._check_merge_allowed()
+        raise NotImplementedError(
+            "EWoRA cannot be merged into the base model because its experts are weighted dynamically for each input, "
+            "so there is no static weight delta. Use `unload()` to remove the adapter and recover the base model."
+        )
