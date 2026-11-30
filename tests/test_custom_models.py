@@ -629,6 +629,12 @@ TEST_CASES = [
         OFTConfig,
         {"r": 5, "oft_block_size": 0, "target_modules": ["conv2d"], "coft": True, "block_share": True},
     ),
+    (
+        "Conv2d 6 OFT",
+        "Conv2d",
+        OFTConfig,
+        {"r": 5, "oft_block_size": 0, "target_modules": ["conv2d"], "module_dropout": 0.1},
+    ),
     #########
     # DEFT #
     #########
@@ -2867,6 +2873,47 @@ class TestPeftCustomModel(PeftCommonTester):
                 assert torch.equal(merged_a[name], merged_b[name]), (
                     f"Two merges in train mode diverged at {name} for {test_name} -- rank_dropout leaked into merge"
                 )
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16], ids=["fp32", "bf16", "fp16"])
+    @pytest.mark.parametrize("test_name, model_id, config_cls, config_kwargs", TEST_CASES)
+    def test_dropout_is_applied_in_train_mode(self, test_name, model_id, config_cls, config_kwargs, dtype):
+        # Regression test for https://github.com/huggingface/peft/issues/3830: a dropout argument of a PEFT config must
+        # make the output stochastic in train mode and must have no effect in eval mode. The dropout arguments are not
+        # named uniformly (`lora_dropout`, `rank_dropout`, `module_dropout`, ...), so the test runs for every test case
+        # that sets an argument ending in "dropout". Those arguments are raised to 0.5, so that the block-wise
+        # multiplicative dropout of OFT and BOFT replaces at least one block.
+        dropout_kwargs = [key for key in config_kwargs if key.endswith("dropout")]
+        if not dropout_kwargs:
+            pytest.skip("This test case does not set a dropout argument.")
+        if (dtype != torch.float32) and (platform.system() == "Darwin"):
+            pytest.skip(reason="MacOS does not support multiple ops in float16 and bfloat16")
+        config_kwargs = set_init_weights_false(config_cls, config_kwargs)
+        config_kwargs = {**config_kwargs, **dict.fromkeys(dropout_kwargs, 0.5)}
+
+        with hub_online_once(model_id, is_custom_model=True):
+            base = self.transformers_class.from_pretrained(model_id, dtype=dtype)
+            base.dtype = dtype
+            # disable the dropout of the base model (e.g. MLP.drop), so that only the PEFT dropout can be the source of
+            # randomness
+            for module in base.modules():
+                if isinstance(module, nn.Dropout):
+                    module.p = 0.0
+            config = config_cls(base_model_name_or_path=model_id, **config_kwargs)
+            # don't autocast, so that the dropout is applied to adapter weights of the given dtype
+            model = get_peft_model(base, config, autocast_adapter_dtype=False).to(self.torch_device)
+            inputs = self.prepare_inputs_for_testing()
+
+            model.train()
+            torch.manual_seed(0)
+            with torch.no_grad():
+                outputs = [model(**inputs) for _ in range(10)]
+            assert not all(torch.allclose(outputs[0], output) for output in outputs[1:]), (
+                f"{', '.join(dropout_kwargs)} had no effect in train mode for {test_name}"
+            )
+
+            model.eval()
+            with torch.no_grad():
+                assert torch.allclose(model(**inputs), model(**inputs))
 
     @pytest.mark.parametrize("test_name, model_id, config_cls, config_kwargs", TEST_CASES)
     def test_safe_merge(self, test_name, model_id, config_cls, config_kwargs):
