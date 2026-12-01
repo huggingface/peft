@@ -3092,9 +3092,8 @@ class TestPeftCustomModel(PeftCommonTester):
         with pytest.raises(RuntimeError, match=err_msg):
             model.merge_adapter(safe_merge=safe_merge)
 
-        if safe_merge:
-            assert torch.equal(layer.base_layer.weight.data, original_weight)
-            assert layer.merged_adapters == []
+        assert torch.equal(layer.base_layer.weight.data, original_weight)
+        assert layer.merged_adapters == []
 
     # Note: Skipping _test_generate, _test_generate_pos_args, _test_generate_half_prec, as the custom models don't have
     # a generate method

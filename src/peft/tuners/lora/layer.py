@@ -1105,6 +1105,10 @@ class Linear(nn.Module, LoraLayer):
                         base_layer.bias.data.copy_(new_bias.to(orig_dtype))
 
                 else:
+                    if self.lora_bias[active_adapter] and getattr(base_layer, "bias", None) is None:
+                        raise RuntimeError(
+                            "Impossible to merge LoRA with `lora_bias=True` because the base layer has no bias."
+                        )
                     if active_adapter not in self.lora_variant:  # vanilla LoRA
                         delta_weight = self.get_delta_weight(active_adapter)
                         base_layer.weight.data += delta_weight
@@ -1112,10 +1116,6 @@ class Linear(nn.Module, LoraLayer):
                         self.lora_variant[active_adapter].merge_unsafe(self, active_adapter, base_layer.weight)
 
                     if self.lora_bias[active_adapter]:
-                        if getattr(base_layer, "bias", None) is None:
-                            raise RuntimeError(
-                                "Impossible to merge LoRA with `lora_bias=True` because the base layer has no bias."
-                            )
                         base_layer.bias.data += self.lora_B[active_adapter].bias * self.scaling[active_adapter]
 
                 self.merged_adapters.append(active_adapter)
@@ -1852,6 +1852,10 @@ class _ConvNd(nn.Module, LoraLayer):
                         base_layer.bias.data.copy_(new_bias.to(orig_dtype))
 
                 else:
+                    if self.lora_bias[active_adapter] and getattr(base_layer, "bias", None) is None:
+                        raise RuntimeError(
+                            "Impossible to merge LoRA with `lora_bias=True` because the base layer has no bias."
+                        )
                     if active_adapter not in self.lora_variant:  # vanilla LoRA
                         delta_weight = self.get_delta_weight(active_adapter)
                         base_layer.weight.data += delta_weight
@@ -1859,10 +1863,6 @@ class _ConvNd(nn.Module, LoraLayer):
                         self.lora_variant[active_adapter].merge_unsafe(self, active_adapter, base_layer.weight)
 
                     if self.lora_bias[active_adapter]:
-                        if getattr(base_layer, "bias", None) is None:
-                            raise RuntimeError(
-                                "Impossible to merge LoRA with `lora_bias=True` because the base layer has no bias."
-                            )
                         base_layer.bias.data += self.lora_B[active_adapter].bias * self.scaling[active_adapter]
 
                 self.merged_adapters.append(active_adapter)
