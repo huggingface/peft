@@ -639,12 +639,11 @@ class ALoraLinearVariant(LoraVariant):
 
 def _alora_offsets_as_list(alora_offsets: Optional[list[Optional[int]]], T: int) -> Optional[list[int]]:
     """
-    Normalize the aLoRA offsets for one layer forward to be in the range of [0;T], T being the input
-    sequence length.
+    Normalize the aLoRA offsets for one layer forward to be in the range of [0;T], T being the input sequence length.
 
-    Returns None if no row of the batch activates the adapter, which is the case when the invocation
-    sequence was not found in the input (its offset is None). Otherwise, offsets are clamped to the
-    sequence length T. Rows without a valid invocation sequence get an offset of 0 and stay inactive.
+    Returns None if no row of the batch activates the adapter, which is the case when the invocation sequence was not
+    found in the input (its offset is None). Otherwise, offsets are clamped to the sequence length T. Rows without a
+    valid invocation sequence get an offset of 0 and stay inactive.
     """
     if alora_offsets is None:
         return None
@@ -781,7 +780,7 @@ def get_alora_offsets_for_forward(
     return kwargs
 
 
-def get_alora_offsets_for_generate(model: nn.module, *args, **kwargs):
+def get_alora_offsets_for_generate(model: nn.Module, *args, **kwargs):
     """
     Wrapper around calculate_alora_offsets, for the .generate of the model. It only calculates alora_offsets if the
     batch contains aLoRA adapters.
