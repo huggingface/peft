@@ -457,6 +457,49 @@ class TestActivatedLora:
 
             lora_model.forward(**inputs)
 
+    @pytest.mark.parametrize("batch_type", ["ragged", "smooth"])
+    def test_gradients_on_input_batch_types(self, batch_type):
+        # the code discerns between ragged batches (different offsets for each invocation token) and smooth batches
+        # (all items in the batch have the same offset). Make sure that both cases receive gradients during training.
+        model_id = "peft-internal-testing/tiny-random-LlamaForCausalLM"
+
+        with hub_online_once(model_id):
+            base_model = AutoModelForCausalLM.from_pretrained(model_id)
+            cfg = LoraConfig(task_type=TaskType.CAUSAL_LM, target_modules="all-linear", alora_invocation_tokens=[0])
+            lora_model = get_peft_model(base_model, cfg)
+            lora_model.train()
+
+            if batch_type == "ragged":
+                inputs = {
+                    "input_ids": torch.tensor(
+                        [
+                            [0, 1, 2, 3],
+                            [1, 0, 2, 3],
+                            [1, 2, 0, 3],
+                            [1, 2, 3, 0],
+                        ]
+                    )
+                }
+            else:
+                inputs = {
+                    "input_ids": torch.tensor(
+                        [
+                            [1, 2, 0, 3],
+                            [1, 2, 0, 3],
+                            [1, 2, 0, 3],
+                            [1, 2, 0, 3],
+                        ]
+                    )
+                }
+
+            output = lora_model.forward(**inputs)
+            output.logits.mean().backward()
+
+            for module in lora_model.named_modules():
+                if isinstance(module, LoraLinear):
+                    assert module.lora_A.weight.grad is not None
+                    assert module.lora_B.weight.grad is not None
+
 
 class TestKasaRegularization:
     """Tests for the KaSA auxiliary regularization loss (LoraModel._get_kasa_loss)."""
