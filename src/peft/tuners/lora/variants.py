@@ -607,7 +607,6 @@ class ALoraLinearVariant(LoraVariant):
         result: torch.Tensor,
         **kwargs,
     ) -> torch.Tensor:
-
         T = result.shape[1] if result.ndim == 3 else 1
         offsets = _alora_offsets_as_list(kwargs.get("alora_offsets"), T)
 
