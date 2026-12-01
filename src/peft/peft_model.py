@@ -43,7 +43,7 @@ from peft.tuners.lora.variants import get_alora_offsets_for_forward, get_alora_o
 from peft.tuners.tuners_utils import BaseTuner, BaseTunerLayer, _delete_auxiliary_adapter
 from peft.utils import AuxiliaryTrainingWrapper, is_activation_checkpointing
 from peft.utils.constants import DUMMY_MODEL_CONFIG
-from peft.utils.integrations import check_cache_in_signature, get_fsdp_modules, init_empty_weights
+from peft.utils.integrations import get_cache_name_in_signature, get_fsdp_modules, init_empty_weights
 from peft.utils.other import (
     TrainableTokensWrapper,
     create_attention_mask,
@@ -1915,6 +1915,14 @@ class PeftModel(PushToHubMixin, torch.nn.Module):
     def active_peft_config(self):
         return self.peft_config[self.active_adapter]
 
+    def _prepare_prefix_tuning_cache(self, model_kwargs: dict[str, Any]) -> str:
+        """Normalize the Transformers cache keyword for the base model's forward method."""
+        default_name = get_transformers_cache_name()
+        cache_name = get_cache_name_in_signature(self.base_model.forward) or default_name
+        if cache_name != default_name and default_name in model_kwargs:
+            model_kwargs.setdefault(cache_name, model_kwargs.pop(default_name))
+        return cache_name
+
     def _adjust_prompt_learning_kwargs(
         self,
         peft_config: PeftConfig,
@@ -2234,15 +2242,17 @@ class PeftModelForSequenceClassification(PeftModel):
                 "output_attentions": output_attentions,
                 "output_hidden_states": output_hidden_states,
                 "return_dict": return_dict,
-                get_transformers_cache_name(): past_key_values,
             }
         )
-        if check_cache_in_signature(self.base_model.forward):
+        if cache_name := get_cache_name_in_signature(self.base_model.forward):
+            kwargs[cache_name] = past_key_values
             return self.base_model(labels=labels, **kwargs)
         else:
             transformer_backbone_name = self.base_model.get_submodule(self.transformer_backbone_name)
-            if not check_cache_in_signature(transformer_backbone_name.forward):
+            cache_name = get_cache_name_in_signature(transformer_backbone_name.forward)
+            if cache_name is None:
                 raise ValueError("Model does not support past key values which are required for prefix tuning.")
+            kwargs[cache_name] = past_key_values
             outputs = transformer_backbone_name(**kwargs)
             pooled_output = outputs[1] if len(outputs) > 1 else outputs[0]
             if "dropout" in [name for name, _ in list(self.base_model.named_children())]:
@@ -2396,7 +2406,8 @@ class PeftModelForCausalLM(PeftModel):
 
         if peft_config.peft_type in (PeftType.PREFIX_TUNING, PeftType.CARTRIDGE):
             # overwrite past_kv in kwargs
-            kwargs[get_transformers_cache_name()] = self.get_prompt(batch_size)
+            cache_name = self._prepare_prefix_tuning_cache(kwargs)
+            kwargs[cache_name] = self.get_prompt(batch_size)
             return self.base_model(input_ids=input_ids, inputs_embeds=inputs_embeds, **kwargs)
         elif peft_config.peft_type == PeftType.CPT:
             return self._cpt_forward(input_ids, inputs_embeds, peft_config, task_ids, batch_size, **kwargs)
@@ -2506,7 +2517,10 @@ class PeftModelForCausalLM(PeftModel):
     def prepare_inputs_for_generation(self, *args, task_ids: Optional[torch.Tensor] = None, **kwargs):
         peft_config = self.active_peft_config
         model_kwargs = self.base_model_prepare_inputs_for_generation(*args, **kwargs)
-        cache_name = get_transformers_cache_name()
+        is_prefix_tuning = peft_config.peft_type in (PeftType.PREFIX_TUNING, PeftType.CARTRIDGE)
+        cache_name = (
+            self._prepare_prefix_tuning_cache(model_kwargs) if is_prefix_tuning else get_transformers_cache_name()
+        )
 
         # heuristic to determine if we're in 'prefill stage' (when the KV cache is filled with the values from the
         # initial input)
@@ -2562,7 +2576,7 @@ class PeftModelForCausalLM(PeftModel):
                     # 2d attention mask
                     model_kwargs["attention_mask"] = torch.cat((prefix_attention_mask, attention_mask), dim=1)
 
-            if peft_config.peft_type not in (PeftType.PREFIX_TUNING, PeftType.CARTRIDGE):
+            if not is_prefix_tuning:
                 # `generate` builds position_ids itself; prompt learning methods ignore them
                 model_kwargs["position_ids"] = None
             self._adjust_prompt_learning_kwargs(
@@ -2576,7 +2590,7 @@ class PeftModelForCausalLM(PeftModel):
                 isinstance(cache, transformers.Cache) and not cache.get_seq_length()
             )
 
-            if requires_prompt_injection and peft_config.peft_type in (PeftType.PREFIX_TUNING, PeftType.CARTRIDGE):
+            if requires_prompt_injection and is_prefix_tuning:
                 model_kwargs[cache_name] = self.get_prompt(batch_size=model_kwargs["input_ids"].shape[0])
             elif requires_prompt_injection:
                 inputs_embeds = self.word_embeddings(model_kwargs["input_ids"])
@@ -2586,13 +2600,10 @@ class PeftModelForCausalLM(PeftModel):
                 model_kwargs["input_ids"] = None
 
         # if we're in the prefill stage
-        if is_prefill and (peft_config.peft_type in (PeftType.PREFIX_TUNING, PeftType.CARTRIDGE)):
+        if is_prefill and is_prefix_tuning:
             # for prefix tuning, the past_key_values have been prefilled
             model_kwargs["cache_position"] += peft_config.num_virtual_tokens
-        elif peft_config.peft_type not in (
-            PeftType.PREFIX_TUNING,
-            PeftType.CARTRIDGE,
-        ):  # prefix-style needs cache_position
+        elif not is_prefix_tuning:  # prefix-style needs cache_position
             # For transformers>=4.38.0 - for some architectures such as Llama, `cache_position` is passed in the forward
             # pass to keep track of the position ids of the cache. We have to pop that from `model_kwargs` as
             # `cache_position` is properly created by the model, using the passed `inputs_embeds`:
@@ -2709,7 +2720,8 @@ class PeftModelForSeq2SeqLM(PeftModel):
 
         if peft_config.peft_type in (PeftType.PREFIX_TUNING, PeftType.CARTRIDGE):
             # overwrite past_kv in kwargs
-            kwargs[get_transformers_cache_name()] = self.get_prompt(batch_size)
+            cache_name = self._prepare_prefix_tuning_cache(kwargs)
+            kwargs[cache_name] = self.get_prompt(batch_size)
             return self.base_model(
                 input_ids=input_ids,
                 inputs_embeds=inputs_embeds,
@@ -2832,10 +2844,10 @@ class PeftModelForSeq2SeqLM(PeftModel):
     def prepare_inputs_for_generation(self, *args, task_ids: torch.Tensor = None, **kwargs):
         peft_config = self.active_peft_config
         model_kwargs = self.base_model_prepare_inputs_for_generation(*args, **kwargs)
-        cache_name = get_transformers_cache_name()
         if peft_config.peft_type == PeftType.POLY:
             model_kwargs["task_ids"] = task_ids
         elif peft_config.peft_type in (PeftType.PREFIX_TUNING, PeftType.CARTRIDGE):
+            cache_name = self._prepare_prefix_tuning_cache(model_kwargs)
             past_key_values = model_kwargs.get(cache_name, None)
             # check prefill stage
             is_prefill_stage = kwargs.get("is_first_iteration")
@@ -3048,15 +3060,17 @@ class PeftModelForTokenClassification(PeftModel):
                 "output_attentions": output_attentions,
                 "output_hidden_states": output_hidden_states,
                 "return_dict": return_dict,
-                get_transformers_cache_name(): past_key_values,
             }
         )
-        if check_cache_in_signature(self.base_model.forward):
+        if cache_name := get_cache_name_in_signature(self.base_model.forward):
+            kwargs[cache_name] = past_key_values
             return self.base_model(labels=labels, **kwargs)
         else:
             transformer_backbone_name = self.base_model.get_submodule(self.transformer_backbone_name)
-            if not check_cache_in_signature(transformer_backbone_name.forward):
+            cache_name = get_cache_name_in_signature(transformer_backbone_name.forward)
+            if cache_name is None:
                 raise ValueError("Model does not support past key values which are required for prefix tuning.")
+            kwargs[cache_name] = past_key_values
             outputs = transformer_backbone_name(**kwargs)
             sequence_output = outputs[0]
             if "dropout" in [name for name, _ in list(self.base_model.named_children())]:
@@ -3289,15 +3303,17 @@ class PeftModelForQuestionAnswering(PeftModel):
                 "output_attentions": output_attentions,
                 "output_hidden_states": output_hidden_states,
                 "return_dict": return_dict,
-                get_transformers_cache_name(): past_key_values,
             }
         )
-        if check_cache_in_signature(self.base_model.forward):
+        if cache_name := get_cache_name_in_signature(self.base_model.forward):
+            kwargs[cache_name] = past_key_values
             return self.base_model(start_positions=start_positions, end_positions=end_positions, **kwargs)
         else:
             transformer_backbone_name = self.base_model.get_submodule(self.transformer_backbone_name)
-            if not check_cache_in_signature(transformer_backbone_name.forward):
+            cache_name = get_cache_name_in_signature(transformer_backbone_name.forward)
+            if cache_name is None:
                 raise ValueError("Model does not support past key values which are required for prefix tuning.")
+            kwargs[cache_name] = past_key_values
             outputs = transformer_backbone_name(**kwargs)
             sequence_output = outputs[0]
             if "dropout" in [name for name, _ in list(self.base_model.named_children())]:
@@ -3428,7 +3444,8 @@ class PeftModelForFeatureExtraction(PeftModel):
 
         if peft_config.peft_type in (PeftType.PREFIX_TUNING, PeftType.CARTRIDGE):
             # overwrite past_kv in kwargs
-            kwargs[get_transformers_cache_name()] = self.get_prompt(batch_size)
+            cache_name = self._prepare_prefix_tuning_cache(kwargs)
+            kwargs[cache_name] = self.get_prompt(batch_size)
             return self.base_model(input_ids=input_ids, inputs_embeds=inputs_embeds, **kwargs)
         else:
             if inputs_embeds is None:

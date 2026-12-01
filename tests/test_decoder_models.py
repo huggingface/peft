@@ -25,6 +25,9 @@ from transformers import (
     Cache,
     DataCollatorForLanguageModeling,
     DynamicCache,
+    GenerationMixin,
+    PretrainedConfig,
+    PreTrainedModel,
     Trainer,
     TrainingArguments,
 )
@@ -1077,6 +1080,60 @@ class TestDecoderModels(PeftCommonTester):
             expected = model(x).logits
             actual = offloaded_model(x).logits  # raised StopIteration before the fix
         torch.testing.assert_close(actual, expected)
+
+    @pytest.mark.parametrize("cache_argument", ["past_key_values", "cache", "kwargs"])
+    @pytest.mark.parametrize("prepare_for_generation", [False, True])
+    def test_prefix_tuning_uses_model_cache_keyword(self, cache_argument, prepare_for_generation, monkeypatch):
+        class CustomModel(PreTrainedModel, GenerationMixin):
+            def __init__(self):
+                super().__init__(
+                    PretrainedConfig(vocab_size=8, hidden_size=4, num_hidden_layers=1, num_attention_heads=1)
+                )
+                self.embed = torch.nn.Embedding(8, 4)
+
+            def get_input_embeddings(self):
+                return self.embed
+
+            def prepare_inputs_for_generation(self, input_ids, **kwargs):
+                return {"input_ids": input_ids, **kwargs}
+
+            def forward(
+                self,
+                input_ids=None,
+                inputs_embeds=None,
+                attention_mask=None,
+                labels=None,
+                output_attentions=None,
+                output_hidden_states=None,
+                return_dict=None,
+                past_key_values=None,
+            ):
+                return past_key_values
+
+            def forward_with_cache(self, cache=None, **kwargs):
+                return cache
+
+            def forward_with_kwargs(self, **kwargs):
+                return kwargs.get(get_transformers_cache_name())
+
+        base_model = CustomModel()
+        if cache_argument != "past_key_values":
+            monkeypatch.setattr(base_model, "forward", getattr(base_model, f"forward_with_{cache_argument}"))
+        config = PrefixTuningConfig(num_virtual_tokens=2, task_type="CAUSAL_LM")
+        model = get_peft_model(base_model, config)
+        input_ids = torch.tensor([[1, 2]])
+
+        if prepare_for_generation:
+            cache_name = get_transformers_cache_name()
+            model_inputs = model.prepare_inputs_for_generation(input_ids, **{cache_name: DynamicCache()})
+            prefix = base_model(**model_inputs)
+            next_inputs = model.prepare_inputs_for_generation(input_ids, **{cache_name: prefix})
+            assert base_model(**next_inputs) is prefix
+        else:
+            prefix = model(input_ids=input_ids)
+
+        assert isinstance(prefix, Cache)
+        assert prefix.get_seq_length() == config.num_virtual_tokens
 
     def test_prefix_tuning_offsets_position_ids_in_forward(self, monkeypatch):
         # Regression: RoPE models need position_ids offset for prefix tuning.

@@ -243,14 +243,20 @@ def map_cache_to_layer_device_map(model: Any, cache: transformers.Cache) -> None
         layer.values = layer.values.to(layer_device)
 
 
-def check_cache_in_signature(method) -> bool:
-    """Check whether a method explicitly accepts the Transformers cache argument.
+def get_cache_name_in_signature(method) -> Optional[str]:
+    """Return the cache keyword explicitly accepted by the method, preferring the installed Transformers name."""
+    try:
+        parameters = inspect.signature(method).parameters
+    except (TypeError, ValueError):
+        return None
 
-    Note that for the longest time, the argument was called `past_key_values` but it was deprecated in
-    https://github.com/huggingface/transformers/pull/50585 and is henceforth called `cache`. Therefore, the name is not
-    hard-coded.
-    """
-    return get_transformers_cache_name() in inspect.signature(method).parameters
+    preferred_name = get_transformers_cache_name()
+    other_name = "past_key_values" if preferred_name == "cache" else "cache"
+    for name in (preferred_name, other_name):
+        parameter = parameters.get(name)
+        if parameter is not None and parameter.kind in (parameter.POSITIONAL_OR_KEYWORD, parameter.KEYWORD_ONLY):
+            return name
+    return None
 
 
 def is_activation_checkpointing(model: nn.Module, *, default: bool) -> bool:
