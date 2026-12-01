@@ -1077,27 +1077,45 @@ class TestTargetParameters:
         assert all("other" in adapter.lora_A for adapter in adapters)
 
     @pytest.mark.parametrize(
+        ("target_modules", "expected_layers"),
+        [(r"model\.layers\.1\.self_attn\.q_proj", [1]), (r".*\.q_proj", [0, 1, 2])],
+    )
+    def test_qwen_attention_regex_preserves_layer_scope(self, qwen_model, target_modules, expected_layers):
+        config = LoraConfig(r=2, target_modules=target_modules)
+        model = get_peft_model(qwen_model, config)
+
+        layers = model.get_base_model().model.layers
+        assert [
+            idx for idx, layer in enumerate(layers) if isinstance(layer.self_attn.q_proj, Linear)
+        ] == expected_layers
+        assert not config.target_parameters
+
+    @pytest.mark.parametrize(
         "target_modules",
         [
-            r"model\.layers\.1\.(self_attn\.q_proj|mlp\.(gate|experts\.(gate_proj|up_proj|down_proj)))",
-            r"model\.layers\.1\.(self_attn\.q_proj|mlp\.(gate|experts\.\d+\.(gate_proj|up_proj|down_proj)))",
+            pytest.param(
+                r"model\.layers\.1\.(self_attn\.q_proj|mlp\.(gate|experts\.(gate_proj|up_proj|down_proj)))",
+                id="regex",
+            ),
+            pytest.param(
+                r"model\.layers\.1\.(self_attn\.q_proj|mlp\.(gate|experts\.\d+\.(gate_proj|up_proj|down_proj)))",
+                id="numbered-expert-regex",
+                marks=pytest.mark.xfail(strict=True, reason="Legacy conversion does not resolve numbered expert keys"),
+            ),
         ],
-        ids=["regex", "numbered-expert-regex"],
-    )
-    @pytest.mark.xfail(
-        strict=True, reason="Legacy expert conversion with regex target_modules still loses layer scope"
     )
     def test_qwen_legacy_targets_install_parameter_adapters_on_correct_layer_regex_target(
         self, qwen_model, target_modules
     ):
-        # Same test as test_qwen_legacy_targets_install_parameter_adapters_on_correct_layer above but with
-        # target_modules as string. This still fails because _resolve_string_target_modules does not correctly keep the
-        # layer index.
         config = LoraConfig(r=2, lora_alpha=2, target_modules=target_modules)
         model = get_peft_model(qwen_model, config)
 
-        # only layer 1 should be targeted but right now, all layers are targeted -> xfail
-        assert config.target_parameters != {"down_proj", "gate_up_proj", "gate.weight"}
+        assert config.target_modules == {"model.layers.1.self_attn.q_proj"}
+        assert set(config.target_parameters) == {
+            "model.layers.1.mlp.gate.weight",
+            "model.layers.1.mlp.experts.down_proj",
+            "model.layers.1.mlp.experts.gate_up_proj",
+        }
 
         layers = model.get_base_model().model.layers
         assert isinstance(layers[1].self_attn.q_proj, Linear)
@@ -1113,37 +1131,47 @@ class TestTargetParameters:
         assert experts.base_layer.r["default"] == 4
         assert experts.base_layer.lora_alpha["default"] == 4
 
-        # layers[2] should not be updated but it is -> xfail
         assert not isinstance(layers[2].mlp.experts, LoraLayer)
         assert not isinstance(layers[2].mlp.gate, LoraLayer)
         assert not isinstance(layers[0].mlp.down_proj, LoraLayer)
 
-        # expected: q_proj, gate, gate_up_proj, down_proj for one layer -> xfail
         adapters = [module for module in model.modules() if isinstance(module, LoraLayer)]
         assert len(adapters) == 4
 
         # Resolve a fresh legacy config against the already wrapped architecture, without targeting adapter internals.
         model.add_adapter("other", LoraConfig(r=2, lora_alpha=2, target_modules=target_modules))
-        # same issue as above: should be only 4 targets -> xfail
         assert len([module for module in model.modules() if isinstance(module, LoraLayer)]) == 4
         assert all("other" in adapter.lora_A for adapter in adapters)
 
-    @pytest.mark.parametrize("target_modules", [["down_proj"], r".*\.down_proj"], ids=["suffix", "regex"])
-    @pytest.mark.xfail(strict=True, reason="Broad MoE targets are not scoped to layers in the converted config")
+    def test_qwen_regex_requires_both_fused_projections_in_each_layer(self, qwen_model):
+        config = LoraConfig(
+            r=2, target_modules=r"model\.layers\.(1\.mlp\.experts\.gate_proj|2\.mlp\.experts\.up_proj)"
+        )
+        with pytest.raises(ValueError, match="Cannot convert PEFT target"):
+            get_peft_model(qwen_model, config)
+
+    @pytest.mark.parametrize(
+        "target_modules",
+        [
+            pytest.param(
+                ["down_proj"],
+                id="suffix",
+                marks=pytest.mark.xfail(strict=True, reason="Broad MoE targets keep suffixes in the converted config"),
+            ),
+            pytest.param(r".*\.down_proj", id="regex"),
+        ],
+    )
     def test_qwen_target_can_match_dense_modules_and_expert_parameters(self, qwen_model, target_modules):
         # down_proj can refer to both nn.Linear in layer 0 and MoE in layer 1 & 2
         config = LoraConfig(r=2, target_modules=target_modules)
         model = get_peft_model(qwen_model, config)
 
-        # layer 0: normal target_modules -> xfail
         assert len(config.target_modules) == 1
         assert all(".0." in key for key in config.target_modules)
-        # layers 1 and 2: target_parameters -> xfail
         assert len(config.target_parameters) == 2
         assert all(".1." in key or ".2." in key for key in config.target_parameters)
 
         layers = model.get_base_model().model.layers
-        # not targeted -> xfail
         assert isinstance(layers[0].mlp.down_proj, Linear)
 
         # parameters are correctly targeted:
@@ -1151,7 +1179,6 @@ class TestTargetParameters:
             assert isinstance(layers[idx].mlp.experts, ParamWrapper)
             assert layers[idx].mlp.experts.parameter_name == "down_proj"
 
-        # one for each layer but layer 0 is not targeted -> xfail
         assert len([module for module in model.modules() if isinstance(module, LoraLayer)]) == 3
 
     @pytest.mark.parametrize(

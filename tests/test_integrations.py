@@ -20,7 +20,7 @@ import transformers
 from torch import nn
 from transformers import AutoModelForCausalLM, AutoModelForImageTextToText
 
-from peft import LoraConfig, PeftModel, get_peft_model
+from peft import LoraConfig, PeftModel, get_peft_model, get_peft_model_state_dict
 from peft.tuners import lora
 from peft.utils import infer_device
 from peft.utils.integrations import init_empty_weights, skip_init_on_device
@@ -318,31 +318,32 @@ class TestTransformersV5:
     def test_qwen3_moe_regex_target_modules_works(self, regex):
         # Regression test for https://github.com/huggingface/peft/issues/3229: the conversion used to `set()` the regex
         # string, splitting it into characters. It is now resolved to concrete names against the model.
-        model_id = "peft-internal-testing/tiny-Qwen3MoeForCausalLM"
-        with hub_online_once(model_id):
-            model = AutoModelForCausalLM.from_pretrained(model_id)
-            peft_model = get_peft_model(model, LoraConfig(target_modules=regex))  # does not raise
+        model = self._get_tiny_moe_model("qwen3_moe")
+        peft_model = get_peft_model(model, LoraConfig(target_modules=regex))
 
         config = peft_model.peft_config["default"]
         # non-fused targets stay in target_modules; fused experts move to target_parameters (rank/alpha doubled for the
         # 2-way gate_up_proj). The regex does not name the router, so `gate.weight` is *not* pulled in (contrast
         # `test_qwen3_moe_all_linear_target_modules_works`, where "all-linear" does pull it in).
-        assert config.target_modules == {"q_proj", "k_proj", "v_proj"}
-        assert set(config.target_parameters) == {"gate_up_proj", "down_proj"}
-        assert config.rank_pattern == {r".*\.gate_up_proj": config.r * 2}
-        assert config.alpha_pattern == {r".*\.gate_up_proj": config.lora_alpha * 2}
+        assert config.target_modules == {
+            f"model.layers.{idx}.self_attn.{proj}" for idx in (0, 1) for proj in ("q_proj", "k_proj", "v_proj")
+        } | {f"model.layers.0.mlp.{proj}" for proj in ("gate_proj", "up_proj", "down_proj")}
+        assert set(config.target_parameters) == {
+            "model.layers.1.mlp.experts.gate_up_proj",
+            "model.layers.1.mlp.experts.down_proj",
+        }
+        assert config.rank_pattern == {r"model\.layers\.1\.mlp\.experts\.gate_up_proj": config.r * 2}
+        assert config.alpha_pattern == {r"model\.layers\.1\.mlp\.experts\.gate_up_proj": config.lora_alpha * 2}
         # the experts are actually adapted, not just recorded in the config
         assert any("experts" in name for name, _ in peft_model.named_modules() if name.endswith("lora_A.default"))
 
     def test_qwen3_moe_single_attention_regex_target_modules_works(self):
         # A regex resolving to a single attention projection (no experts) converts cleanly: nothing moves to parameters.
-        model_id = "peft-internal-testing/tiny-Qwen3MoeForCausalLM"
-        with hub_online_once(model_id):
-            model = AutoModelForCausalLM.from_pretrained(model_id)
-            peft_model = get_peft_model(model, LoraConfig(target_modules=r".*\.q_proj"))  # does not raise
+        model = self._get_tiny_moe_model("qwen3_moe")
+        peft_model = get_peft_model(model, LoraConfig(target_modules=r".*\.q_proj"))
 
         config = peft_model.peft_config["default"]
-        assert config.target_modules == {"q_proj"}
+        assert config.target_modules == {"model.layers.0.self_attn.q_proj", "model.layers.1.self_attn.q_proj"}
         assert not config.target_parameters
         assert not config.rank_pattern
         adapted = {
@@ -379,32 +380,23 @@ class TestTransformersV5:
         assert any(name.endswith(".mlp.gate.lora_A.default") for name, _ in peft_model.named_modules())
 
     def test_qwen3_moe_regex_target_modules_save_load_roundtrip(self, tmp_path):
-        # Save/reload a regex-targeted adapter. Reload re-runs the conversion on the already-converted config, so this
-        # also guards idempotency.
-        inputs = torch.arange(10).view(1, -1).to(self.torch_device)
-        model_id = "peft-internal-testing/tiny-Qwen3MoeForCausalLM"
-        regex = r"^(model(?=\.).*\.(q_proj|k_proj|v_proj|gate_proj|up_proj|down_proj))$"
+        regex = r"model\.layers\.1\.(self_attn\.q_proj|mlp\.experts\.(gate_proj|up_proj|down_proj))"
+        model = self._get_tiny_moe_model("qwen3_moe")
+        config = LoraConfig(target_modules=regex, init_lora_weights=False)
+        peft_model = get_peft_model(model, config)
+        peft_model.save_pretrained(tmp_path)
 
-        with hub_online_once(model_id):
-            model = AutoModelForCausalLM.from_pretrained(model_id).to(self.torch_device)
-            # init_lora_weights=False gives the adapter non-zero (random) weights so it actually changes the output
-            peft_model = get_peft_model(model, LoraConfig(target_modules=regex, init_lora_weights=False))
-            with torch.inference_mode():
-                logits_before = peft_model(inputs).logits
-            peft_model.save_pretrained(tmp_path)
-            del model, peft_model
-
-            model = AutoModelForCausalLM.from_pretrained(model_id).to(self.torch_device)
-            reloaded = PeftModel.from_pretrained(model, tmp_path)
-            with torch.inference_mode():
-                logits_after = reloaded(inputs).logits
-
-        assert torch.allclose(logits_before, logits_after, atol=1e-5, rtol=1e-5)
-        # reload re-runs the conversion on the already-resolved config -- idempotent
+        reloaded = PeftModel.from_pretrained(self._get_tiny_moe_model("qwen3_moe"), tmp_path)
         reloaded_config = reloaded.peft_config["default"]
-        assert reloaded_config.target_modules == {"q_proj", "k_proj", "v_proj"}
-        assert {"gate_up_proj", "down_proj"} <= set(reloaded_config.target_parameters)
-        assert reloaded_config.rank_pattern == {r".*\.gate_up_proj": reloaded_config.r * 2}
+        assert reloaded_config.target_modules == config.target_modules == {"model.layers.1.self_attn.q_proj"}
+        assert set(reloaded_config.target_parameters) == set(config.target_parameters)
+        assert reloaded_config.rank_pattern == config.rank_pattern
+        assert reloaded_config.alpha_pattern == config.alpha_pattern
+
+        state = get_peft_model_state_dict(peft_model)
+        reloaded_state = get_peft_model_state_dict(reloaded)
+        assert state.keys() == reloaded_state.keys()
+        assert all(torch.equal(value, reloaded_state[key]) for key, value in state.items())
 
     # Tiny configs with 2 layers: layer 0 has a dense MLP, layer 1 is MoE (plus shared experts where the architecture has
     # them). The dense and shared-expert projections are plain nn.Linear on v5 but share their names with the fused
