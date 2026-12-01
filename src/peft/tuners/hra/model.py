@@ -28,7 +28,7 @@ class HRAModel(BaseTuner):
 
     Args:
         model (`torch.nn.Module`): The model to which the adapter tuner layers will be attached.
-        config ([`HRAConfig`]): The configuration of the HRA model.
+        peft_config ([`HRAConfig`]): The configuration of the HRA model.
         adapter_name (`str`): The name of the adapter, defaults to `"default"`.
         low_cpu_mem_usage (`bool`, `optional`, defaults to `False`):
             Create empty adapter weights on meta device. Useful to speed up the loading process.
@@ -39,7 +39,7 @@ class HRAModel(BaseTuner):
     Example:
         ```py
         >>> from diffusers import StableDiffusionPipeline
-        >>> from peft import HRAModel, HRAConfig
+        >>> from peft import HRAConfig, get_peft_model
 
         >>> config_te = HRAConfig(
         ...     r=8,
@@ -62,8 +62,8 @@ class HRAModel(BaseTuner):
         ... )
 
         >>> model = StableDiffusionPipeline.from_pretrained("runwayml/stable-diffusion-v1-5")
-        >>> model.text_encoder = HRAModel(model.text_encoder, config_te, "default")
-        >>> model.unet = HRAModel(model.unet, config_unet, "default")
+        >>> model.text_encoder = get_peft_model(model.text_encoder, config_te)
+        >>> model.unet = get_peft_model(model.unet, config_unet)
         ```
 
     **Attributes**:
