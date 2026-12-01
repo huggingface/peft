@@ -1200,14 +1200,17 @@ class Linear(nn.Module, LoraLayer):
                 lora_B = self.lora_B[active_adapter]
                 dropout = self.lora_dropout[active_adapter]
                 scaling = self.scaling[active_adapter]
-                x = self._cast_input_dtype(x, lora_A.weight.dtype)
+                # Cast to a local variable so that one adapter's dtype does not
+                # leak into the next adapter in the loop (e.g. a bf16 adapter
+                # followed by an fp32 adapter). See #4271.
+                adapter_input = self._cast_input_dtype(x, lora_A.weight.dtype)
                 if active_adapter not in self.lora_variant:  # vanilla LoRA
-                    result = result + lora_B(lora_A(dropout(x))) * scaling
+                    result = result + lora_B(lora_A(dropout(adapter_input))) * scaling
                 else:
                     result = self.lora_variant[active_adapter].forward(
                         self,
                         active_adapter=active_adapter,
-                        x=x,
+                        x=adapter_input,
                         result=result,
                         **variant_kwargs,
                         **kwargs,
@@ -1952,15 +1955,17 @@ class _ConvNd(nn.Module, LoraLayer):
                 lora_B = self.lora_B[active_adapter]
                 dropout = self.lora_dropout[active_adapter]
                 scaling = self.scaling[active_adapter]
-                x = self._cast_input_dtype(x, lora_A.weight.dtype)
+                # Cast to a local variable so that one adapter's dtype does not
+                # leak into the next adapter in the loop (see #4271).
+                adapter_input = self._cast_input_dtype(x, lora_A.weight.dtype)
 
                 if active_adapter not in self.lora_variant:  # vanilla LoRA
-                    result = result + lora_B(lora_A(dropout(x))) * scaling
+                    result = result + lora_B(lora_A(dropout(adapter_input))) * scaling
                 else:
                     result = self.lora_variant[active_adapter].forward(
                         self,
                         active_adapter=active_adapter,
-                        x=x,
+                        x=adapter_input,
                         result=result,
                         **variant_kwargs,
                         **kwargs,
