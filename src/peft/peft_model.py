@@ -18,6 +18,7 @@ import collections
 import contextlib
 import copy
 import inspect
+import itertools
 import os
 import warnings
 from collections.abc import Sequence
@@ -72,6 +73,40 @@ from .utils import (
     set_peft_model_state_dict,
     shift_tokens_right,
 )
+
+
+def _unwrap_empty_wrappers(model: torch.nn.Module, existing_wrappers: set[int]) -> None:
+    """Unwrap tuner and auxiliary wrappers freshly created by a failed load that no longer hold any adapter."""
+    candidates = [
+        (key, module)
+        for key, module in model.named_modules()
+        if key
+        and id(module) not in existing_wrappers
+        and isinstance(module, (BaseTunerLayer, AuxiliaryTrainingWrapper))
+    ]
+    for key, module in candidates:
+        parent_name, _, target_name = key.rpartition(".")
+        try:
+            parent = model.get_submodule(parent_name) if parent_name else model
+        except AttributeError:
+            continue
+        if getattr(parent, target_name, None) is not module:
+            continue
+        if isinstance(module, AuxiliaryTrainingWrapper):
+            if not module._adapters:
+                setattr(parent, target_name, module.original_module)
+        elif not module._all_available_adapter_names():
+            if isinstance(getattr(module, "base_layer", None), BaseTunerLayer):
+                # Unwrap only one level so nested tuner layers underneath (e.g. mixed models or nested ParamWrappers)
+                # stay intact.
+                unloaded = module.base_layer
+            elif hasattr(module, "unload_and_optionally_merge_module"):
+                unloaded = module.unload_and_optionally_merge_module(merge=False, safe_merge=False, adapter_names=None)
+            elif hasattr(module, "base_layer"):
+                unloaded = module.base_layer
+            else:
+                continue
+            setattr(parent, target_name, unloaded)
 
 
 def _get_layer_kv_target_shape(base_config, layer_idx: int) -> tuple[int, int] | None:
@@ -1181,9 +1216,6 @@ class PeftModel(PushToHubMixin, torch.nn.Module):
             del self.prompt_encoder[adapter_name]
             del self.prompt_tokens[adapter_name]
             remaining_adapters = list(self.peft_config)
-            _delete_auxiliary_adapter(
-                self.base_model, adapter_name=adapter_name, new_active_adapters=remaining_adapters or None
-            )
             if adapter_name in self.active_adapters:
                 if not remaining_adapters:
                     self.active_adapter = []
@@ -1194,6 +1226,9 @@ class PeftModel(PushToHubMixin, torch.nn.Module):
                         f"{new_active_adapter}."
                     )
                     self.active_adapter = new_active_adapter
+            _delete_auxiliary_adapter(
+                self.base_model, adapter_name=adapter_name, new_active_adapters=self.active_adapters or None
+            )
             return
 
         self.base_model.delete_adapter(adapter_name=adapter_name)
@@ -1563,6 +1598,12 @@ class PeftModel(PushToHubMixin, torch.nn.Module):
             torch_device = infer_device()
 
         adapter_added = False
+        existing_wrappers: set[int] = set()
+        prev_targeted_module_names: Optional[list[str]] = None
+        prev_targeted_parameter_names: Optional[list[str]] = None
+        has_mutable_modules_to_save = not isinstance(getattr(type(self), "modules_to_save", None), property)
+        prev_mixed_modules_to_save = None
+        saved_shared_tensors: list[tuple[torch.nn.Module, str, torch.Tensor, torch.Tensor]] = []
         if adapter_name not in self.peft_config:
             # load the config
             peft_config = PEFT_TYPE_TO_CONFIG_MAPPING[
@@ -1577,6 +1618,17 @@ class PeftModel(PushToHubMixin, torch.nn.Module):
             )
             self._check_new_adapter_config(peft_config, is_trainable=is_trainable)
             peft_config.inference_mode = not is_trainable
+            existing_wrappers = {
+                id(module)
+                for module in self.modules()
+                if isinstance(module, (BaseTunerLayer, AuxiliaryTrainingWrapper))
+            }
+            if hasattr(self.base_model, "targeted_module_names"):
+                prev_targeted_module_names = list(self.base_model.targeted_module_names)
+            if hasattr(self.base_model, "targeted_parameter_names"):
+                prev_targeted_parameter_names = list(self.base_model.targeted_parameter_names)
+            if has_mutable_modules_to_save:
+                prev_mixed_modules_to_save = None if self.modules_to_save is None else set(self.modules_to_save)
             self.add_adapter(
                 adapter_name,
                 peft_config,
@@ -1594,6 +1646,19 @@ class PeftModel(PushToHubMixin, torch.nn.Module):
             adapters_weights = load_peft_weights(
                 model_id, device=torch_device, key_mapping=key_mapping, **hf_hub_download_kwargs
             )
+
+            if adapter_added:
+                # Snapshot existing shared tensors that the checkpoint can overwrite (e.g. embeddings saved via
+                # save_embedding_layers=True) so they can be restored if loading or strict_adapter_check fails.
+                for name, tensor in itertools.chain(
+                    self.named_parameters(remove_duplicate=False), self.named_buffers(remove_duplicate=False)
+                ):
+                    if name in adapters_weights and tensor.device.type != "meta":
+                        if f".{adapter_name}." in name or name.endswith(f".{adapter_name}"):
+                            continue
+                        module_name, _, attr = name.rpartition(".")
+                        submodule = self.get_submodule(module_name) if module_name else self
+                        saved_shared_tensors.append((submodule, attr, tensor, tensor.detach().clone()))
 
             # load the weights into the model
             ignore_mismatched_sizes = kwargs.get("ignore_mismatched_sizes", False)
@@ -1718,8 +1783,20 @@ class PeftModel(PushToHubMixin, torch.nn.Module):
             if not is_trainable:
                 self.eval()
         except Exception:
-            if adapter_added and adapter_name in self.peft_config:
-                self.delete_adapter(adapter_name)
+            if adapter_added:
+                if adapter_name in self.peft_config:
+                    self.delete_adapter(adapter_name)
+                _unwrap_empty_wrappers(self, existing_wrappers)
+                if prev_targeted_module_names is not None:
+                    self.base_model.targeted_module_names[:] = prev_targeted_module_names
+                if prev_targeted_parameter_names is not None:
+                    self.base_model.targeted_parameter_names[:] = prev_targeted_parameter_names
+                if has_mutable_modules_to_save:
+                    self.modules_to_save = prev_mixed_modules_to_save
+                for submodule, attr, orig_tensor, saved_data in saved_shared_tensors:
+                    orig_tensor.data.copy_(saved_data)
+                    if getattr(submodule, attr) is not orig_tensor:
+                        setattr(submodule, attr, orig_tensor)
             raise
         return load_result
 

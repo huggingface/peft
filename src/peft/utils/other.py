@@ -1071,7 +1071,8 @@ class TrainableTokensWrapper(AuxiliaryTrainingWrapper):
             return
 
         new_active_adapter = new_active_adapters[0]
-        self.set_adapter(new_active_adapter)
+        if not self.active_adapters or new_active_adapter != self.active_adapters[0]:
+            self.set_adapter(new_active_adapter)
 
     def unload_and_optionally_merge_module(
         self, merge: bool, safe_merge: bool, adapter_names: Optional[list[str]]

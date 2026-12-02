@@ -423,7 +423,7 @@ class PeftCommonTester:
 
     def _test_load_adapter_failure(self, model_id, config_cls, config_kwargs, tmp_path):
         # Regression for #4127: if loading adapter weights fails, the newly added adapter must be rolled back without
-        # disturbing existing adapters, while a failed reload of an existing adapter must keep that adapter intact.
+        # disturbing existing adapters, while a failed reload of an existing adapter name must not delete it.
         with hub_online_once(model_id):
             model = self.transformers_class.from_pretrained(model_id).to(self.torch_device)
             config = config_cls(base_model_name_or_path=model_id, **config_kwargs)
