@@ -44,7 +44,6 @@ from peft.utils import (
     TRANSFORMERS_MODELS_TO_LORA_TARGET_MODULES_MAPPING,
     AuxiliaryTrainingWrapper,
     ModulesToSaveWrapper,
-    TrainableTokensWrapper,
     _freeze_adapter,
     _get_submodules,
     get_peft_model_state_dict,
@@ -52,7 +51,7 @@ from peft.utils import (
 )
 from peft.utils.integrations import TpInfo
 from peft.utils.merge_utils import dare_linear, dare_ties, magnitude_prune, task_arithmetic, ties
-from peft.utils.other import _copy_modules_to_save, get_pattern_key
+from peft.utils.other import get_pattern_key
 from peft.utils.save_and_load import _maybe_shard_state_dict_for_tp
 
 from .aqlm import dispatch_aqlm
@@ -884,16 +883,14 @@ class LoraModel(BaseTuner):
             rank_pattern={},
         )
         self.inject_adapter(self.model, adapter_name)
-        _copy_modules_to_save(self.model, adapters, adapter_name)
-        if trainable_token_configs:
-            for module in self.model.modules():
-                if isinstance(module, TrainableTokensWrapper) and adapter_name in module._adapters:
-                    source = next(adapter for adapter in adapters if adapter in module._adapters)
+        # Give the new adapter the trained modules_to_save / trainable tokens of the source adapter that has them
+        for module in self.model.modules():
+            if isinstance(module, AuxiliaryTrainingWrapper) and adapter_name in module._adapters:
+                source = next((adapter for adapter in adapters if adapter in module._adapters), None)
+                if source is not None:
+                    load_map = module.adapter_state_dict_load_map(adapter_name)
                     state_dict = module.adapter_state_dict(source, module.state_dict())
-                    with torch.no_grad():
-                        module.token_adapter.trainable_tokens_delta[adapter_name].copy_(
-                            state_dict["token_adapter.trainable_tokens_delta"]
-                        )
+                    module.load_state_dict({load_map[k]: v for k, v in state_dict.items()}, strict=False)
 
         # Do we really need that?
         _freeze_adapter(self.model, adapter_name)
