@@ -1132,9 +1132,11 @@ def _copy_modules_to_save(model: torch.nn.Module, adapters: list[str], adapter_n
     one (`add_weighted_adapter` allows at most one per module)."""
     for module in model.modules():
         if isinstance(module, ModulesToSaveWrapper) and adapter_name in module.modules_to_save:
-            sources = [adapter for adapter in adapters if adapter in module.modules_to_save]
-            if sources:
-                module.modules_to_save[adapter_name].load_state_dict(module.modules_to_save[sources[0]].state_dict())
+            source = next((adapter for adapter in adapters if adapter in module.modules_to_save), None)
+            if source is not None:
+                module.modules_to_save[adapter_name].load_state_dict(
+                    module.adapter_state_dict(source, module.state_dict())
+                )
 
 
 def _set_trainable(

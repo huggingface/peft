@@ -44,6 +44,7 @@ from peft.utils import (
     TRANSFORMERS_MODELS_TO_LORA_TARGET_MODULES_MAPPING,
     AuxiliaryTrainingWrapper,
     ModulesToSaveWrapper,
+    TrainableTokensWrapper,
     _freeze_adapter,
     _get_submodules,
     get_peft_model_state_dict,
@@ -856,6 +857,16 @@ class LoraModel(BaseTuner):
             svd_rank=svd_rank,
         )
 
+        trainable_token_configs = [
+            self.peft_config[adapter].trainable_token_indices
+            for adapter in adapters
+            if self.peft_config[adapter].trainable_token_indices is not None
+        ]
+        if len(trainable_token_configs) > 1:
+            raise ValueError(
+                "Cannot add weighted adapters when more than one source adapter has trainable_token_indices"
+            )
+
         modules_to_save = [name for adapter in adapters for name in self.peft_config[adapter].modules_to_save or []]
         # The scaling of each source adapter is already folded into the combined lora_A/lora_B weights below, so the
         # new adapter must have a scaling of exactly 1. With lora_alpha == r this only holds when use_rslora=False
@@ -868,11 +879,21 @@ class LoraModel(BaseTuner):
             lora_bias=any(self.peft_config[adapter].lora_bias for adapter in adapters),
             target_modules=new_target_modules,
             modules_to_save=list(dict.fromkeys(modules_to_save)) or None,
+            trainable_token_indices=trainable_token_configs[0] if trainable_token_configs else None,
             alpha_pattern={},
             rank_pattern={},
         )
         self.inject_adapter(self.model, adapter_name)
         _copy_modules_to_save(self.model, adapters, adapter_name)
+        if trainable_token_configs:
+            for module in self.model.modules():
+                if isinstance(module, TrainableTokensWrapper) and adapter_name in module._adapters:
+                    source = next(adapter for adapter in adapters if adapter in module._adapters)
+                    state_dict = module.adapter_state_dict(source, module.state_dict())
+                    with torch.no_grad():
+                        module.token_adapter.trainable_tokens_delta[adapter_name].copy_(
+                            state_dict["token_adapter.trainable_tokens_delta"]
+                        )
 
         # Do we really need that?
         _freeze_adapter(self.model, adapter_name)

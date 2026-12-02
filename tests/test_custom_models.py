@@ -4798,6 +4798,41 @@ class TestPeftCustomModel(PeftCommonTester):
         with pytest.raises(ValueError, match=msg):
             model.add_weighted_adapter(["default", "other"], weights=[1.0, 1.0], adapter_name="merged")
 
+    @pytest.mark.parametrize("source_first", [True, False])
+    def test_add_weighted_adapter_copies_trainable_token_indices(self, source_first):
+        model = ModelEmbConv1D()
+        config0 = LoraConfig(target_modules=["lin0"], trainable_token_indices={"emb": [0, 1]})
+        config1 = LoraConfig(target_modules=["lin0"])
+        model = get_peft_model(model, config0, adapter_name="source")
+        model.add_adapter("other", config1)
+
+        trainable_tokens = model.base_model.model.emb.token_adapter
+        with torch.no_grad():
+            trainable_tokens.trainable_tokens_delta["source"].add_(1.0)
+
+        adapters = ["source", "other"] if source_first else ["other", "source"]
+        model.add_weighted_adapter(adapters, weights=[1.0, 1.0], adapter_name="merged", combination_type="cat")
+
+        assert model.peft_config["merged"].trainable_token_indices == {"emb": [0, 1]}
+        assert trainable_tokens.token_indices["merged"] == trainable_tokens.token_indices["source"]
+        assert torch.equal(
+            trainable_tokens.trainable_tokens_delta["merged"], trainable_tokens.trainable_tokens_delta["source"]
+        )
+        assert (
+            trainable_tokens.trainable_tokens_delta["merged"] is not trainable_tokens.trainable_tokens_delta["source"]
+        )
+
+    def test_add_weighted_adapter_with_multiple_trainable_token_indices_raises(self):
+        model = ModelEmbConv1D()
+        config0 = LoraConfig(target_modules=["lin0"], trainable_token_indices={"emb": [0]})
+        config1 = LoraConfig(target_modules=["lin0"], trainable_token_indices={"emb": [1]})
+        model = get_peft_model(model, config0, adapter_name="default")
+        model.add_adapter("other", config1)
+
+        msg = "Cannot add weighted adapters when more than one source adapter has trainable_token_indices"
+        with pytest.raises(ValueError, match=msg):
+            model.add_weighted_adapter(["default", "other"], weights=[1.0, 1.0], adapter_name="merged")
+
     def test_multiple_adapters_seq_cls_mixed_modules_to_save_merging_adapters(self):
         # See issue 1574
         # This test is similar to test_multiple_adapters_mixed_modules_to_save_merging_adapters but uses a SEQ_CLS
