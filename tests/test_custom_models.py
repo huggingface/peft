@@ -4997,21 +4997,17 @@ class TestPeftCustomModel(PeftCommonTester):
     )
     @pytest.mark.parametrize("weights", [[1.0, 1.0], [0.5, -0.3]])
     @pytest.mark.parametrize(
-        "model_cls, target_module, ranks",
-        # the ranks fit the layer sizes: lin0 is 10 x 20, emb 100 x 5 and conv1d 5 x 1
-        [(MLP, "lin0", (8, 4)), (ModelEmbConv1D, "emb", (4, 1)), (ModelEmbConv1D, "conv1d", (1, 1))],
+        "layer_cls, layer_args",
+        [(nn.Linear, (20, 10)), (nn.Embedding, (100, 10)), (Conv1D, (10, 20))],
     )
-    def test_add_weighted_adapter_svd_lowrank_matches_svd(
-        self, combination_type, weights, model_cls, target_module, ranks
-    ):
-        # The default subspace of torch.svd_lowrank covers the whole range of the merged delta weight here, so it must
-        # give the same adapter as torch.linalg.svd. This covers Linear, Embedding and Conv1D (fan_in_fan_out) layers.
+    def test_add_weighted_adapter_svd_lowrank_matches_svd(self, combination_type, weights, layer_cls, layer_args):
+        # The default q spans the smaller layer dimension here, so the low-rank merge should match dense SVD.
         torch.manual_seed(0)
-        config = LoraConfig(target_modules=[target_module], r=ranks[0], init_lora_weights=False)
-        model = get_peft_model(model_cls(), config, adapter_name="adapter1")
-        model.add_adapter("adapter2", LoraConfig(target_modules=[target_module], r=ranks[1], init_lora_weights=False))
+        config = LoraConfig(target_modules=["0"], r=8, init_lora_weights=False)
+        model = get_peft_model(nn.Sequential(layer_cls(*layer_args)), config, adapter_name="adapter1")
+        model.add_adapter("adapter2", LoraConfig(target_modules=["0"], r=4, init_lora_weights=False))
         for adapter_name, svd_lowrank in [("dense", False), ("lowrank", True)]:
-            # same seed, so that the random DARE masks are identical
+            # same seed, so that the DARE masks match and the randomized low-rank decomposition is reproducible
             torch.manual_seed(1)
             model.add_weighted_adapter(
                 adapters=["adapter1", "adapter2"],
@@ -5022,28 +5018,30 @@ class TestPeftCustomModel(PeftCommonTester):
                 svd_lowrank=svd_lowrank,
             )
 
-        module = getattr(model.base_model.model, target_module)
+        module = model.base_model.model[0]
         dw_dense = module.get_delta_weight("dense")
         dw_lowrank = module.get_delta_weight("lowrank")
         assert torch.allclose(dw_lowrank, dw_dense, atol=1e-4, rtol=1e-4)
 
     def test_add_weighted_adapter_svd_lowrank_q_and_niter(self):
+        # Check the default and explicit q and niter arguments passed to torch.svd_lowrank.
         torch.manual_seed(0)
         config = LoraConfig(target_modules=["lin0"], r=4, init_lora_weights=False)
         model = get_peft_model(MLP(), config, adapter_name="adapter1")
-        model.add_adapter("adapter2", LoraConfig(target_modules=["lin0"], r=2, init_lora_weights=False))
+        model.add_adapter("adapter2", LoraConfig(target_modules=["lin0"], r=4, init_lora_weights=False))
 
         with patch("torch.svd_lowrank", wraps=torch.svd_lowrank) as mock_svd_lowrank:
-            # by default, q is the sum of the adapter ranks
-            model.add_weighted_adapter(["adapter1", "adapter2"], [1.0, 1.0], "default_q", svd_lowrank=True)
-            assert mock_svd_lowrank.call_args.kwargs == {"q": 6, "niter": 2}
-
-            # but at least the output rank and at most the size of lin0 (10 x 20)
-            model.add_weighted_adapter(
-                ["adapter1", "adapter2"], [1.0, 1.0], "large_rank", svd_rank=8, svd_lowrank=True
-            )
+            # The default q sums the input ranks even when the requested output rank is smaller.
+            model.add_weighted_adapter(["adapter1", "adapter2"], [1.0, 1.0], "default_q", svd_rank=3, svd_lowrank=True)
             assert mock_svd_lowrank.call_args.kwargs == {"q": 8, "niter": 2}
+
+            # A larger output rank raises the default q.
+            model.add_weighted_adapter(
+                ["adapter1", "adapter2"], [1.0, 1.0], "large_rank", svd_rank=9, svd_lowrank=True
+            )
+            assert mock_svd_lowrank.call_args.kwargs == {"q": 9, "niter": 2}
             model.delete_adapter("large_rank")
+            # The sum of ranks (4 + 10) exceeds the smaller dimension of lin0 (10 x 20), so q is capped at 10.
             model.add_adapter("adapter3", LoraConfig(target_modules=["lin0"], r=10, init_lora_weights=False))
             model.add_weighted_adapter(["adapter1", "adapter3"], [1.0, 1.0], "capped_q", svd_lowrank=True)
             assert mock_svd_lowrank.call_args.kwargs == {"q": 10, "niter": 2}

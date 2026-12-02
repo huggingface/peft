@@ -1036,7 +1036,7 @@ class LoraModel(BaseTuner):
         # based on https://github.com/kohya-ss/sd-scripts/blob/main/networks/svd_merge_lora.py#L114-L131
         if lowrank:
             if lowrank_q is None:
-                # for combination_type="svd", the weighted sum has rank <= sum(r), so this subspace contains all of it
+                # for combination_type="svd", the weighted sum has rank <= sum(r), so this upper bound for q should give good precision
                 lowrank_q = max(sum(target.r[adapter] for adapter in valid_adapters), new_rank)
                 lowrank_q = min(lowrank_q, *delta_weight.shape)
             U, S, V = torch.svd_lowrank(delta_weight, q=lowrank_q, niter=lowrank_niter)
