@@ -484,3 +484,44 @@ def test_lorafa_step_with_closure():
     grad = model.get_base_model()[0].lora_B["default"].weight.grad
     assert grad is not None
     assert torch.count_nonzero(grad) > 0
+
+
+def test_lorafa_projection_ignores_hardware_autocast(monkeypatch):
+    """The B-gradient projection must run in float32, not in a hardware-dependent autocast.
+
+    ``LoraFAOptimizer.step`` used to wrap ``grad_B @ AA_T_inv`` in a bf16 autocast whenever
+    ``is_bf16_available()`` was true. On accelerators that support bf16 this downcasts the
+    projection even when the training gradients (or the adapter weights) are fp32/fp16,
+    corrupting the optimizer update. Emulate such an accelerator on CPU by forcing the
+    capability check to true and assert the resulting moment matches the exact fp32 result.
+    """
+    monkeypatch.setattr(lorafa_module, "is_bf16_available", lambda: True)
+
+    torch.manual_seed(0)
+    model = get_peft_model(
+        torch.nn.Sequential(torch.nn.Linear(8, 8, bias=False)),
+        LoraConfig(target_modules=["0"], r=4, lora_alpha=8, init_lora_weights=False),
+    )
+    optimizer = create_lorafa_optimizer(model, 0.01)
+
+    layer = model.get_base_model()[0]
+    a = layer.lora_A["default"].weight
+    b = layer.lora_B["default"].weight
+    # Deterministic gradients large enough that a bf16 round-trip is measurable.
+    grad = torch.randn_like(b) * 0.5
+    b.grad = grad
+
+    optimizer.step()
+
+    delta = 1e-8
+    aa_t_inv = torch.linalg.pinv(a @ a.T + delta * torch.eye(a.shape[0]))
+    scale = layer.scaling["default"]
+    expected_grad_b = (1.0 / scale**2) * (grad.float() @ aa_t_inv)
+
+    state = optimizer.state["base_model.model.0.lora"]
+    beta1 = optimizer.param_groups[0]["betas"][0]
+    expected_exp_avg_b = expected_grad_b * (1.0 - beta1)
+
+    assert torch.allclose(state["exp_avg_B"], expected_exp_avg_b, rtol=1e-5, atol=1e-6), (
+        "LoRA-FA gradient projection must be computed in float32 regardless of hardware bf16 support"
+    )

@@ -24,12 +24,11 @@ from collections.abc import Callable, Iterable
 from typing import Any, overload
 
 import torch
-from accelerate.utils.imports import is_bf16_available
-from torch import autocast, nn
+from accelerate.utils.imports import is_bf16_available  # noqa: F401 - kept for test monkeypatching of hardware capability
+from torch import nn
 from torch.optim import Optimizer
 
 from ..peft_model import PeftModel
-from ..utils.other import infer_device
 
 
 class LoraFAOptimizer(Optimizer):
@@ -160,13 +159,14 @@ class LoraFAOptimizer(Optimizer):
                     AA_T = A @ A.T
                     AA_T_inv = torch.linalg.pinv(AA_T + delta * torch.eye(A.shape[0]).to(A.device))
 
-                    device_type = infer_device()
-
-                    if is_bf16_available():
-                        with autocast(device_type=device_type, dtype=torch.bfloat16):
-                            grad_B = (1 / scaling_factor**2) * (grad_B_orin @ AA_T_inv)
-                    else:
-                        grad_B = (1 / scaling_factor**2) * (grad_B_orin @ AA_T_inv)
+                    # `AA_T_inv` is computed in float32 (`torch.linalg.pinv` does not support
+                    # half precision), so the projection must run in float32 as well. Using an
+                    # autocast based on hardware capability (`is_bf16_available`) silently
+                    # downcasts the matmul to bf16 even when training in fp16 or fp32, losing
+                    # precision in the optimizer update and, for fp32 gradients, introducing
+                    # avoidable error. Compute in float32 and cast back to the gradient dtype
+                    # instead, which is both correct and independent of the accelerator.
+                    grad_B = (1 / scaling_factor**2) * (grad_B_orin.float() @ AA_T_inv)
 
                     if grad_B.dtype != B.grad.dtype:
                         grad_B = grad_B.to(B.grad.dtype)
