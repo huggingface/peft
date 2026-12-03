@@ -438,10 +438,10 @@ class LoraLayer(BaseTunerLayer):
         """
         Synchronize LoRA parameters added after FSDP2 sharded the base model.
 
-        1. Broadcast each parameter's local value from rank 0 of each replica group so that
-           independently initialized replicas start with the same weights.
-        2. Register a hook on each parameter to average its accumulated gradient across replicas
-           when gradient synchronization is enabled.
+        1. Broadcast each parameter's local value from rank 0 of each replica group so that independently initialized
+           replicas start with the same weights.
+        2. Register a hook on each parameter to average its accumulated gradient across replicas when gradient
+           synchronization is enabled.
         """
         groups = getattr(self, "_lora_fsdp_replica_groups", ())
         if not groups:

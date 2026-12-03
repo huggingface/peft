@@ -239,8 +239,8 @@ class LoraModel(BaseTuner):
     @contextmanager
     def no_sync_adapter_gradients(self):
         """
-        Disable gradient synchronization over FSDP2 replicas for LoRA adapters.
-        This is useful to control when to synchronize, for example after gradient accumulation.
+        Disable gradient synchronization over FSDP2 replicas for LoRA adapters. This is useful to control when to
+        synchronize, for example after gradient accumulation.
         """
         state = self._adapter_gradient_sync
         previous = state.enabled
