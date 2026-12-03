@@ -1779,6 +1779,7 @@ class PeftCommonTester:
             model.delete_adapter(adapter_to_delete)
             assert adapter_to_delete not in model.peft_config
             assert model.active_adapters == ["default"]
+            assert model.active_adapter == "default"
 
             key_list = [key for key, _ in model.named_modules()]
             for key in key_list:
@@ -1804,6 +1805,11 @@ class PeftCommonTester:
             model.delete_adapter("default")
             assert "default" not in model.peft_config
             assert model.active_adapters == []
+            assert model.active_adapter == []
+            assert not model.has_active_enabled_adapter
+            assert model.active_peft_config is None
+            with model.disable_adapter():
+                pass
 
             for module in model.modules():
                 if isinstance(module, AuxiliaryTrainingWrapper):
@@ -1816,8 +1822,8 @@ class PeftCommonTester:
                     assert "default" not in module.token_adapter.trainable_tokens_original
 
             input = self.prepare_inputs_for_testing()
-            # note: we cannot call model(**input) because PeftModel always expects there to be at least one adapter
             model.base_model(**input)  # should not raise an error
+            model(**input)  # should fall back to the base model cleanly without raising
 
     def _test_delete_inactive_adapter(self, model_id, config_cls, config_kwargs):
         if config_cls == AdaLoraConfig:
@@ -1838,6 +1844,7 @@ class PeftCommonTester:
             model.delete_adapter(adapter_to_delete)
             assert adapter_to_delete not in model.peft_config
             assert model.active_adapters == ["default"]
+            assert model.active_adapter == "default"
 
             key_list = [key for key, _ in model.named_modules()]
             for key in key_list:
@@ -1863,6 +1870,11 @@ class PeftCommonTester:
             model.delete_adapter("default")
             assert "default" not in model.peft_config
             assert model.active_adapters == []
+            assert model.active_adapter == []
+            assert not model.has_active_enabled_adapter
+            assert model.active_peft_config is None
+            with model.disable_adapter():
+                pass
 
             for module in model.modules():
                 if isinstance(module, AuxiliaryTrainingWrapper):
@@ -1875,8 +1887,8 @@ class PeftCommonTester:
                     assert "default" not in module.token_adapter.trainable_tokens_original
 
             input = self.prepare_inputs_for_testing()
-            # note: we cannot call model(**input) because PeftModel always expects there to be at least one adapter
             model.base_model(**input)  # should not raise an error
+            model(**input)  # should fall back to the base model cleanly without raising
 
     def _test_delete_unknown_adapter_raises(self, model_id, config_cls, config_kwargs):
         # Check that we get a nice error message when trying to delete an adapter that does not exist.

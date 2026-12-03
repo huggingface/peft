@@ -4414,7 +4414,46 @@ class TestPeftCustomModel(PeftCommonTester):
         # delete an inactive adapter, should not affect the active adapter
         model.delete_adapter("adapter2")
         assert model.active_adapters == ["adapter1"]
+        assert model.active_adapter == "adapter1"
         model(**inputs)  # does not raise
+
+        # delete the last adapter, should clear active_adapter and fall back to base model cleanly
+        model.delete_adapter("adapter1")
+        assert model.active_adapters == []
+        assert model.active_adapter == []
+        assert not model.has_active_enabled_adapter
+        assert model.active_peft_config is None
+        with model.disable_adapter():
+            pass
+        with torch.no_grad():
+            assert torch.allclose(model(**inputs), model.get_base_model()(**inputs))
+
+    def test_delete_adapter_with_multiple_simultaneously_active_adapters(self):
+        config0 = LoraConfig(target_modules=["lin0"])
+        config1 = LoraConfig(target_modules=["lin0"])
+        config2 = LoraConfig(target_modules=["lin0"])
+        model = get_peft_model(MLP(), config0, adapter_name="adapter0").to(self.torch_device)
+        model.add_adapter("adapter1", config1)
+        model.add_adapter("adapter2", config2)
+        model.base_model.set_adapter(["adapter0", "adapter1", "adapter2"])
+
+        inputs = self.prepare_inputs_for_testing()
+        model.delete_adapter("adapter0")
+        assert model.active_adapters == ["adapter1", "adapter2"]
+        assert model.active_adapter in model.active_adapters
+        assert model.active_peft_config == model.peft_config[model.active_adapter]
+        model(**inputs)  # does not raise
+
+        model.delete_adapter("adapter1")
+        assert model.active_adapters == ["adapter2"]
+        assert model.active_adapter == "adapter2"
+        model(**inputs)  # does not raise
+
+        model.delete_adapter("adapter2")
+        assert model.active_adapters == []
+        assert model.active_adapter == []
+        with torch.no_grad():
+            assert torch.allclose(model(**inputs), model.get_base_model()(**inputs))
 
     def test_delete_adapter_multiple_adapters_with_modules_to_save(self):
         # There are 3 adapters. Adapter 0 has modules_to_save. Delete it, we should switch to adapter 1, which does not

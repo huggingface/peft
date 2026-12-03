@@ -322,6 +322,7 @@ class PeftMixedModel(PushToHubMixin, torch.nn.Module):
             )
 
         self.base_model.delete_adapter(adapter_name)
+        self._sync_active_adapter()
 
     def merge_and_unload(self, *args: Any, **kwargs: Any):
         r"""

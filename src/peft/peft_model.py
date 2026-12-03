@@ -269,7 +269,10 @@ class PeftModel(PushToHubMixin, torch.nn.Module):
         are no active adapters (enabled but inactive). They are two separate mechanisms but sometimes it is helpful to
         know whether the model has any active/enabled adapter at all.
         """
-        if self.peft_config[self.active_adapter].is_prompt_learning:
+        peft_config = self.active_peft_config
+        if peft_config is None:
+            return False
+        if peft_config.is_prompt_learning:
             return not self._adapters_disabled
 
         return not self._adapters_disabled or not self.active_adapters
@@ -1020,7 +1023,14 @@ class PeftModel(PushToHubMixin, torch.nn.Module):
         ```
         """
         was_disabled = self._adapters_disabled
-        if self.peft_config[self.active_adapter].is_prompt_learning:
+        peft_config = self.active_peft_config
+        is_prompt_learning = peft_config.is_prompt_learning if peft_config is not None else self._is_prompt_learning
+        is_adaption_prompt = (
+            peft_config.is_adaption_prompt
+            if peft_config is not None
+            else getattr(self, "peft_type", None) == PeftType.ADAPTION_PROMPT
+        )
+        if is_prompt_learning:
             try:
                 # TODO: consider replacing this patching of methods with a more robust mechanism: setting a flag and
                 # letting the underlying methods deal with it, same as how LoRA does it.
@@ -1035,7 +1045,7 @@ class PeftModel(PushToHubMixin, torch.nn.Module):
                 self.prepare_inputs_for_generation = old_prepare_inputs_for_generation
                 self._adapters_disabled = was_disabled
 
-        elif self.peft_config[self.active_adapter].is_adaption_prompt:
+        elif is_adaption_prompt:
             try:
                 if not was_disabled:
                     self.base_model.disable_adapter_layers()
@@ -1081,7 +1091,9 @@ class PeftModel(PushToHubMixin, torch.nn.Module):
         """
         Returns the base model.
         """
-        return self.base_model if self.active_peft_config.is_prompt_learning else self.base_model.model
+        peft_config = self.active_peft_config
+        is_prompt_learning = peft_config.is_prompt_learning if peft_config is not None else self._is_prompt_learning
+        return self.base_model if is_prompt_learning else self.base_model.model
 
     def add_adapter(
         self,
@@ -1164,6 +1176,13 @@ class PeftModel(PushToHubMixin, torch.nn.Module):
                 adapter_name=adapter_name, autocast_adapter_dtype=autocast_adapter_dtype
             )
 
+    def _sync_active_adapter(self) -> None:
+        new_active_adapters = self.active_adapters
+        if not new_active_adapters:
+            self.active_adapter = []
+        elif isinstance(self.active_adapter, list) or self.active_adapter not in new_active_adapters:
+            self.active_adapter = new_active_adapters[0]
+
     def delete_adapter(self, adapter_name: str) -> None:
         """
         Deletes an existing adapter.
@@ -1197,13 +1216,10 @@ class PeftModel(PushToHubMixin, torch.nn.Module):
             return
 
         self.base_model.delete_adapter(adapter_name=adapter_name)
-        new_active_adapters = self.active_adapters
-        num_adapters = len(new_active_adapters)
-        # Note: PeftModel assumes that there is exactly one active adapter, so we should theoretically raise if
-        # num_adapters != 1. However, we have allowed this in the past (maybe inadvertently), so we let it slip and
-        # don't introduce a backwards incompatibility by raising an error.
-        if num_adapters == 1:
-            self.active_adapter = new_active_adapters[0]
+        # Note: PeftModel assumes that there is at most one active adapter name stored in `self.active_adapter`.
+        # Keep `self.active_adapter` synchronized with `self.active_adapters` even when zero or multiple active
+        # adapters remain.
+        self._sync_active_adapter()
 
     @property
     def modules_to_save(self) -> Optional[set[str]]:
@@ -1912,7 +1928,11 @@ class PeftModel(PushToHubMixin, torch.nn.Module):
         return getattr(self.base_model, "dtype", None)
 
     @property
-    def active_peft_config(self):
+    def active_peft_config(self) -> Optional[PeftConfig]:
+        if not self.active_adapter:
+            return None
+        if isinstance(self.active_adapter, list):
+            return self.peft_config[self.active_adapter[0]]
         return self.peft_config[self.active_adapter]
 
     def _adjust_prompt_learning_kwargs(
@@ -2029,7 +2049,7 @@ class PeftModel(PushToHubMixin, torch.nn.Module):
         Normally, this works if the PEFT method is additive, i.e. W' = W_base + delta_weight.
         """
         peft_config = self.active_peft_config
-        if peft_config.is_prompt_learning:
+        if peft_config is not None and peft_config.is_prompt_learning:
             return False
 
         if not hasattr(self.base_model, "supports_lora_conversion"):
@@ -2163,10 +2183,10 @@ class PeftModelForSequenceClassification(PeftModel):
     ):
         return_dict = return_dict if return_dict is not None else getattr(self.config, "return_dict", True)
         peft_config = self.active_peft_config
-        if not peft_config.is_prompt_learning:
+        if peft_config is None or not peft_config.is_prompt_learning:
             with self._enable_peft_forward_hooks(**kwargs):
                 kwargs = {k: v for k, v in kwargs.items() if k not in self.special_peft_forward_args}
-                if peft_config.peft_type == PeftType.POLY:
+                if peft_config is not None and peft_config.peft_type == PeftType.POLY:
                     kwargs["task_ids"] = task_ids
                 return self.base_model(
                     input_ids=input_ids,
@@ -2343,7 +2363,7 @@ class PeftModelForCausalLM(PeftModel):
     ):
         peft_config = self.active_peft_config
 
-        if not peft_config.is_prompt_learning:
+        if peft_config is None or not peft_config.is_prompt_learning:
             # Adds alora_offsets to kwargs if relevant. No other modifications.
             kwargs = get_alora_offsets_for_forward(self, input_ids, inputs_embeds, **kwargs)
             if self.base_model.config.model_type == "mpt":
@@ -2359,7 +2379,7 @@ class PeftModelForCausalLM(PeftModel):
                     **kwargs,
                 )
 
-            if peft_config.peft_type == PeftType.POLY:
+            if peft_config is not None and peft_config.peft_type == PeftType.POLY:
                 kwargs["task_ids"] = task_ids
 
             with self._enable_peft_forward_hooks(**kwargs):
@@ -2488,7 +2508,7 @@ class PeftModelForCausalLM(PeftModel):
         else:
             self.base_model.generation_config = self.generation_config
         try:
-            if not peft_config.is_prompt_learning:
+            if peft_config is None or not peft_config.is_prompt_learning:
                 # Adds alora_offsets to kwargs if relevant. No other changes.
                 kwargs = get_alora_offsets_for_generate(self, *args, **kwargs)
                 with self._enable_peft_forward_hooks(*args, **kwargs):
@@ -2512,9 +2532,9 @@ class PeftModelForCausalLM(PeftModel):
         # initial input)
         is_prefill = (model_kwargs.get("cache_position") is not None) and (model_kwargs["cache_position"][0] == 0)
 
-        if peft_config.peft_type == PeftType.POLY:
+        if peft_config is not None and peft_config.peft_type == PeftType.POLY:
             model_kwargs["task_ids"] = task_ids
-        if peft_config.is_prompt_learning:
+        if peft_config is not None and peft_config.is_prompt_learning:
             if model_kwargs.get(cache_name) is not None:
                 # change in the logic of `prepare_inputs_for_generation` makes the below code necessary
                 # In prompt learning methods, past key values are longer when compared to the `input_ids`.
@@ -2663,8 +2683,8 @@ class PeftModelForSeq2SeqLM(PeftModel):
         **kwargs,
     ):
         peft_config = self.active_peft_config
-        if not peft_config.is_prompt_learning:
-            if peft_config.peft_type == PeftType.POLY:
+        if peft_config is None or not peft_config.is_prompt_learning:
+            if peft_config is not None and peft_config.peft_type == PeftType.POLY:
                 kwargs["task_ids"] = task_ids
 
             with self._enable_peft_forward_hooks(**kwargs):
@@ -2777,7 +2797,7 @@ class PeftModelForSeq2SeqLM(PeftModel):
         peft_config = self.active_peft_config
         self.base_model.prepare_inputs_for_generation = self.prepare_inputs_for_generation
         try:
-            if not peft_config.is_prompt_learning:
+            if peft_config is None or not peft_config.is_prompt_learning:
                 with self._enable_peft_forward_hooks(**kwargs):
                     kwargs = {k: v for k, v in kwargs.items() if k not in self.special_peft_forward_args}
                     outputs = self.base_model.generate(**kwargs)
@@ -2833,9 +2853,9 @@ class PeftModelForSeq2SeqLM(PeftModel):
         peft_config = self.active_peft_config
         model_kwargs = self.base_model_prepare_inputs_for_generation(*args, **kwargs)
         cache_name = get_transformers_cache_name()
-        if peft_config.peft_type == PeftType.POLY:
+        if peft_config is not None and peft_config.peft_type == PeftType.POLY:
             model_kwargs["task_ids"] = task_ids
-        elif peft_config.peft_type in (PeftType.PREFIX_TUNING, PeftType.CARTRIDGE):
+        elif peft_config is not None and peft_config.peft_type in (PeftType.PREFIX_TUNING, PeftType.CARTRIDGE):
             past_key_values = model_kwargs.get(cache_name, None)
             # check prefill stage
             is_prefill_stage = kwargs.get("is_first_iteration")
@@ -2977,10 +2997,10 @@ class PeftModelForTokenClassification(PeftModel):
         peft_config = self.active_peft_config
         return_dict = return_dict if return_dict is not None else getattr(self.config, "return_dict", True)
 
-        if not peft_config.is_prompt_learning:
+        if peft_config is None or not peft_config.is_prompt_learning:
             with self._enable_peft_forward_hooks(**kwargs):
                 kwargs = {k: v for k, v in kwargs.items() if k not in self.special_peft_forward_args}
-                if peft_config.peft_type == PeftType.POLY:
+                if peft_config is not None and peft_config.peft_type == PeftType.POLY:
                     kwargs["task_ids"] = task_ids
                 return self.base_model(
                     input_ids=input_ids,
@@ -3207,8 +3227,8 @@ class PeftModelForQuestionAnswering(PeftModel):
         peft_config = self.active_peft_config
         return_dict = return_dict if return_dict is not None else getattr(self.config, "return_dict", True)
 
-        if not peft_config.is_prompt_learning:
-            if peft_config.peft_type == PeftType.POLY:
+        if peft_config is None or not peft_config.is_prompt_learning:
+            if peft_config is not None and peft_config.peft_type == PeftType.POLY:
                 kwargs["task_ids"] = task_ids
 
             with self._enable_peft_forward_hooks(**kwargs):
@@ -3385,8 +3405,8 @@ class PeftModelForFeatureExtraction(PeftModel):
         **kwargs,
     ):
         peft_config = self.active_peft_config
-        if not peft_config.is_prompt_learning:
-            if peft_config.peft_type == PeftType.POLY:
+        if peft_config is None or not peft_config.is_prompt_learning:
+            if peft_config is not None and peft_config.peft_type == PeftType.POLY:
                 kwargs["task_ids"] = task_ids
 
             with self._enable_peft_forward_hooks(**kwargs):
