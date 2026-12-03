@@ -24,7 +24,6 @@ from typing import Any, Optional, Self, Union
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
-from accelerate.state import GradientState
 from torch import nn
 from transformers.pytorch_utils import Conv1D
 
@@ -442,16 +441,13 @@ class LoraLayer(BaseTunerLayer):
 
         from torch.distributed.tensor import DTensor
 
-        gradient_state = GradientState()
-
         def local(tensor):
             return tensor.to_local() if isinstance(tensor, DTensor) else tensor
 
         def average_gradient(param):
-            if gradient_state.sync_gradients:
-                grad = local(param.grad)
-                for group in groups:
-                    dist.all_reduce(grad, op=dist.ReduceOp.AVG, group=group)
+            grad = local(param.grad)
+            for group in groups:
+                dist.all_reduce(grad, op=dist.ReduceOp.AVG, group=group)
 
         # These factors were added after fully_shard. A TP-sharded factor still
         # has a replica of its local shard on each FSDP data rank.
