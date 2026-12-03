@@ -19,8 +19,8 @@ import os
 import re
 import warnings
 from contextlib import contextmanager
-from dataclasses import replace
-from functools import partial, reduce
+from dataclasses import dataclass, replace
+from functools import cached_property, partial, reduce
 from typing import Literal, Optional, Union
 
 import packaging.version
@@ -150,6 +150,11 @@ def add_lora_tp_hooks_dtensor(tp_module: nn.Module, tp_plan_name: str, device_me
     style.install_forward(tp_module, device_mesh)
 
 
+@dataclass
+class _AdapterGradientSync:
+    enabled: bool = True
+
+
 class LoraModel(BaseTuner):
     """
     Creates Low Rank Adapter (LoRA) model from a pretrained transformers model.
@@ -226,6 +231,24 @@ class LoraModel(BaseTuner):
     prefix: str = "lora_"
     tuner_layer_cls = LoraLayer
     target_module_mapping = TRANSFORMERS_MODELS_TO_LORA_TARGET_MODULES_MAPPING
+
+    @cached_property
+    def _adapter_gradient_sync(self):
+        return _AdapterGradientSync()
+
+    @contextmanager
+    def no_sync_adapter_gradients(self):
+        """
+        Disable gradient synchronization over FSDP2 replicas for LoRA adapters.
+        This is useful to control when to synchronize, for example after gradient accumulation.
+        """
+        state = self._adapter_gradient_sync
+        previous = state.enabled
+        state.enabled = False
+        try:
+            yield
+        finally:
+            state.enabled = previous
 
     def _prepare_model(self, peft_config: LoraConfig, model: nn.Module):
         r"""
@@ -452,6 +475,7 @@ class LoraModel(BaseTuner):
         groups = self._get_fsdp_replica_groups()
         if groups:
             lora_module._lora_fsdp_replica_groups = groups
+            lora_module._adapter_gradient_sync = self._adapter_gradient_sync
             lora_module._sync_fsdp_lora_weights(adapter_name)
 
     def _get_fsdp_replica_groups(self):

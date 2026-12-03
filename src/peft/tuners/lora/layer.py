@@ -444,7 +444,11 @@ class LoraLayer(BaseTunerLayer):
         def local(tensor):
             return tensor.to_local() if isinstance(tensor, DTensor) else tensor
 
+        sync_state = self._adapter_gradient_sync
+
         def average_gradient(param):
+            if not sync_state.enabled:
+                return
             grad = local(param.grad)
             for group in groups:
                 dist.all_reduce(grad, op=dist.ReduceOp.AVG, group=group)
