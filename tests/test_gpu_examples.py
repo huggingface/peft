@@ -6909,13 +6909,12 @@ class TestTransformerEngine:
 
 
 @pytest.mark.skipif(not hasattr(torch, "float8_e4m3fn"), reason="Platform does not support torch.float8_e4m3fn")
-@require_torch_gpu
+@require_non_cpu
 @pytest.mark.single_gpu_tests
 class TestDtypeFp8:
     """Tests that float8 models work.
 
-    Note that at this time, these lower dtypes require a GPU, so these tests cannot be added to the standard CPU test
-    suite.
+    These lower dtypes require a CUDA or XPU device, so these tests cannot be added to the standard CPU test suite.
     """
 
     @pytest.fixture(scope="class", autouse=True)
@@ -7084,10 +7083,13 @@ def _setup_dist(rank, world_size, init_method):
     os.environ["LOCAL_RANK"] = str(rank)
     os.environ["RANK"] = str(rank)
     os.environ["WORLD_SIZE"] = str(world_size)
-    if torch.cuda.is_available():
-        dist.init_process_group(backend="nccl", init_method=init_method, rank=rank, world_size=world_size)
-    else:
-        dist.init_process_group(backend="gloo", init_method=init_method, rank=rank, world_size=world_size)
+    torch.get_device_module(torch_device).set_device(rank)
+    dist.init_process_group(
+        backend=dist.get_default_backend_for_device(torch_device),
+        init_method=init_method,
+        rank=rank,
+        world_size=world_size,
+    )
 
 
 def _teardown_dist():
@@ -7120,8 +7122,7 @@ def _test_lora_weight_synchronization(rank, world_size, init_lora_weights, lora_
     torch.manual_seed(rank)
     model = get_peft_model(model, lora_config)
 
-    torch.cuda.set_device(rank)
-    device = torch.device("cuda", rank)
+    device = torch.device(torch_device, rank)
     model.to(device)
 
     tokenizer = AutoTokenizer.from_pretrained(TINY_MODEL_ID)
@@ -7195,8 +7196,7 @@ def _test_lora_gradient_synchronization(rank, world_size):
     lora_config = LoraConfig(r=4, target_modules=TARGET_MODULES, init_lora_weights=True)
     model = get_peft_model(model, lora_config)
 
-    torch.cuda.set_device(rank)
-    device = torch.device("cuda", rank)
+    device = torch.device(torch_device, rank)
     model.to(device)
 
     tokenizer = AutoTokenizer.from_pretrained(TINY_MODEL_ID)
@@ -7259,8 +7259,7 @@ def _test_load_from_checkpoint(rank, world_size, tmp_dir):
 
     dist.barrier()
 
-    torch.cuda.set_device(rank)
-    device = torch.device("cuda", rank)
+    device = torch.device(torch_device, rank)
 
     tp_base = AutoModelForCausalLM.from_pretrained(TINY_MODEL_ID, **_get_tp_kwargs(tp_plan=TP_PLAN))
     tp_base.to(device)
@@ -7319,8 +7318,7 @@ def _test_save_unsharded_weights(rank, world_size, tmp_dir_reference, tmp_dir_tp
 
     dist.barrier()
 
-    torch.cuda.set_device(rank)
-    device = torch.device("cuda", rank)
+    device = torch.device(torch_device, rank)
 
     tp_base = AutoModelForCausalLM.from_pretrained(TINY_MODEL_ID, **_get_tp_kwargs(tp_plan=TP_PLAN))
     tp_base.to(device)
@@ -7366,8 +7364,7 @@ def _test_save_gathers_only_adapter_weights(rank, world_size):
     from torch.distributed.tensor import DTensor
     from transformers.integrations import tensor_parallel
 
-    torch.cuda.set_device(rank)
-    device = torch.device("cuda", rank)
+    device = torch.device(torch_device, rank)
 
     model = AutoModelForCausalLM.from_pretrained(TINY_MODEL_ID, **_get_tp_kwargs(tp_plan=TP_PLAN))
     model.to(device)
@@ -7403,8 +7400,7 @@ def _test_save_gathers_only_adapter_weights(rank, world_size):
 
 def _test_multiple_adapters(rank, world_size):
     """Two LoRA adapters coexist on a TP model and can be switched between."""
-    torch.cuda.set_device(rank)
-    device = torch.device("cuda", rank)
+    device = torch.device(torch_device, rank)
     model = AutoModelForCausalLM.from_pretrained(TINY_MODEL_ID, **_get_tp_kwargs(tp_plan=TP_PLAN))
     model.to(device)
 
@@ -7433,8 +7429,7 @@ def _test_load_adapter_forward(rank, world_size, tmp_dir_reference):
     """
     from torch.distributed.tensor import DTensor
 
-    torch.cuda.set_device(rank)
-    device = torch.device("cuda", rank)
+    device = torch.device(torch_device, rank)
 
     if rank == 0:
         plain_model = AutoModelForCausalLM.from_pretrained(TINY_MODEL_ID)
@@ -7490,8 +7485,7 @@ def _test_load_adapter_save(rank, world_size, tmp_dir_reference, tmp_dir_tp):
 
     dist.barrier()
 
-    torch.cuda.set_device(rank)
-    device = torch.device("cuda", rank)
+    device = torch.device(torch_device, rank)
 
     tp_base = AutoModelForCausalLM.from_pretrained(TINY_MODEL_ID, **_get_tp_kwargs(tp_plan=TP_PLAN))
     tp_base.load_adapter(tmp_dir_reference)
@@ -7529,7 +7523,7 @@ def _test_load_adapter_save(rank, world_size, tmp_dir_reference, tmp_dir_tp):
             )
 
 
-@require_torch_gpu
+@require_torch_multi_accelerator
 @pytest.mark.multi_gpu_tests
 class TestLoraTensorParallel:
     def _spawn(self, fn, *extra_args):
