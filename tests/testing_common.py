@@ -28,6 +28,7 @@ import torch
 import yaml
 from diffusers import StableDiffusionPipeline
 from packaging import version
+from safetensors import SafetensorError
 from safetensors.torch import load_file, save_file
 
 from peft import (
@@ -419,6 +420,82 @@ class PeftCommonTester:
             assert config.inference_mode is inference_mode
             with open(successful_save_dir / "adapter_config.json", encoding="utf-8") as file:
                 assert json.load(file)["inference_mode"] is True
+
+    def _test_load_adapter_failure(self, model_id, config_cls, config_kwargs, tmp_path):
+        # Regression for #4127: if loading adapter weights fails, the newly added adapter must be rolled back without
+        # disturbing existing adapters, while a failed reload of an existing adapter name must not delete it.
+        with hub_online_once(model_id):
+            model = self.transformers_class.from_pretrained(model_id).to(self.torch_device)
+            config = config_cls(base_model_name_or_path=model_id, **config_kwargs)
+            model = get_peft_model(model, config)
+            model.eval()
+
+            valid_dir = tmp_path / "valid"
+            model.save_pretrained(valid_dir)
+
+            broken_dir = tmp_path / "broken"
+            shutil.copytree(valid_dir, broken_dir)
+            (broken_dir / "adapter_model.safetensors").write_bytes(b"bad")
+
+            dummy_input = self.prepare_inputs_for_testing()
+            with torch.inference_mode():
+                expected_output = model(**dummy_input)[0]
+
+            with pytest.raises(SafetensorError):
+                model.load_adapter(
+                    broken_dir,
+                    adapter_name="broken",
+                    torch_device=self.torch_device,
+                    low_cpu_mem_usage=True,
+                )
+
+            assert "broken" not in model.peft_config
+            assert model.active_adapters == ["default"]
+            assert not any(p.is_meta for p in model.parameters())
+            for module in model.modules():
+                attributes_to_check = getattr(module, "adapter_layer_names", []) + getattr(
+                    module, "other_param_names", []
+                )
+                for attr in attributes_to_check:
+                    assert "broken" not in attrgetter(attr)(module)
+                if isinstance(module, AuxiliaryTrainingWrapper):
+                    assert "broken" not in module._adapters
+                if isinstance(module, ModulesToSaveWrapper):
+                    assert "broken" not in module.modules_to_save
+                elif isinstance(module, TrainableTokensWrapper):
+                    assert "broken" not in module.token_adapter.trainable_tokens_delta
+                    assert "broken" not in module.token_adapter.trainable_tokens_original
+            with pytest.raises(ValueError):
+                model.set_adapter("broken")
+            with torch.inference_mode():
+                assert torch.allclose(model(**dummy_input)[0], expected_output)
+
+            # Reloading an existing adapter name that fails to read must leave the existing adapter intact.
+            with pytest.raises(SafetensorError):
+                model.load_adapter(
+                    broken_dir,
+                    adapter_name="default",
+                    torch_device=self.torch_device,
+                    low_cpu_mem_usage=True,
+                )
+            assert "default" in model.peft_config
+            assert model.active_adapters == ["default"]
+            with torch.inference_mode():
+                assert torch.allclose(model(**dummy_input)[0], expected_output)
+
+            # Retrying the same name with a valid checkpoint must succeed after rollback.
+            model.load_adapter(
+                valid_dir,
+                adapter_name="broken",
+                torch_device=self.torch_device,
+                low_cpu_mem_usage=True,
+            )
+            assert "broken" in model.peft_config
+            assert not any(p.is_meta for p in model.parameters())
+            model.set_adapter("broken")
+            model.eval()
+            with torch.inference_mode():
+                assert torch.allclose(model(**dummy_input)[0], expected_output)
 
     def _test_load_no_warning(self, model_id, config_cls, config_kwargs, recwarn, tmp_path):
         # A valid checkpoint must load without any warning about missing or unexpected adapter keys, whether it is

@@ -23,6 +23,7 @@ import unittest
 import pytest
 import torch
 from parameterized import parameterized
+from safetensors import SafetensorError
 from torch import nn
 from transformers import AutoModelForCausalLM
 
@@ -1110,3 +1111,45 @@ class TestMixedAdapterLoading:
         assert all(param.requires_grad == second_trainable for param in second_parameters)
         assert model.active_adapters == ["default"]
         torch.testing.assert_close(model(inputs), expected_output)
+
+    @pytest.mark.parametrize("low_cpu_mem_usage", [False, True])
+    def test_load_adapter_failure_rolls_back(self, tmp_path, low_cpu_mem_usage):
+        # Regression for #4127: PeftMixedModel.load_adapter delegates to PeftModel.load_adapter and must roll back
+        # newly added adapters when weight loading fails.
+        base_model = SimpleNet()
+
+        first_config = LoraConfig(target_modules=["lin0"], init_lora_weights=False)
+        first_model = get_peft_model(copy.deepcopy(base_model), first_config)
+        first_model.save_pretrained(tmp_path / "first")
+
+        second_config = LoHaConfig(target_modules=["lin0"], init_weights=False)
+        second_model = get_peft_model(copy.deepcopy(base_model), second_config)
+        second_model.save_pretrained(tmp_path / "valid_second")
+
+        broken_dir = tmp_path / "broken_second"
+        broken_dir.mkdir()
+        (broken_dir / "adapter_config.json").write_bytes(
+            (tmp_path / "valid_second" / "adapter_config.json").read_bytes()
+        )
+        (broken_dir / "adapter_model.safetensors").write_bytes(b"bad")
+
+        model = PeftMixedModel.from_pretrained(copy.deepcopy(base_model), tmp_path / "first")
+        model.eval()
+        inputs = torch.ones(2, 10)
+        with torch.inference_mode():
+            expected_output = model(inputs)
+
+        with pytest.raises(SafetensorError):
+            model.load_adapter(broken_dir, "broken", low_cpu_mem_usage=low_cpu_mem_usage)
+
+        assert list(model.peft_config) == ["default"]
+        assert model.active_adapters == ["default"]
+        assert not any(p.is_meta for p in model.parameters())
+        with pytest.raises(ValueError):
+            model.set_adapter("broken")
+        with torch.inference_mode():
+            torch.testing.assert_close(model(inputs), expected_output)
+
+        model.load_adapter(tmp_path / "valid_second", "broken", low_cpu_mem_usage=low_cpu_mem_usage)
+        assert "broken" in model.peft_config
+        assert not any(p.is_meta for p in model.parameters())
