@@ -2150,6 +2150,17 @@ class PeftCommonTester:
             **config_kwargs,
         )
 
+        if config_kwargs.get("trainable_token_indices") is not None:
+            # combining several adapters that all have trainable_token_indices is not supported
+            with hub_online_once(model_id):
+                model = self.transformers_class.from_pretrained(model_id)
+                model = get_peft_model(model, copy.deepcopy(config), adapter_list[0])
+                model.add_adapter(adapter_list[1], config)
+                msg = "Cannot add weighted adapters when more than one source adapter has trainable_token_indices"
+                with pytest.raises(ValueError, match=msg):
+                    model.add_weighted_adapter(adapter_list[:2], weight_list[:2], "combined")
+            return
+
         with hub_online_once(model_id):
             model = self.transformers_class.from_pretrained(model_id)
             model = get_peft_model(model, copy.deepcopy(config), adapter_list[0])

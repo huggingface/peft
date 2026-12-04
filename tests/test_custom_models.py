@@ -4751,6 +4751,8 @@ class TestPeftCustomModel(PeftCommonTester):
         # This test is similar to test_multiple_adapters_mixed_modules_to_save, but it also checks that merging adapter
         # weights works when one adapter has a modules_to_save and the other hasn't
         if config_cls == IA3Config:
+            # IA³ scales the input of feedforward modules and the output of the others; which of the two is used
+            # doesn't matter for modules_to_save, so only the feedforward case is tested
             config_cls = partial(config_cls, feedforward_modules=["lin0"])
         config0 = config_cls(target_modules=["lin0"], modules_to_save=["lin1"])
         config1 = config_cls(target_modules=["lin0"])
