@@ -434,6 +434,59 @@ class LoraLayer(BaseTunerLayer):
             if self.lora_B[adapter_name].bias is not None:
                 dist.broadcast(self.lora_B[adapter_name].bias.data, src=src, group=pg)
 
+    def _sync_fsdp_lora_weights(self, adapter_name):
+        """
+        Synchronize LoRA parameters added after FSDP2 sharded the base model.
+
+        1. Broadcast each parameter's local value from rank 0 of each replica group so that independently initialized
+           replicas start with the same weights.
+        2. Register a hook on each parameter to average its accumulated gradient across replicas when gradient
+           synchronization is enabled.
+        """
+        groups = getattr(self, "_lora_fsdp_replica_groups", ())
+        if not groups:
+            return
+
+        from torch.distributed.tensor import DTensor
+
+        def local(tensor):
+            return tensor.to_local() if isinstance(tensor, DTensor) else tensor
+
+        sync_state = self._adapter_gradient_sync
+
+        def average_gradient(param):
+            if not sync_state.enabled:
+                return
+            grad = local(param.grad)
+            for group in groups:
+                dist.all_reduce(grad, op=dist.ReduceOp.AVG, group=group)
+
+        # These factors were added after fully_shard. A TP-sharded factor still
+        # has a replica of its local shard on each FSDP data rank.
+        for name in self.adapter_layer_names:
+            adapters = getattr(self, name)
+            if adapter_name not in adapters:
+                continue
+            factor = adapters[adapter_name]
+            parameters = factor.parameters() if isinstance(factor, nn.Module) else (factor,)
+            for param in parameters:
+                if (
+                    param.is_meta
+                    or not (param.is_floating_point() or param.is_complex())
+                    or getattr(param, "_peft_fsdp_replicated", False)
+                ):
+                    continue
+                with torch.no_grad():
+                    weight = local(param.detach())
+                    for group in groups:
+                        dist.broadcast(weight, src=dist.get_global_rank(group, 0), group=group)
+                # Inactive adapters can become trainable later.
+                requires_grad = param.requires_grad
+                param.requires_grad_(True)
+                param.register_post_accumulate_grad_hook(average_gradient)
+                param.requires_grad_(requires_grad)
+                param._peft_fsdp_replicated = True
+
     def olora_init(self, adapter_name):
         base_layer = self.get_base_layer()
         orig_weight = base_layer.weight
