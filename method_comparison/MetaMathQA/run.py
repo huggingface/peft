@@ -281,6 +281,8 @@ def train(
             with autocast_ctx():
                 outputs = model(**batch, num_items_in_batch=num_items_in_batch)
                 loss = outputs.loss
+                # nothing reads the outputs (logits) after this; free them before backward
+                del outputs
             grad_scaler.scale(loss).backward()
             if grad_norm_clip:
                 grad_scaler.unscale_(optimizer)
