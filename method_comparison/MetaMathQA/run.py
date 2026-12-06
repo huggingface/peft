@@ -217,7 +217,7 @@ def train(
     rows_wiki = get_wiki_small()
     model.eval()
 
-    # Ensure that we calculate the the wiki loss on the base model. Otherwise, PEFT models that are not zero-initialized
+    # Ensure that we calculate the wiki loss on the base model. Otherwise, PEFT models that are not zero-initialized
     # (e.g. prompt tuning) will have very bad initial loss, leading to artificially low or negative forgetting. Note: We
     # could hard-code the value (1.58611) but it would be easy to forget to update the value if we change the
     # calculation or dataset.
