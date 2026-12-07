@@ -87,7 +87,14 @@ def create_loraplus_optimizer(
             param_groups["groupA"][name] = param
 
     kwargs["lr"] = lr
-    loraplus_weight_decay = kwargs.pop("loraplus_weight_decay", 0.0)
+    # `weight_decay` used to be ignored: every group was given `loraplus_weight_decay`,
+    # which defaults to 0. An explicit `weight_decay` is the fallback. The LoRA+ option
+    # still wins when both are passed. The no-decay group stays at 0 below.
+    passed_weight_decay = kwargs.pop("weight_decay", None)
+    loraplus_weight_decay = kwargs.pop("loraplus_weight_decay", None)
+    if loraplus_weight_decay is None:
+        loraplus_weight_decay = 0.0 if passed_weight_decay is None else passed_weight_decay
+    kwargs["weight_decay"] = loraplus_weight_decay
     loraplus_lr_embedding = kwargs.pop("loraplus_lr_embedding", 1e-6)
 
     optimizer_grouped_parameters = [

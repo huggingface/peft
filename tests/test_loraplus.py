@@ -123,6 +123,36 @@ def test_lora_plus_embedding_lr():
     assert group_names[lr * loraplus_lr_ratio] == {"base_model.model.lin0.lora_B.default.weight"}
 
 
+def test_lora_plus_weight_decay_falls_back_to_optimizer_argument():
+    model = get_peft_model(nn.Sequential(nn.Linear(4, 4)), LoraConfig(target_modules=["0"]))
+    optim = create_loraplus_optimizer(model, torch.optim.AdamW, lr=0.1, loraplus_lr_ratio=2, weight_decay=0.5)
+    assert optim.defaults["weight_decay"] == 0.5
+    assert optim.param_groups[-1]["weight_decay"] == 0.0
+    assert all(group["weight_decay"] == 0.5 for group in optim.param_groups[:-1])
+
+    preferred = create_loraplus_optimizer(
+        model,
+        torch.optim.AdamW,
+        lr=0.1,
+        loraplus_lr_ratio=2,
+        weight_decay=0.5,
+        loraplus_weight_decay=0.2,
+    )
+    assert all(group["weight_decay"] == 0.2 for group in preferred.param_groups[:-1])
+
+    omitted = create_loraplus_optimizer(model, torch.optim.AdamW, lr=0.1, loraplus_lr_ratio=2)
+    assert all(group["weight_decay"] == 0.0 for group in omitted.param_groups)
+
+    for param in model.parameters():
+        if param.requires_grad:
+            param.grad = torch.zeros_like(param)
+    before = {name: param.detach().clone() for name, param in model.named_parameters() if param.requires_grad}
+    optim.step()
+    moved = [name for name, param in model.named_parameters() if param.requires_grad and not torch.equal(param, before[name])]
+    assert any("lora_A" in name or "lora_B" in name for name in moved)
+    assert all("bias" not in name for name in moved)
+
+
 def test_lora_plus_model_without_peft_wrapper():
     # top-level parameters like "embedding.weight" have no tuner layer to resolve, this must not raise
     model = SimpleNet()
