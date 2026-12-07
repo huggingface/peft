@@ -268,8 +268,9 @@ class TrainableTokensLayer(nn.Module, BaseTunerLayer):
                     result = result * embed_scale.to(result.dtype)
             elif isinstance(self.base_layer, torch.nn.Linear):
                 # Probably a tied adapter that wraps an LM head.
+                # F.linear bypasses the base layer's Accelerate hook, which would align the input device.
                 result = F.linear(
-                    input=x,
+                    input=x.to(W.device),
                     weight=W,
                     bias=self.base_layer.bias,
                 )
