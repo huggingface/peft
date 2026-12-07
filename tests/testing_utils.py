@@ -380,7 +380,7 @@ def hub_online_once(model_id: str, *, is_custom_model: bool = False):
             mock.patch("transformers.utils.hub.is_offline_mode", return_value=is_offline),
         ):
             yield
-    except Exception:
+    except BaseException:  # BaseException because pytest.skip and friends derive from BaseException
         # in case of an error we have to assume that we didn't access the model properly from the hub
         # for the first time, so the next call cannot be considered cached.
         if _HUB_MODEL_ACCESSES.get(model_id) == 0:
