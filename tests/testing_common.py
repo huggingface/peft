@@ -2140,6 +2140,10 @@ class PeftCommonTester:
             return pytest.skip(f"Test does not work with model {model_id}")
         if "gemma" in model_id.lower():
             return pytest.skip("Combining Gemma adapters with SVD is currently failing")
+        if config_kwargs.get("trainable_token_indices") is not None:
+            # combining several adapters that all have trainable_token_indices raises, this is tested in
+            # _test_weighted_combination_of_adapters_multiple_trainable_tokens_raises
+            return pytest.skip("Combining adapters that all have trainable_token_indices is not supported")
 
         adapter_list = ["adapter_1", "adapter_2", "adapter_3"]
         weight_list = [0.5, 1.5, 1.5]
@@ -2149,17 +2153,6 @@ class PeftCommonTester:
             base_model_name_or_path=model_id,
             **config_kwargs,
         )
-
-        if config_kwargs.get("trainable_token_indices") is not None:
-            # combining several adapters that all have trainable_token_indices is not supported
-            with hub_online_once(model_id):
-                model = self.transformers_class.from_pretrained(model_id)
-                model = get_peft_model(model, copy.deepcopy(config), adapter_list[0])
-                model.add_adapter(adapter_list[1], config)
-                msg = "Cannot add weighted adapters when more than one source adapter has trainable_token_indices"
-                with pytest.raises(ValueError, match=msg):
-                    model.add_weighted_adapter(adapter_list[:2], weight_list[:2], "combined")
-            return
 
         with hub_online_once(model_id):
             model = self.transformers_class.from_pretrained(model_id)
@@ -2180,6 +2173,25 @@ class PeftCommonTester:
                 self._test_weighted_combination_of_adapters_lora(model, config, adapter_list, negative_weight_list)
             elif isinstance(config, IA3Config):
                 self._test_weighted_combination_of_adapters_ia3(model, config, adapter_list, negative_weight_list)
+
+    def _test_weighted_combination_of_adapters_multiple_trainable_tokens_raises(
+        self, model_id, config_cls, config_kwargs
+    ):
+        # only LoRA supports trainable_token_indices together with add_weighted_adapter
+        if not issubclass(config_cls, LoraConfig) or issubclass(config_cls, AdaLoraConfig):
+            return pytest.skip(f"Test not applicable for {config_cls}")
+        if config_kwargs.get("trainable_token_indices") is None:
+            return pytest.skip("Test only applies to configs with trainable_token_indices")
+
+        config = config_cls(base_model_name_or_path=model_id, **config_kwargs)
+        with hub_online_once(model_id):
+            model = self.transformers_class.from_pretrained(model_id)
+        model = get_peft_model(model, copy.deepcopy(config), "adapter_1")
+        model.add_adapter("adapter_2", config)
+
+        msg = "Cannot add weighted adapters when more than one source adapter has trainable_token_indices"
+        with pytest.raises(ValueError, match=msg):
+            model.add_weighted_adapter(["adapter_1", "adapter_2"], [0.5, 1.5], "combined")
 
     def _test_disable_adapter(self, model_id, config_cls, config_kwargs):
         task_type = config_kwargs.get("task_type")
