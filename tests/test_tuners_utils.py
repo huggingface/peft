@@ -1470,6 +1470,10 @@ class TestModelAndLayerStatus:
         assert model_status.available_adapters == ["default"]
         assert model_status.devices == {"default": ["cpu"]}  # all on CPU
 
+        # modules_to_save are never merged, this should not make the merged status irregular
+        model.merge_adapter()
+        assert model.get_model_status().merged_adapters == ["default"]
+
     def test_model_status_with_trainable_tokens(self, small_base_emb_model_cls):
         # check that trainable_token_indices are correctly reported in layer status
         model = small_base_emb_model_cls()

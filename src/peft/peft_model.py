@@ -3692,14 +3692,18 @@ def get_model_status(model: torch.nn.Module) -> TunerModelStatus:
     # the same time. Some layers may only have adapter A, some only adapter B, so it's not as easy as just checking
     # which adapters are merged on each layer.
 
+    # Only tuner layers can be merged, auxiliary modules like modules_to_save are never merged and are thus ignored.
+    tuner_layer_names = {name for name, module in base_model.named_modules() if isinstance(module, BaseTunerLayer)}
+    tuner_layer_status = [status for status in layer_status if status.name in tuner_layer_names]
+
     # First, determine all adapters that are merged on at least on module.
     merged_all: set[str] = set()
-    for status in layer_status:
+    for status in tuner_layer_status:
         merged_all.update(status.merged_adapters)
 
     # Next, check if on any layer, on of these adapters is not merged.
     merged_adapters: list[str] | Literal["irregular"] = sorted(merged_all)
-    for status in layer_status:
+    for status in tuner_layer_status:
         unmerged = set(status.available_adapters) - set(status.merged_adapters)
         if unmerged & merged_all:
             # there is overlap between unmerged adapters and adapters that should be merged
