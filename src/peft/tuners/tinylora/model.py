@@ -327,6 +327,14 @@ class TinyLoraModel(BaseTuner):
                     param.requires_grad = True
 
     @classmethod
+    def _remove_adapter_name_from_key(cls, key: str, adapter_name: str) -> str:
+        # `_get_adapter_state_dict` already rewrote `tinylora_v.{adapter}.{idx}` to `tinylora_v.{idx}`.
+        # The generic strip would treat that index as the adapter name when they are the same string.
+        if ".tinylora_v." in key and f".tinylora_v.{adapter_name}." not in key:
+            return key
+        return super()._remove_adapter_name_from_key(key, adapter_name)
+
+    @classmethod
     def _get_adapter_state_dict(cls, model, config, adapter_name, state_dict, unwanted_adapter_names):
         # Collect tinylora keys (A, B buffers) excluding:
         # - tinylora_v: shared model-level params (handled separately below)
