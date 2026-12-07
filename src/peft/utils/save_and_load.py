@@ -24,6 +24,7 @@ import huggingface_hub
 import torch
 from huggingface_hub import file_exists, hf_hub_download
 from huggingface_hub.errors import EntryNotFoundError, LocalEntryNotFoundError
+from safetensors import SafetensorError
 from safetensors.torch import load_file as safe_load_file
 from transformers.utils import http_user_agent
 
@@ -43,10 +44,6 @@ from .other import (
 )
 from .peft_types import PeftType
 from .warning import PeftWarning
-
-
-# device types that `safetensors.torch.load_file` can load to, it raises for any other device type
-_SAFETENSORS_DEVICE_TYPES = {"cpu", "cuda", "mps", "npu", "xpu", "xla", "mlu", "musa", "hpu"}
 
 
 def _validate_lora_adapter_state_dict(
@@ -834,15 +831,22 @@ def load_peft_weights(
                 )
 
     if use_safetensors:
-        # Load to CPU for devices that safetensors cannot load to, e.g. out-of-tree accelerators that `infer_device`
-        # finds through `torch.accelerator`, like "neuron". The weights are moved to the device of the adapter layers
-        # when they are loaded into the model.
-        if (hasattr(torch.backends, "mps") and (device == torch.device("mps"))) or (
-            str(device).split(":")[0] not in _SAFETENSORS_DEVICE_TYPES
-        ):
+        if hasattr(torch.backends, "mps") and (device == torch.device("mps")):
             adapters_weights = safe_load_file(filename, device="cpu")
         else:
-            adapters_weights = safe_load_file(filename, device=device)
+            try:
+                adapters_weights = safe_load_file(filename, device=device)
+            except SafetensorError as exc:
+                # safetensors raises "device <device> is invalid" for device types it doesn't support, e.g. out-of-tree
+                # accelerators like "neuron" or "tpu" returned by `infer_device` (see safetensors#988). It doesn't
+                # expose the supported types, so instead of hard-coding a list that would go out of date, load to CPU
+                # only when safetensors rejects the device; `set_peft_model_state_dict` then moves the weights to the
+                # adapter layers' device, as for MPS. Other errors (e.g. a corrupt file) are raised. Needed even once
+                # safetensors supports these devices, for older safetensors versions.
+                message = str(exc)
+                if not (message.startswith("device ") and message.endswith(" is invalid")):
+                    raise
+                adapters_weights = safe_load_file(filename, device="cpu")
     else:
         adapters_weights = torch.load(filename, map_location=torch.device(device), weights_only=True)
 

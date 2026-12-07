@@ -19,6 +19,7 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from safetensors import SafetensorError
 from torch import nn
 from torch.utils.checkpoint import checkpoint
 from transformers import (
@@ -1255,3 +1256,55 @@ class TestInferDevice:
         for key, value in expected.items():
             assert actual[key].device.type == "cpu"
             assert torch.allclose(actual[key], value)
+
+    @pytest.mark.parametrize("device", ["cpu", "cuda", "cuda:1"])
+    def test_load_peft_weights_loads_directly_to_a_device_safetensors_supports(self, monkeypatch, tmp_path, device):
+        # Only a device that safetensors rejects is replaced by CPU, other devices are passed to safetensors unchanged
+        from safetensors.torch import load_file
+
+        from peft.utils.save_and_load import load_peft_weights
+
+        get_peft_model(ModelWithModuleDict(), LoraConfig(target_modules=["other_layer"])).save_pretrained(tmp_path)
+        devices = []
+
+        def safe_load_file(filename, device):
+            devices.append(device)
+            return load_file(filename, device="cpu")  # the requested device may not be available
+
+        monkeypatch.setattr("peft.utils.save_and_load.safe_load_file", safe_load_file)
+        load_peft_weights(str(tmp_path), device=device)
+        assert devices == [device]
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            SafetensorError("Error while deserializing header: header too large"),
+            RuntimeError("PyTorch is not linked with support for this device"),
+        ],
+    )
+    def test_load_peft_weights_raises_errors_other_than_an_invalid_device(self, monkeypatch, tmp_path, error):
+        from peft.utils.save_and_load import load_peft_weights
+
+        get_peft_model(ModelWithModuleDict(), LoraConfig(target_modules=["other_layer"])).save_pretrained(tmp_path)
+        devices = []
+
+        def safe_load_file(filename, device):
+            devices.append(device)
+            raise error
+
+        monkeypatch.setattr("peft.utils.save_and_load.safe_load_file", safe_load_file)
+        with pytest.raises(type(error), match=str(error)):
+            load_peft_weights(str(tmp_path), device="cuda")
+        assert devices == ["cuda"]
+
+    def test_load_adapter_from_corrupt_file_when_torch_accelerator_is_a_device_safetensors_cannot_load_to(
+        self, monkeypatch, tmp_path
+    ):
+        # safetensors checks the device before it reads the file, so the error from the file itself is only raised
+        # when loading to CPU, and it should not be hidden
+        get_peft_model(ModelWithModuleDict(), LoraConfig(target_modules=["other_layer"])).save_pretrained(tmp_path)
+        (tmp_path / "adapter_model.safetensors").write_bytes(b"this is not a safetensors file")
+
+        monkeypatch.setattr("peft.peft_model.infer_device", lambda: "privateuseone")
+        with pytest.raises(SafetensorError, match="Error while deserializing header"):
+            PeftModel.from_pretrained(ModelWithModuleDict(), tmp_path)
