@@ -3230,6 +3230,13 @@ class PeftModelForQuestionAnswering(PeftModel):
     ):
         return_dict = return_dict if return_dict is not None else getattr(self.config, "return_dict", True)
 
+        # token_type_ids and position_ids are named arguments here, unlike in the other task classes, so put them back
+        # into kwargs to pass them to the base model
+        if token_type_ids is not None:
+            kwargs["token_type_ids"] = token_type_ids
+        if position_ids is not None:
+            kwargs["position_ids"] = position_ids
+
         if not self.is_prompt_learning:
             if self.peft_type == PeftType.POLY:
                 kwargs["task_ids"] = task_ids
