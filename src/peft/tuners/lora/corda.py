@@ -17,10 +17,10 @@
 
 import os
 from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 from typing import Any, Optional
 
 import torch
-from attr import dataclass
 from torch import nn
 from tqdm import tqdm
 from transformers.pytorch_utils import Conv1D
@@ -99,7 +99,7 @@ def preprocess_corda(
 
     # If cache exists, skip building
     if cache_file is not None and os.path.exists(cache_file) and os.path.getsize(cache_file) > 0:
-        cache = torch.load(cache_file, map_location=get_model_device(model))
+        cache = torch.load(cache_file, map_location=get_model_device(model), weights_only=True)
         for name, module in target_modules(model, lora_config):
             module.eigens = CordaEigens(
                 S_WC=cache[f"{name}.eigens.S_WC"],
@@ -147,7 +147,8 @@ def preprocess_corda(
                 cache[f"{name}.eigens.U_WC"] = module.eigens.U_WC
                 cache[f"{name}.eigens.V_WC"] = module.eigens.V_WC
 
-            os.makedirs(os.path.dirname(cache_file), exist_ok=True)
+            if dirname := os.path.dirname(cache_file):
+                os.makedirs(dirname, exist_ok=True)
             torch.save(cache, cache_file)
 
 
@@ -160,7 +161,7 @@ def calib_cov_distribution(
     covariance_file: Optional[str],
 ):
     if covariance_file is not None and os.path.exists(covariance_file) and os.path.getsize(covariance_file) > 0:
-        all_covariance_matrix = torch.load(covariance_file, map_location=get_model_device(model))
+        all_covariance_matrix = torch.load(covariance_file, map_location=get_model_device(model), weights_only=True)
         for name, module in target_modules(model, config):
             module.covariance_matrix = all_covariance_matrix[name]
         return
@@ -229,7 +230,8 @@ def calib_cov_distribution(
         all_covariance_matrix = {}
         for name, module in target_modules(model, config):
             all_covariance_matrix[name] = module.covariance_matrix
-        os.makedirs(os.path.dirname(covariance_file), exist_ok=True)
+        if dirname := os.path.dirname(covariance_file):
+            os.makedirs(dirname, exist_ok=True)
         torch.save(all_covariance_matrix, covariance_file)
 
 

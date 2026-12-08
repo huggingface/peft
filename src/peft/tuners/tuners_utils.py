@@ -27,13 +27,11 @@ from typing import Any, Optional, Union, overload
 import torch
 from accelerate.hooks import AlignDevicesHook
 from accelerate.utils import named_module_tensors, offload_state_dict
-from packaging import version
 from torch import nn
 from tqdm import tqdm
 from transformers import PreTrainedModel
 from transformers.pytorch_utils import Conv1D
 
-from peft.import_utils import is_transformers_ge_v5
 from peft.mapping import PEFT_TYPE_TO_PREFIX_MAPPING
 from peft.utils import INCLUDE_LINEAR_LAYERS_SHORTHAND, UPCAST_DTYPES
 from peft.utils.constants import (
@@ -44,9 +42,10 @@ from peft.utils.constants import (
     SEQ_CLS_HEAD_NAMES,
 )
 from peft.utils.error import NoMatchingPeftModuleError
-from peft.utils.integrations import init_empty_weights
+from peft.utils.integrations import TpMeshDimRegistry, init_empty_weights, remove_torch_wrapper_names
 from peft.utils.other import (
     AuxiliaryTrainingWrapper,
+    ModulesToSaveWrapper,
     _get_module_names_tied_with_embedding,
     _set_adapter,
     _set_layer_requires_grad,
@@ -70,8 +69,7 @@ warn_msg_weight_tying = (
     "or converting your model to formats other than safetensors. "
     "Check the discussion here: https://github.com/huggingface/peft/issues/2777"
 )
-_torch_supports_dtensor = version.parse(torch.__version__) >= version.parse("2.5.0")
-_torch_supports_distributed = _torch_supports_dtensor and torch.distributed.is_available()
+_torch_supports_distributed = torch.distributed.is_available()
 
 
 @contextmanager
@@ -172,24 +170,25 @@ def _get_in_out_features(module: nn.Module) -> tuple[int, int] | tuple[None, Non
     This function covers a broad range of layers, some of which the caller might not support. Therefore, just because
     this function returns a valid result does not imply that the layer type is supported.
     """
-    if isinstance(module, nn.Linear):
-        if _torch_supports_distributed and isinstance(module.weight, torch.distributed.tensor.DTensor):
-            # Sharded weight. Under Tensor Parallel the module computes on its local shard, so the LoRA
-            # layers must match the local shape. Under FSDP2 (a mesh dimension named "fsdp") the storage is
-            # sharded but the module still computes the full projection, so the full shape is the right one.
-            # A mesh with no dimension names comes from plain `fully_shard(model)`, which builds its default
-            # mesh unnamed, so it is FSDP-sharded as well.
-            mesh_dim_names = module.weight.device_mesh.mesh_dim_names or ()
-            if set(mesh_dim_names) <= {"fsdp"}:
-                in_features, out_features = module.in_features, module.out_features
-            else:
-                out_features, in_features = module.weight.to_local().shape
+    if isinstance(module, (nn.Linear, nn.Embedding)):
+        if isinstance(module, nn.Embedding):
+            in_features, out_features = module.num_embeddings, module.embedding_dim
         else:
             in_features, out_features = module.in_features, module.out_features
+        if _torch_supports_distributed and isinstance(module.weight, torch.distributed.tensor.DTensor):
+            # Transformers TP initializes full-shaped adapters and shards them with the TP hooks afterwards.
+            # Without a Transformers TP plan, only registered TP mesh dimensions use the local shard shape.
+            # All other meshes use the full shape, as FSDP2 gathers the base weight before the forward.
+            has_tp_dim = any(
+                TpMeshDimRegistry.is_registered(name) for name in module.weight.device_mesh.mesh_dim_names or ()
+            )
+            if has_tp_dim and getattr(module, "_hf_tp_plan", None) is None:
+                if isinstance(module, nn.Embedding):
+                    in_features, out_features = module.weight.to_local().shape
+                else:
+                    out_features, in_features = module.weight.to_local().shape
     elif isinstance(module, (nn.Conv1d, nn.Conv2d, nn.Conv3d)):
         in_features, out_features = module.in_channels, module.out_channels
-    elif isinstance(module, nn.Embedding):
-        in_features, out_features = module.num_embeddings, module.embedding_dim
     elif isinstance(module, Conv1D):
         in_features, out_features = (
             module.weight.ds_shape if hasattr(module.weight, "ds_shape") else module.weight.shape
@@ -213,12 +212,13 @@ def _get_in_out_features(module: nn.Module) -> tuple[int, int] | tuple[None, Non
         ln_size = ln_weight.shape[0]
         in_features, out_features = ln_size, ln_size
     elif hasattr(module, "codebooks") and module.__class__.__name__ == "QuantizedLinear":
-        # AQLM QuantLinear
+        # TODO: Remove AQLM layer handling in PEFT v1.2.
         in_features, out_features = module.in_features, module.out_features
     elif is_gptqmodel_quant_linear(module):
         # GPT-QModel quantized linears
         in_features, out_features = module.in_features, module.out_features
     elif module.__class__.__name__ == "EetqLinear":
+        # TODO: Remove EETQ layer handling in PEFT v1.2.
         if hasattr(module, "in_features"):
             # Eetq layers
             in_features, out_features = module.in_features, module.out_features
@@ -227,7 +227,7 @@ def _get_in_out_features(module: nn.Module) -> tuple[int, int] | tuple[None, Non
             # https://github.com/huggingface/transformers/blob/c220ea9ecee9231927a47d97a63d5604a09d4c63/src/transformers/integrations/eetq.py#L74
             in_features, out_features = module.weight.shape
     elif hasattr(module, "W_q") and module.__class__.__name__ == "HQQLinear":
-        # HQQ layers
+        # TODO: Remove HQQ layer handling in PEFT v1.2.
         in_features, out_features = module.in_features, module.out_features
     elif module.__class__.__name__ == "PatchedLinear":
         # INC layers
@@ -240,6 +240,15 @@ def _get_in_out_features(module: nn.Module) -> tuple[int, int] | tuple[None, Non
             in_features, out_features = None, None
         warnings.warn(f"Unsupported layer type '{type(module)}' encountered, proceed at your own risk.", UserWarning)
     return in_features, out_features
+
+
+def _raise_target_parameter_target_module_collision(module_name: str, module: nn.Module) -> None:
+    raise ValueError(
+        f"Trying to wrap an `nn.Parameter` of layer '{module_name}' of type "
+        f"{type(module).__name__}, which is not a valid target. Make sure that this layer is not "
+        "also targeted with `target_modules`. For some models, PEFT will do this automatically, "
+        "try setting `target_modules=[]` to prevent it."
+    )
 
 
 def _extend_unique(existing: list[str], new_names: list[str]) -> None:
@@ -295,6 +304,10 @@ class BaseTuner(nn.Module, ABC):
     """
 
     # Required attributes for child classes:
+
+    # Whether the tuner stores adapter state shared between multiple injected layers. Direct injection returns only the
+    # wrapped model, so tuners with shared state cannot be used through `inject_adapter_in_model`.
+    uses_shared_state: bool = False
 
     # The unique prefix for this PEFT method, e.g. 'lora_' for LoRA.
     prefix: str
@@ -432,7 +445,7 @@ class BaseTuner(nn.Module, ABC):
         A helper method to check if the passed module's key name matches any of the tied modules
 
         Args:
-            config (`PeftConfig`):
+            peft_config (`PeftConfig`):
                 A config to match target modules from.
             key (`str`):
                 A key to search any matches in config.
@@ -453,7 +466,7 @@ class BaseTuner(nn.Module, ABC):
         adapter_config.
 
         Args:
-            config (`PeftConfig`):
+            peft_config (`PeftConfig`):
                 A config to match target modules from.
             key (`str`):
                 A key to search any matches in config.
@@ -507,10 +520,10 @@ class BaseTuner(nn.Module, ABC):
         # parameter names against self.prefix, so that a base model module whose name happens to contain the prefix is
         # not treated as an adapter module.
         adapter_prefixes = _get_tuner_state_dict_key_prefixes(model)
-        adapter_param_names = set(_filter_state_dict_by_key_prefixes(dict(model.named_parameters()), adapter_prefixes))
         aux_module_names = {n for n, m in model.named_modules() if isinstance(m, AuxiliaryTrainingWrapper)}
         for n, p in model.named_parameters():
-            if n in adapter_param_names:
+            # the prefixes are made to match the state_dict keys, which don't contain the torch wrapper names
+            if _is_key_under_prefixes(remove_torch_wrapper_names(n), adapter_prefixes):
                 continue
             if _is_key_under_prefixes(n, aux_module_names):
                 # auxiliary modules like ModulesToSaveWrapper manage the requires_grad state of their parameters
@@ -537,6 +550,34 @@ class BaseTuner(nn.Module, ABC):
         for module in model.modules():
             if isinstance(module, self.tuner_layer_cls):
                 module._freeze_non_trainable_peft_weights()
+
+    def _get_adapter_modules_training(self, model: nn.Module) -> list[tuple[nn.Module, bool]]:
+        """Return `(adapter_module, training)` pairs for adapter-owned module roots in `model`.
+
+        The saved state is only the root module's state. Restoring it with `Module.train` also updates all descendants,
+        so a subtree with manually mixed training states is normalized to the root state.
+        """
+        adapter_modules_training = []
+        for module in model.modules():
+            if not isinstance(module, (BaseTunerLayer, AuxiliaryTrainingWrapper)):
+                continue
+
+            for name in module.adapter_layer_names + module.other_param_names:
+                try:
+                    module_dict = module.get_submodule(name)
+                except AttributeError:
+                    continue
+                if not isinstance(module_dict, nn.ModuleDict):
+                    continue
+                adapter_modules_training.extend(
+                    (adapter_module, adapter_module.training) for adapter_module in module_dict.values()
+                )
+        return adapter_modules_training
+
+    @staticmethod
+    def _restore_adapter_modules_training(adapter_modules_training: list[tuple[nn.Module, bool]]) -> None:
+        for adapter_module, training in adapter_modules_training:
+            adapter_module.train(training)
 
     def _enable_adapter_layers(self, enabled: bool = True) -> None:
         for module in self.model.modules():
@@ -636,10 +677,14 @@ class BaseTuner(nn.Module, ABC):
         """
         cast_adapter_dtype(self.model, adapter_name=adapter_name, autocast_adapter_dtype=autocast_adapter_dtype)
 
-    def _check_merge_allowed(self):
+    def _check_merge_allowed(self, adapter_names: Optional[list[str]] = None):
         """Helper method to check whether the adapter can be merged.
 
         Raise a ValueError if it is not possible to merge the adapter with the given configuration.
+
+        Args:
+            adapter_names (`list[str]`, *optional*):
+                The names of the adapters that will be merged. If `None`, the active adapters will be merged.
         """
         example_code = textwrap.dedent(
             """
@@ -672,6 +717,37 @@ class BaseTuner(nn.Module, ABC):
                 + example_code
             )
 
+        # A parametrized tensor is recomputed on every access, so merging into it would be silently lost. Check all
+        # layers before merging, so that the model is not left half-merged when one of them is parametrized.
+        parametrized_targets = {}
+        named_modules = list(self.model.named_modules())
+        module_names = {id(module): name for name, module in named_modules}
+        for module_name, module in named_modules:
+            if not isinstance(module, BaseTunerLayer):
+                continue
+            available_adapters = module._all_available_adapter_names()
+            adapters_to_merge = module.active_adapters if adapter_names is None else adapter_names
+            adapters_to_merge = [
+                name for name in adapters_to_merge if name in available_adapters and name not in module.merged_adapters
+            ]
+            if not adapters_to_merge:
+                continue
+
+            base_layer = module.get_base_layer()
+            for target in module.get_merge_targets(adapters_to_merge):
+                if nn.utils.parametrize.is_parametrized(base_layer, target):
+                    # nested tuner layers share a base layer, so only report each tensor once
+                    base_layer_name = module_names.get(id(base_layer), module_name)
+                    parametrized_targets.setdefault((id(base_layer), target), f"`{base_layer_name}.{target}`")
+
+        if parametrized_targets:
+            raise ValueError(
+                "Cannot merge the adapters because the following tensors that they would be merged into are "
+                f"parametrized: {', '.join(parametrized_targets.values())}. A parametrized tensor is recomputed on "
+                "every access, so the merge would be silently lost. Remove the parametrizations first, e.g. with "
+                "`torch.nn.utils.parametrize.remove_parametrizations(module, tensor_name, leave_parametrized=True)`."
+            )
+
     def _unload_and_optionally_merge(
         self,
         merge: bool = True,
@@ -680,7 +756,12 @@ class BaseTuner(nn.Module, ABC):
         adapter_names: Optional[list[str]] = None,
     ) -> None:
         if merge:
-            self._check_merge_allowed()
+            self._check_merge_allowed(adapter_names=adapter_names)
+            if adapter_names:
+                # Reject ambiguous saved-module selections before merging or unloading any layers.
+                for module in self.model.modules():
+                    if isinstance(module, ModulesToSaveWrapper):
+                        module.check_set_adapter(adapter_names)
 
         # visit all modules except those inside tuner layers (e.g. lora_A), note that the tuner layers themselves must
         # be part of the list, as they are the ones being unloaded; a module lies inside a tuner layer if its parent
@@ -826,8 +907,7 @@ class BaseTuner(nn.Module, ABC):
         # PREPARATION OF MODEL AND CONFIG #
         ###################################
         is_transformers_like_model = hasattr(getattr(model, "config", None), "model_type")
-        if is_transformers_ge_v5 and is_transformers_like_model:
-            # TODO remove once transformers < v5.0 is no longer supported
+        if is_transformers_like_model:
             # For Transformers v5, some architectures were changed compared to v4, e.g. the MoE layers of Mixtral. To
             # still make it possible to load adapters trained with v4, we have to update the PEFT config so that the
             # right layers are targeted. Call this first and overwrite the peft_config to be sure that changes are
@@ -875,6 +955,29 @@ class BaseTuner(nn.Module, ABC):
         named_modules = list(model.named_modules())
         key_list = [key for key, _ in named_modules]
 
+        # Adding an adapter must not change the trainability of parameters that were already present. Some tuners
+        # create their new adapter parameters before calling this method, so exclude those from the snapshot.
+        existing_adapter_prefixes = []
+        mapping_existing_parameter_requires_grad = []
+        # Adapter creation calls set_adapter as part of its housekeeping. Preserve existing adapter module modes
+        # because the new adapter's inference_mode must not change the behavior of adapters that were already present.
+        existing_adapter_modules_training = self._get_adapter_modules_training(model)
+        seen_parameters = set()
+        for key, module in named_modules:
+            if isinstance(module, BaseTunerLayer):
+                existing_adapter_prefixes.append(key + ".")
+            for parameter_name, parameter in module.named_parameters(recurse=False):
+                full_name = f"{key}.{parameter_name}" if key else parameter_name
+                if id(parameter) in seen_parameters:
+                    continue
+                seen_parameters.add(id(parameter))
+                if f".{adapter_name}." not in full_name and not full_name.endswith(f".{adapter_name}"):
+                    mapping_existing_parameter_requires_grad.append((parameter, parameter.requires_grad))
+
+        if not existing_adapter_prefixes:
+            # The first injection should freeze the base model instead of restoring its default trainability.
+            mapping_existing_parameter_requires_grad = []
+
         uses_dummy_target_modules = getattr(peft_config, "target_modules", None) == DUMMY_TARGET_MODULES
         if uses_dummy_target_modules:
             # dummy adapter, we allow not matching any module
@@ -913,11 +1016,6 @@ class BaseTuner(nn.Module, ABC):
         # MATCHING & CREATING MODULES #
         ###############################
 
-        existing_adapter_prefixes = []
-        for key, module in named_modules:
-            if isinstance(module, BaseTunerLayer):
-                existing_adapter_prefixes.append(key + ".")
-
         # TODO: check if this the most robust way
         module_names: set[str] = set()
         if state_dict is not None:
@@ -926,6 +1024,9 @@ class BaseTuner(nn.Module, ABC):
             # the model was torch.compiled beforehand
             module_names = {k.rsplit("." + prefix, 1)[0].removeprefix("_orig_mod.") for k in state_dict}
 
+        # Discover all targets before mutating the model. This ensures that a late validation error, such as an
+        # incompatible target module, cannot leave earlier targets partially injected.
+        module_names_to_inject: list[str] = []
         for key, module in named_modules:
             if not key:
                 continue
@@ -952,13 +1053,7 @@ class BaseTuner(nn.Module, ABC):
                     unmatched_modules.append(key)
                 else:
                     targeted_module_names.append(key)
-                    parent, target, target_name = _get_submodules(model, key)
-                    self._check_target_module_compatiblity(peft_config, model, target_name)
-                    ctx = init_empty_weights if low_cpu_mem_usage else nullcontext
-                    with ctx():
-                        self._create_and_replace(
-                            peft_config, adapter_name, target, target_name, parent, current_key=key
-                        )
+                    module_names_to_inject.append(key)
             else:
                 # defensively remove _orig_mod prefix in case the model is compiled
                 key = key.removeprefix("_orig_mod.")
@@ -974,17 +1069,29 @@ class BaseTuner(nn.Module, ABC):
                         targets_to_tie.append(key)
                         continue
                     targeted_module_names.append(key)
-                    parent, target, target_name = _get_submodules(model, key)
-                    self._check_target_module_compatiblity(peft_config, model, target_name)
-                    ctx = init_empty_weights if low_cpu_mem_usage else nullcontext
-                    with ctx():
-                        self._create_and_replace(
-                            peft_config, adapter_name, target, target_name, parent, current_key=key
-                        )
+                    module_names_to_inject.append(key)
 
                 # still record what would have been matched via the config so that the two results can be compared
                 if self._check_target_module_exists(peft_config, key):
                     targeted_modules_from_peft_config.append(key)
+
+        # Validate every discovered target while the model is still untouched. In particular, this catches
+        # architecture-specific incompatibilities before any adapter layer is created.
+        for key in module_names_to_inject + targets_to_tie:
+            _, _, target_name = _get_submodules(model, key)
+            self._check_target_module_compatiblity(peft_config, model, target_name)
+
+        if getattr(peft_config, "target_parameters", []):
+            # Validate potential collisions between targeted parameter names and targeted module names.
+            target_parameter_names = set(peft_config.target_parameters)
+            for module_name in module_names_to_inject + targets_to_tie:
+                module = model.get_submodule(module_name)
+                for parameter_name, _ in module.named_parameters(recurse=False):
+                    key = f"{module_name}.{parameter_name}"
+                    if (key in target_parameter_names) or any(
+                        key.endswith(f".{target_name}") for target_name in target_parameter_names
+                    ):
+                        _raise_target_parameter_target_module_collision(module_name, module)
 
         if getattr(peft_config, "target_parameters", []):
             # Note: We don't need to check for no state_dict being passed, since we already checked this earlier.
@@ -992,15 +1099,8 @@ class BaseTuner(nn.Module, ABC):
                 peft_config=peft_config, model=model, adapter_name=adapter_name, low_cpu_mem_usage=low_cpu_mem_usage
             )
 
-        # Here we inject tied adapters for all the layers which were tied
-        # Only applicable if `ensure_weight_tying = True` for LoraConfig
-        for key in targets_to_tie:
-            targeted_module_names.append(key)
-            parent, target, target_name = _get_submodules(model, key)
-            self._check_target_module_compatiblity(peft_config, model, target_name)
-            ctx = init_empty_weights if low_cpu_mem_usage else nullcontext
-            with ctx():
-                self._create_and_replace(peft_config, adapter_name, target, target_name, parent, current_key=key)
+        # Keep tied targets after regular targets.
+        targeted_module_names.extend(targets_to_tie)
 
         ####################
         # CHECK FOR ERRORS #
@@ -1088,10 +1188,44 @@ class BaseTuner(nn.Module, ABC):
                     RuntimeWarning,
                 )
 
+        # Warn about rank_pattern / alpha_pattern entries that matched no targeted module or parameter. The
+        # matching semantics are identical to `get_pattern_key`.
+        targeted_names = targeted_module_names + targeted_parameter_names
+        for pattern_attr in ("rank_pattern", "alpha_pattern"):
+            patterns = getattr(peft_config, pattern_attr, None)
+            if not patterns:
+                continue
+            matched = {
+                pattern_key
+                for pattern_key in patterns
+                if any(re.match(rf"(.*\.)?({pattern_key})$", name) for name in targeted_names)
+            }
+            unmatched = sorted(set(patterns) - matched)
+            if unmatched:
+                warnings.warn(
+                    f"The following {pattern_attr} keys did not match any targeted module or parameter and were "
+                    f"ignored: {unmatched}.",
+                    RuntimeWarning,
+                )
+
         # Now that the checks passed, merge this adapter's matches into the tuner-level bookkeeping. Duplicates
         # are skipped so that names stay unique when several adapters target the same modules.
         _extend_unique(self.targeted_module_names, targeted_module_names)
         _extend_unique(self.targeted_parameter_names, targeted_parameter_names)
+
+        # Only mutate the model after all target discovery and validation has completed. The module names were
+        # collected from the pre-injection module tree, so newly created adapter modules cannot be targeted recursively.
+        for key in module_names_to_inject:
+            parent, target, target_name = _get_submodules(model, key)
+            ctx = init_empty_weights if low_cpu_mem_usage else nullcontext
+            with ctx():
+                self._create_and_replace(peft_config, adapter_name, target, target_name, parent, current_key=key)
+
+        for key in targets_to_tie:
+            parent, target, target_name = _get_submodules(model, key)
+            ctx = init_empty_weights if low_cpu_mem_usage else nullcontext
+            with ctx():
+                self._create_and_replace(peft_config, adapter_name, target, target_name, parent, current_key=key)
 
         ################
         # HOUSEKEEPING #
@@ -1103,11 +1237,6 @@ class BaseTuner(nn.Module, ABC):
         self.set_adapter(self.active_adapters, inference_mode=peft_config.inference_mode)
         self._mark_only_adapters_as_trainable(model)
 
-        if self.peft_config[adapter_name].inference_mode:
-            for n, p in model.named_parameters():
-                if adapter_name in n:
-                    p.requires_grad = False
-
         set_additional_trainable_modules(
             model=model,
             peft_config=peft_config,
@@ -1115,6 +1244,15 @@ class BaseTuner(nn.Module, ABC):
             adapter_name=adapter_name,
             activate_adapter=adapter_name in self.active_adapters,
         )
+
+        # Restore existing adapter training state after housekeeping, then initialize the newly added adapter from its config.
+        self._restore_adapter_modules_training(existing_adapter_modules_training)
+        for module in model.modules():
+            if isinstance(module, BaseTunerLayer):
+                module.set_training(adapter_name, not peft_config.inference_mode)
+
+        for parameter, requires_grad in mapping_existing_parameter_requires_grad:
+            parameter.requires_grad = requires_grad
 
     def _inject_parameters(
         self, peft_config: PeftConfig, model: nn.Module, adapter_name: str, low_cpu_mem_usage: bool
@@ -1159,12 +1297,7 @@ class BaseTuner(nn.Module, ABC):
             unwrapped_module = model.get_submodule(unwrapped_module_name)
             # use the class name for checking to avoid circular import
             if isinstance(unwrapped_module, BaseTunerLayer) and unwrapped_module.__class__.__name__ != "ParamWrapper":
-                raise ValueError(
-                    f"Trying to wrap an `nn.Parameter` of layer '{unwrapped_module_name}' of type "
-                    f"{type(target).__name__}, which is not a valid target. Make sure that this layer is not "
-                    "also targeted with `target_modules`. For some models, PEFT will do this automatically, "
-                    "try setting `target_modules=[]` to prevent it."
-                )
+                _raise_target_parameter_target_module_collision(unwrapped_module_name, target)
 
             short_param_name = param_name.rpartition(".")[-1]  # "foo.bar.gate_up_proj" -> "gate_up_proj"
             # If a previous adapter already wraps this parameter, reuse that wrapper instead of nesting a new one.
@@ -1240,6 +1373,13 @@ class BaseTuner(nn.Module, ABC):
         # It's not necessary to set requires_grad here, as that is handled by
         # _mark_only_adapters_as_trainable
 
+        if isinstance(child, AuxiliaryTrainingWrapper):
+            # When unloading an auxiliary wrapper like ModulesToSaveWrapper, new_module is the module returned by the
+            # wrapper and there is nothing to copy over. The wrapper forwards attribute access to the active adapter's
+            # copy, so copying the weight would overwrite the weight of the original module with the trained one, or
+            # fail if the module has no weight, e.g. RobertaClassificationHead.
+            return
+
         # child layer wraps the original module, unpack it
         if hasattr(child, "base_layer"):
             child = child.base_layer
@@ -1263,6 +1403,7 @@ class BaseTuner(nn.Module, ABC):
                 if hasattr(child, "qweight"):
                     weight = child.qweight
                 elif hasattr(child, "W_q"):
+                    # TODO: Remove HQQ device placement in PEFT v1.2.
                     weight = child.W_q
                 elif hasattr(child, "weight"):
                     weight = child.weight
@@ -1282,6 +1423,11 @@ class BaseTuner(nn.Module, ABC):
         memory, which is required to unmerge the adapters. In order to merge the adapter weights without keeping them
         in memory, please call `merge_and_unload`.
 
+        Once a layer has merged adapter weights, its forward pass uses only those weights. Therefore, if
+        `adapter_names` does not cover all active adapters, the remaining active adapters are silently not applied,
+        even though they are still reported as active. Either merge all active adapters or call `unmerge_adapter`
+        first. Note that this behavior is planned to change in the v1.0 release.
+
         Args:
             adapter_names (`list[str]`, *optional*):
                 The list of adapter names that should be merged. If `None`, all active adapters will be merged.
@@ -1291,13 +1437,14 @@ class BaseTuner(nn.Module, ABC):
                 before merging the weights. This is useful if you want to check if the merge operation will produce
                 NaNs. Defaults to `False`.
         """
+        # TODO: update docstring about the interaction of active/merged adapters for PEFT v1.0
         # Note: The order of arguments here is:
         #   adapter_names, safe_merge
         # For layer.merge, the order is:
         #   safe_merge, adapter_names
         # This is not so nice but this method here started with only adapter_names, thus putting safe_merge first would
         # be a backwards incompatible change.
-        self._check_merge_allowed()
+        self._check_merge_allowed(adapter_names=adapter_names)
         for module in self.model.modules():
             if isinstance(module, BaseTunerLayer):
                 with onload_layer(module):
@@ -1335,8 +1482,6 @@ class BaseTuner(nn.Module, ABC):
         Args:
             model (`nn.Module`):
                 Model to get the config from.
-            default (`dict|None`, *optional*)::
-                What to return if model does not have a config attribute.
         """
         model_config = getattr(model, "config", DUMMY_MODEL_CONFIG)
         if hasattr(model_config, "to_dict"):
@@ -1518,8 +1663,7 @@ class BaseTuner(nn.Module, ABC):
         bias_state_dict = {}
         if bias.endswith("_only"):  # e.g. 'lora_only'
             for module_name, module in model.named_modules():
-                if module_name.startswith("_fsdp_wrapped_module."):
-                    module_name = module_name.removeprefix("_fsdp_wrapped_module.")
+                module_name = remove_torch_wrapper_names(module_name)
                 if not isinstance(module, BaseTunerLayer):
                     continue
                 # the bias of the targeted module is located on the base layer of the tuner layer
@@ -1734,10 +1878,7 @@ def _get_tuner_state_dict_key_prefixes(model: nn.Module, adapter_name: Optional[
     # layers nested inside of it
     aux_module_names = set()
     for module_name, module in model.named_modules():
-        if module_name.startswith("_fsdp_wrapped_module."):
-            # If FSDP is used, the state_dict is from the unwrapped model, which would result in a key mismatch if we
-            # didn't remove the FSDP-specific prefix
-            module_name = module_name.removeprefix("_fsdp_wrapped_module.")
+        module_name = remove_torch_wrapper_names(module_name)
 
         if isinstance(module, AuxiliaryTrainingWrapper):
             aux_module_names.add(module_name)
@@ -1809,9 +1950,7 @@ class BaseTunerLayer(ABC):
     r"""
     A tuner layer mixin that provides the common methods and attributes for all tuners.
 
-    Args:
-        is_pluggable (`bool`, *optional*):
-            Whether the adapter layer can be plugged to any pytorch module
+    Attributes:
         active_adapters (Union[List[`str`], `str`], *optional*):
             The name of the active adapter.
     """
@@ -1930,6 +2069,19 @@ class BaseTunerLayer(ABC):
     def unmerge(self) -> None:
         raise NotImplementedError
 
+    def get_merge_targets(self, adapter_names: list[str]) -> list[str]:
+        """
+        Return the names of the base layer parameters that merging the given adapters writes into.
+
+        Args:
+            adapter_names (`list[str]`):
+                The names of the adapters to merge.
+
+        Returns:
+            `list[str]`: The names of the base layer parameters, e.g. `["weight"]`.
+        """
+        return ["weight"]
+
     @property
     def merged(self) -> bool:
         return bool(self.merged_adapters)
@@ -1960,6 +2112,25 @@ class BaseTunerLayer(ABC):
             return [self.active_adapter]
         # is already a list of str
         return self.active_adapter
+
+    def set_training(self, adapter_names: str | Sequence[str], training: bool = True) -> None:
+        """
+        Enable or disable training mode on the given adapter modules.
+
+        Args:
+            adapter_names (`str` or `Sequence[str]`):
+                The name of the adapter(s) whose training mode should be updated.
+            training (`bool`, *optional*) :
+                Whether to enable (`True`, default) or disable (`False`) training mode.
+        """
+        if isinstance(adapter_names, str):
+            adapter_names = [adapter_names]
+
+        for adapter_name in adapter_names:
+            for name in self.adapter_layer_names + self.other_param_names:
+                module_dict = getattr(self, name, None)
+                if isinstance(module_dict, nn.ModuleDict) and adapter_name in module_dict:
+                    module_dict[adapter_name].train(training)
 
     def enable_adapters(self, enabled: bool) -> None:
         """Toggle the enabling and disabling of adapters
@@ -2027,6 +2198,11 @@ class BaseTunerLayer(ABC):
             for key, layer in module_dict.items():
                 should_require_grad = (key in adapter_names) and (not inference_mode)
                 _set_layer_requires_grad(layer, should_require_grad)
+
+        # Inference mode freezes both the adapter parameters and all adapter-specific submodules. The parent tuner
+        # layer remains in its existing training/eval mode because it can host multiple adapters.
+        for adapter_name in adapter_names:
+            self.set_training(adapter_name, self.training and not inference_mode)
 
         self._freeze_non_trainable_peft_weights(adapter_names)
         self._active_adapter = adapter_names
@@ -2170,10 +2346,18 @@ class BaseTunerLayer(ABC):
             item = adapter_layer[adapter_name]
             item_dtype = getattr(item, "dtype", None)
             cast_dtype = item_dtype is None or item_dtype.is_floating_point or item_dtype.is_complex
+
+            # Note that `adapter_layer[adapter_name] = item.to(target_device, dtype=target_dtype)` always sets
+            # requires_grad=True if the device or dtype is different, even if LHS and RHS of the assignment have
+            # requires_grad=False, as a new tensor is returned. This leads to a new nn.Parameter being registered, which
+            # has requires_grad=True by default. We need to use `getattr` for nn.Identity etc.
+            requires_grad_before = getattr(item, "requires_grad", None)
             if target_dtype is not None and cast_dtype:
                 adapter_layer[adapter_name] = item.to(target_device, dtype=target_dtype)
             else:
                 adapter_layer[adapter_name] = item.to(target_device)
+            if requires_grad_before is not None:
+                adapter_layer[adapter_name].requires_grad = requires_grad_before
 
     @overload
     def _cast_input_dtype(self, x: None, dtype: torch.dtype) -> None: ...
@@ -2205,6 +2389,44 @@ class BaseTunerLayer(ABC):
         Normally, this works if the PEFT method is additive, i.e. W' = W_base + delta_weight.
         """
         return False
+
+    def get_additive_delta(self, adapter_name: str = "default") -> torch.Tensor:
+        """
+        Return the additive delta weight W' - W for the given adapter, where W is the base weight and W' is the weight
+        after merging the adapter into the base weight. This means that the merged weight can be reconstructed via
+        `base_weight + module.get_additive_delta(adapter_name)`.
+
+        For additive PEFT methods (e.g. LoRA, LoKr, LoHa), this is equivalent to `get_delta_weight`. For multiplicative
+        methods (e.g. OFT, BOFT), this method constructs the effective weight W' and subtracts the base weight W.
+
+        Calling this method while any adapter is merged raises a `ValueError`, as merging modifies the base weight,
+        which would make the return value depend on the currently merged adapters. Unmerge the adapters first.
+
+        The returned tensor has the dtype of the adapter layer weights (e.g. `lora_A` for LoRA), not the dtype of the
+        base layer weight. This is the dtype that the converted LoRA adapter will use.
+
+        The result is used by `convert_to_lora` to perform an SVD-based approximation of the adapter as a LoRA adapter.
+
+        By default, this raises a `NotImplementedError`. PEFT methods that support this should override the
+        `_get_additive_delta` method to return the additive delta.
+
+        Args:
+            adapter_name (`str`): The name of the adapter. Defaults to `"default"`.
+        """
+        if self.merged_adapters:
+            raise ValueError(
+                f"Cannot get the additive delta for adapter '{adapter_name}' because the following adapters are "
+                f"currently merged into the base weights: {', '.join(self.merged_adapters)}. This would make the "
+                "return value incorrect. Please unmerge the adapters first."
+            )
+        return self._get_additive_delta(adapter_name)
+
+    def _get_additive_delta(self, adapter_name: str = "default") -> torch.Tensor:
+        # Internal method that should be overridden instead of `get_additive_delta`, see the docstring there.
+        raise NotImplementedError(
+            f"{type(self)} does not support get_additive_delta. If this is an additive PEFT method, override this "
+            "method to return self.get_delta_weight(adapter_name)."
+        )
 
 
 def _find_minimal_target_modules(
@@ -2352,18 +2574,22 @@ def check_target_module_exists(config, key: str) -> bool | re.Match[str] | None:
             if layers_pattern is None or len(layers_pattern) == 0:
                 # Lazy .*? matches the first numbered segment (the layer index), not the last one; a greedy .* would
                 # wrongly pick up nested indices such as the expert index in MoE models ("...layers.1.experts.0...").
-                layer_index = re.match(r".*?\.[^.]*\.(\d+)\.", key)
+                match = re.match(r".*?\.[^.]*\.(?P<idx>\d+)\.", key)
             else:
                 layers_pattern = [layers_pattern] if isinstance(layers_pattern, str) else layers_pattern
                 for pattern in layers_pattern:
-                    layer_index = re.match(rf".*?\.{pattern}\.(\d+)\.", key)
-                    if layer_index is not None:
+                    # Again, ensure to match the first index, not the last
+                    match = re.match(rf"(?:^|.*?\.){pattern}\.(?P<idx>\d+)\.", key)
+                    if match is not None:
                         break
+
+            if match:
+                layer_index = match.groupdict().get("idx")
 
             if layer_index is None:
                 target_module_found = False
             else:
-                layer_index = int(layer_index.group(1))
+                layer_index = int(layer_index)
                 if isinstance(layer_indexes, int):
                     target_module_found = layer_index == layer_indexes
                 else:
@@ -2664,9 +2890,11 @@ def delete_adapter(
 
 def cast_adapter_dtype(model: nn.Module, adapter_name: str, autocast_adapter_dtype: bool = True) -> None:
     """
-    A helper method to cast the adapter weights to the correct dtype.
+    A helper method to cast the adapter weights to the correct dtype. It reassigns new parameters to the adapter
+    layers, if some object references the old parameters, they will not be updated.
 
     Currently, this only upcasts float dtypes to float32.
+
 
     Args:
         adapter_name (`str`):
@@ -2696,8 +2924,18 @@ def cast_adapter_dtype(model: nn.Module, adapter_name: str, autocast_adapter_dty
                 continue
 
             if isinstance(submodule[adapter_name], nn.Parameter):
+                # Note that the assignment below always sets requires_grad=True if the dtype is different, even if LHS
+                # and RHS of the assignment have requires_grad=False, as a new tensor is returned. This leads to a new
+                # nn.Parameter being registered, which has requires_grad=True by default. We need to use `getattr` for
+                # nn.Identity etc.
+                requires_grad_before = getattr(submodule[adapter_name], "requires_grad", None)
                 if submodule[adapter_name].dtype in dtypes_to_convert_to_fp32:
-                    submodule[adapter_name].data = submodule[adapter_name].data.to(torch.float32)
+                    # Reassign through the ParameterDict rather than mutating `.data` in place: for a
+                    # DTensor-backed parameter (TP), `.data = ...` only updates the outer dtype metadata
+                    # while leaving the local shard's actual dtype unchanged.
+                    submodule[adapter_name] = submodule[adapter_name].to(torch.float32)
+                    if requires_grad_before is not None:
+                        submodule[adapter_name].requires_grad = requires_grad_before
                 continue
 
             if isinstance(submodule[adapter_name], torch.Tensor):  # e.g. from a BufferDict
@@ -2705,9 +2943,17 @@ def cast_adapter_dtype(model: nn.Module, adapter_name: str, autocast_adapter_dty
                     submodule[adapter_name] = submodule[adapter_name].to(torch.float32)
                 continue
 
-            for param in submodule[adapter_name].parameters():
-                if param.dtype in dtypes_to_convert_to_fp32:
-                    param.data = param.data.to(torch.float32)
+            for owner in submodule[adapter_name].modules():
+                for param_name, param in list(owner.named_parameters(recurse=False)):
+                    if param.dtype in dtypes_to_convert_to_fp32:
+                        # Reassign via setattr rather than mutating `.data` in place: for a DTensor-backed
+                        # parameter (TP), `.data = ...` only updates the outer dtype metadata while leaving
+                        # the local shard's actual dtype unchanged.
+                        setattr(
+                            owner,
+                            param_name,
+                            nn.Parameter(param.data.to(torch.float32), requires_grad=param.requires_grad),
+                        )
 
 
 def set_requires_grad(model, adapter_names: str | Sequence[str], requires_grad: bool = True) -> None:
@@ -2725,6 +2971,23 @@ def set_requires_grad(model, adapter_names: str | Sequence[str], requires_grad: 
     for module in model.modules():
         if isinstance(module, (BaseTunerLayer, AuxiliaryTrainingWrapper)):
             module.set_requires_grad(adapter_names=adapter_names, requires_grad=requires_grad)
+
+
+def set_training(model, adapter_names: str | Sequence[str], training: bool = True) -> None:
+    """
+    Enable or disable training mode on the given adapter modules.
+
+    Args:
+        model (`nn.Module`):
+            The model whose adapter module training modes should be updated.
+        adapter_names (`str` or `Sequence[str]`):
+            The name of the adapter(s) whose training mode should be updated.
+        training (`bool`, *optional*) :
+            Whether to enable (`True`, default) or disable (`False`) training mode.
+    """
+    for module in model.modules():
+        if isinstance(module, (BaseTunerLayer, AuxiliaryTrainingWrapper)):
+            module.set_training(adapter_names=adapter_names, training=training)
 
 
 def get_device_map(model) -> dict:

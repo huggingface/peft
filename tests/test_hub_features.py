@@ -13,35 +13,61 @@
 # limitations under the License.
 import copy
 
+import huggingface_hub
 import pytest
 import torch
 from huggingface_hub import ModelCard
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer, GPT2Config, GPT2LMHeadModel
 
 from peft import AutoPeftModelForCausalLM, LoraConfig, PeftConfig, PeftModel, TaskType, get_peft_model
+from peft.utils import load_peft_weights
 
 from .testing_utils import hub_online_once
 
 
-PEFT_MODELS_TO_TEST = [("peft-internal-testing/test-lora-subfolder", "test")]
+PEFT_MODELS_TO_TEST = [
+    # adapter stored as adapter_model.safetensors in the subfolder
+    ("peft-internal-testing/opt-125m-lora-subfolder", "sub"),
+    # adapter stored as adapter_model.bin in the subfolder
+    ("peft-internal-testing/test-lora-subfolder", "test"),
+]
 
 
-class PeftHubFeaturesTester:
-    # TODO remove when/if Hub is more stable
-    @pytest.mark.xfail(reason="Test is flaky on CI", raises=ValueError)
-    def test_subfolder(self):
+class TestPeftHubFeatures:
+    @pytest.mark.parametrize("model_id, subfolder", PEFT_MODELS_TO_TEST)
+    def test_subfolder(self, model_id, subfolder):
         r"""
         Test if subfolder argument works as expected
         """
-        for model_id, subfolder in PEFT_MODELS_TO_TEST:
+        with hub_online_once(model_id):
             config = PeftConfig.from_pretrained(model_id, subfolder=subfolder)
-
-            model = AutoModelForCausalLM.from_pretrained(
-                config.base_model_name_or_path,
-            )
+            # the base model weights are irrelevant for this test, only initialize it from its config to avoid
+            # downloading them
+            base_config = AutoConfig.from_pretrained(config.base_model_name_or_path)
+            model = AutoModelForCausalLM.from_config(base_config)
             model = PeftModel.from_pretrained(model, model_id, subfolder=subfolder)
 
-            assert isinstance(model, PeftModel)
+        assert isinstance(model, PeftModel)
+
+    @pytest.mark.parametrize("model_id, subfolder", PEFT_MODELS_TO_TEST)
+    def test_subfolder_offline(self, model_id, subfolder, tmp_path):
+        # See #4035: in offline mode, the subfolder was prepended twice to the adapter file name, so the cached file
+        # could not be found. A separate cache dir and cache key ensure that the first hub_online_once call is online
+        # and downloads the adapter, while the second call runs in offline mode.
+        cache_key = f"{model_id}-offline-subfolder"
+        with hub_online_once(cache_key):
+            config = PeftConfig.from_pretrained(model_id, subfolder=subfolder, cache_dir=tmp_path)
+            expected = load_peft_weights(model_id, subfolder=subfolder, cache_dir=tmp_path)
+
+        with hub_online_once(cache_key):
+            assert huggingface_hub.constants.HF_HUB_OFFLINE
+            config_offline = PeftConfig.from_pretrained(model_id, subfolder=subfolder, cache_dir=tmp_path)
+            weights_offline = load_peft_weights(model_id, subfolder=subfolder, cache_dir=tmp_path)
+
+        assert config_offline.to_dict() == config.to_dict()
+        assert weights_offline.keys() == expected.keys()
+        for key, weight in expected.items():
+            assert torch.equal(weights_offline[key], weight)
 
 
 class TestLocalModel:
@@ -52,7 +78,8 @@ class TestLocalModel:
         # This test makes sure that the local `config.json` is checked as well.
         # If `save_pretrained` could not find the file, it will issue a warning.
         model_id = "peft-internal-testing/opt-125m"
-        model = AutoModelForCausalLM.from_pretrained(model_id)
+        with hub_online_once(model_id):
+            model = AutoModelForCausalLM.from_pretrained(model_id)
         local_dir = tmp_path / model_id
         model.save_pretrained(local_dir)
         del model
@@ -62,6 +89,26 @@ class TestLocalModel:
         peft_model = get_peft_model(base_model, peft_config)
         peft_model.save_pretrained(local_dir)
 
+        for warning in recwarn.list:
+            assert "Could not find a config file" not in warning.message.args[0]
+
+    def test_from_config_model_saving_skips_empty_name_or_path(self, recwarn, tmp_path):
+        # Transformers models built from a config have name_or_path == "". That empty string must not be treated as a
+        # Hub repo id when save_pretrained looks for config.json (see #1452 for the offline Hub lookup).
+        config = GPT2Config(
+            n_layer=1,
+            n_head=2,
+            n_embd=16,
+            n_positions=16,
+            n_ctx=16,
+            vocab_size=32,
+            bos_token_id=1,
+            eos_token_id=2,
+        )
+        peft_model = get_peft_model(GPT2LMHeadModel(config), LoraConfig(task_type=TaskType.CAUSAL_LM, r=4))
+        peft_model.save_pretrained(tmp_path)
+
+        assert peft_model.peft_config["default"].base_model_name_or_path is None
         for warning in recwarn.list:
             assert "Could not find a config file" not in warning.message.args[0]
 
@@ -120,7 +167,8 @@ class TestBaseModelRevision:
         model_id = "peft-internal-testing/opt-tokenizer-revision"
         revision = "my-revision"
 
-        model = AutoPeftModelForCausalLM.from_pretrained(model_id, revision=revision)
+        with hub_online_once(model_id):
+            model = AutoPeftModelForCausalLM.from_pretrained(model_id, revision=revision)
         tokenizer = AutoTokenizer.from_pretrained(model_id, revision=revision)
         assert model.get_input_embeddings().weight.shape[0] == len(tokenizer)
 

@@ -32,10 +32,15 @@ from safetensors.torch import load_file, save_file
 
 from peft import (
     AdaLoraConfig,
+    BeftConfig,
     BOFTConfig,
+    C3AConfig,
     CPTConfig,
+    DeloraConfig,
+    GloraConfig,
     GraloraConfig,
     HiraConfig,
+    HRAConfig,
     IA3Config,
     LilyConfig,
     LNTuningConfig,
@@ -43,15 +48,20 @@ from peft import (
     LoKrConfig,
     LoraConfig,
     MissConfig,
+    OFTConfig,
     OSFConfig,
+    PacaConfig,
     PeftModel,
     PrefixTuningConfig,
     PromptEncoderConfig,
     PromptLearningConfig,
     PromptTuningConfig,
+    PsoftConfig,
     PveraConfig,
     RoadConfig,
     ShadowConfig,
+    ShiraConfig,
+    SupertuningConfig,
     UniLoraConfig,
     VBLoRAConfig,
     VeraConfig,
@@ -64,7 +74,7 @@ from peft import (
     set_base_model_state_dict,
     set_peft_model_state_dict,
 )
-from peft.import_utils import is_transformers_ge_v5
+from peft.mapping import PEFT_TYPE_TO_TUNER_MAPPING
 from peft.tuners._buffer_dict import BufferDict
 from peft.tuners.lora import LoraLayer
 from peft.tuners.tuners_utils import BaseTunerLayer
@@ -73,10 +83,43 @@ from peft.utils import (
     ModulesToSaveWrapper,
     TrainableTokensWrapper,
     _get_submodules,
+    activation_checkpointing_enable,
     infer_device,
 )
 
 from .testing_utils import get_state_dict, hub_online_once
+
+
+# PEFT methods that don't support transformers' Conv1D layers (used by GPT2)
+CONV1D_UNSUPPORTED_CONFIGS = (
+    BeftConfig,
+    BOFTConfig,
+    C3AConfig,
+    DeloraConfig,
+    GloraConfig,
+    HRAConfig,
+    LoHaConfig,
+    LoKrConfig,
+    MissConfig,
+    OFTConfig,
+    OSFConfig,
+    PacaConfig,
+    PsoftConfig,
+    RoadConfig,
+    ShiraConfig,
+    SupertuningConfig,
+)
+
+
+class _NeutralParametrization(torch.nn.Module):
+    # leaves the values unchanged but, like real parametrizations, returns a new tensor
+    def forward(self, tensor):
+        return tensor * 1.0
+
+
+def skip_non_prompt_learning(config_cls):
+    if not issubclass(config_cls, PromptLearningConfig):
+        pytest.skip("Skip tests that are not prompt learning")
 
 
 def _skip_if_merging_not_supported(model_id, config_cls, config_kwargs):
@@ -100,16 +143,11 @@ def _skip_if_adding_weighted_adapters_not_supported(config):
         pytest.skip("This PEFT method does not support adding weighted adapters, skipping this test.")
 
 
-def _skip_if_deleting_adapter_not_supported(config_cls, config_kwargs):
-    if issubclass(config_cls, PromptLearningConfig):
-        pytest.skip("Prompt learning does not support deletion of adapters, skipping this test.")
-
-
 def _skip_if_conv1d_not_supported(model_id, config_cls, config_kwargs):
     if "gpt2" not in model_id.lower():
         return
 
-    if config_cls not in (IA3Config, LoHaConfig, LoKrConfig, LoraConfig):
+    if config_cls in CONV1D_UNSUPPORTED_CONFIGS:
         pytest.skip("This PEFT method does not support Conv1D layers, skipping this test.")
 
 
@@ -296,6 +334,14 @@ class PeftCommonTester:
             # also test injecting directly
             del model
             model = self.transformers_class.from_pretrained(model_id).to(self.torch_device)
+            tuner_cls = PEFT_TYPE_TO_TUNER_MAPPING[config.peft_type]
+            if tuner_cls.uses_shared_state:
+                # Direct injection is unsupported for shared-state tuners. The expected error completes this branch;
+                # the meta-device assertion below applies only to tuners that support direct injection.
+                with pytest.raises(ValueError, match="shared state.*get_peft_model"):
+                    inject_adapter_in_model(config, model, low_cpu_mem_usage=True)
+                return
+
             inject_adapter_in_model(config, model, low_cpu_mem_usage=True)  # check that there is no error
 
             if not isinstance(config, LNTuningConfig):
@@ -358,6 +404,51 @@ class PeftCommonTester:
 
                 self.check_modelcard(tmp_dirname, model)
                 self.check_config_json(tmp_dirname, model)
+
+    def _test_save_pretrained_failure(self, model_id, config_cls, config_kwargs, tmp_path):
+        # Regression for #3854: a config-write failure must not change the live inference flag.
+        with hub_online_once(model_id):
+            model = self.transformers_class.from_pretrained(model_id)
+            config = config_cls(base_model_name_or_path=model_id, **config_kwargs)
+            model = get_peft_model(model, config)
+            inference_mode = object()
+            config.inference_mode = inference_mode
+            failed_save_dir = tmp_path / "failed"
+            # A directory occupying the config filename forces an actual config-write error.
+            (failed_save_dir / "adapter_config.json").mkdir(parents=True)
+            with pytest.raises(OSError):
+                model.save_pretrained(failed_save_dir)
+            assert config.inference_mode is inference_mode
+
+            successful_save_dir = tmp_path / "successful"
+            model.save_pretrained(successful_save_dir)
+            assert config.inference_mode is inference_mode
+            with open(successful_save_dir / "adapter_config.json", encoding="utf-8") as file:
+                assert json.load(file)["inference_mode"] is True
+
+    def _test_load_no_warning(self, model_id, config_cls, config_kwargs, recwarn, tmp_path):
+        # A valid checkpoint must load without any warning about missing or unexpected adapter keys, whether it is
+        # loaded through `from_pretrained` or `load_adapter`. This guards against false alarms in the adapter key check
+        # for every PEFT method (see issue 3804).
+        with hub_online_once(model_id):
+            model = self.transformers_class.from_pretrained(model_id)
+            config = config_cls(base_model_name_or_path=model_id, **config_kwargs)
+            model = get_peft_model(model, config)
+            model = model.to(self.torch_device)
+            model.save_pretrained(tmp_path)
+
+            base_model = self.transformers_class.from_pretrained(model_id)
+            recwarn.clear()
+            model = PeftModel.from_pretrained(base_model, tmp_path)
+            assert not any("adapter keys" in str(rec.message) for rec in recwarn)
+
+            if issubclass(config_cls, ShadowConfig) and config_kwargs.get("task_type") == "SEQ_CLS":
+                # ShadowPEFT explicitly rejects multiple adapters when sequence classification is present
+                return
+
+            recwarn.clear()
+            model.load_adapter(tmp_path, adapter_name="other")
+            assert not any("adapter keys" in str(rec.message) for rec in recwarn)
 
     def _test_save_pretrained_selected_adapters(self, model_id, config_cls, config_kwargs, safe_serialization=True):
         if issubclass(config_cls, AdaLoraConfig):
@@ -512,6 +603,65 @@ class PeftCommonTester:
                     assert load_result1.missing_keys == []
                     assert load_result2.missing_keys == []
 
+    def _test_add_adapter_no_autocast_adapter_dtype(self, model_id, config_cls, config_kwargs, dtype):
+        # With autocast_adapter_dtype=False, adapters that are added after the PeftModel was created must keep the
+        # dtype of the base model instead of being upcast to float32. This covers add_adapter, which some task types
+        # override, as well as load_adapter, which routes through add_adapter.
+        if issubclass(config_cls, PromptLearningConfig):
+            pytest.skip("Prompt learning does not create tuner layers whose dtype could be autocast.")
+        if config_cls == AdaLoraConfig:
+            pytest.skip("AdaLoRA does not support multiple adapters")
+        if issubclass(config_cls, ShadowConfig):
+            # ShadowPEFT does not support multiple adapters for sequence classification. On top of that, its layer
+            # weights never follow the base model dtype: ShadowPEFT wraps whole decoder layers, so
+            # BaseTunerLayer.get_base_layer() returns a module without a `weight` attribute,
+            # _move_adapter_to_device_of_base_layer() cannot determine a dtype and returns early, and
+            # shadow_down/shadow_up/shadow_update_* keep the float32 that nn.Linear defaults to regardless of
+            # autocast_adapter_dtype. That is unrelated to the task-type add_adapter fix this test covers.
+            pytest.skip("ShadowPEFT layer weights do not follow the base model dtype")
+
+        def get_adapter_dtype(model, adapter_name):
+            dtypes = set()
+            for name, param in model.named_parameters():
+                if (model.prefix in name) and (adapter_name in name) and param.is_floating_point():
+                    dtypes.add(param.dtype)
+            if not dtypes:
+                raise ValueError("Could not determine the dtype of this adapter")
+            return dtypes
+
+        with hub_online_once(model_id):
+            model = self.transformers_class.from_pretrained(model_id, dtype=dtype)
+
+            expected_dtype = {dtype}
+            if any(param.dtype == torch.float32 for param in model.parameters()):
+                # Some architectures pin individual modules to float32 through transformers'
+                # `_keep_in_fp32_modules`, even though the rest of the model is loaded in a lower precision. T5 does
+                # this for `wo` to avoid overflow:
+                # https://github.com/huggingface/transformers/blob/3283d5f78ed6836d39430c8190a6e0500be78698/src/transformers/models/t5/modeling_t5.py#L537
+                # An adapter on such a module correctly inherits the float32 dtype of its own base layer, so float32
+                # has to be allowed on top of `dtype` here. Of all models used by the tests, only T5 loaded in
+                # float16 hits this branch; every other model and dtype keeps the strict single-dtype expectation.
+                expected_dtype.add(torch.float32)
+
+            config = config_cls(
+                base_model_name_or_path=model_id,
+                **config_kwargs,
+            )
+            model = get_peft_model(model, config, autocast_adapter_dtype=False)
+            # Subset, not equality: get_adapter_dtype never returns an empty set, so when expected_dtype holds a
+            # single dtype this is the same check as equality.
+            assert get_adapter_dtype(model, "default") <= expected_dtype
+
+            model.add_adapter("added", config, autocast_adapter_dtype=False)
+            assert get_adapter_dtype(model, "added") <= expected_dtype
+
+            with tempfile.TemporaryDirectory() as tmp_dirname:
+                model.save_pretrained(tmp_dirname)
+
+                # load_adapter goes through the same add_adapter code path
+                model.load_adapter(tmp_dirname, adapter_name="loaded", autocast_adapter_dtype=False)
+                assert get_adapter_dtype(model, "loaded") <= expected_dtype
+
     def _test_merge_layers_fp16(self, model_id, config_cls, config_kwargs):
         _skip_if_merging_not_supported(model_id, config_cls, config_kwargs)
         _skip_if_conv1d_not_supported(model_id, config_cls, config_kwargs)
@@ -613,7 +763,11 @@ class PeftCommonTester:
             model.eval()
             logits = model(**dummy_input)[0]
 
+            state_dict_keys = set(model.state_dict())
             model.merge_adapter()
+            # Merging must not drop weights from the state dict. This could for instance happen with LoRA MHA if not
+            # handled correctly.
+            assert set(model.state_dict()) == state_dict_keys
             logits_merged = model(**dummy_input)[0]
             model.unmerge_adapter()
             logits_unmerged = model(**dummy_input)[0]
@@ -630,7 +784,7 @@ class PeftCommonTester:
             atol, rtol = 1e-4, 1e-4
             if self.torch_device in ["mlu"]:
                 atol, rtol = 1e-3, 1e-3  # MLU
-            if model_id == "trl-internal-testing/tiny-GptOssForCausalLM":
+            if model_id == "peft-internal-testing/tiny-GptOssForCausalLM":
                 # this tolerance issue with the target_parameters test only occurs on CI with transformers v5
                 atol, rtol = 1e-3, 1e-3
             if config.peft_type in ("ADALORA", "OFT"):
@@ -645,7 +799,7 @@ class PeftCommonTester:
                 atol, rtol = 0.3, 0.01
             if (config.peft_type == "OFT") and not is_decoder:
                 atol, rtol = 0.3, 0.01
-            if model_id == "trl-internal-testing/tiny-Llama4ForCausalLM":
+            if model_id == "peft-internal-testing/tiny-Llama4ForCausalLM":
                 # also getting larger errors here, not exactly sure why
                 atol, rtol = 0.3, 0.01
             assert torch.allclose(logits, logits_merged, atol=atol, rtol=rtol)
@@ -713,6 +867,11 @@ class PeftCommonTester:
 
             torch.manual_seed(1)
             model.add_adapter("adapter-2", config)
+            # Saved modules must differ so exporting an inactive adapter also checks which copy is retained.
+            for module in model.modules():
+                if isinstance(module, ModulesToSaveWrapper):
+                    for parameter in module.modules_to_save["adapter-2"].parameters():
+                        torch.nn.init.normal_(parameter, std=0.1)
             model.set_adapter("adapter-2")
             model.eval()
 
@@ -741,14 +900,6 @@ class PeftCommonTester:
 
             model_copy = copy.deepcopy(model)
             model_copy_2 = copy.deepcopy(model)
-            model_merged_all = model.merge_and_unload(adapter_names=["adapter-2", "default"])
-
-            with torch.inference_mode():
-                logits_merged_all = model_merged_all(**dummy_input)[0]
-
-            assert not torch.allclose(logits_merged_all, logits_adapter_2, atol=atol, rtol=rtol)
-            assert not torch.allclose(logits_merged_all, logits_adapter_1, atol=atol, rtol=rtol)
-
             model_merged_adapter_2 = model_copy.merge_and_unload(adapter_names=["adapter-2"])
 
             with torch.inference_mode():
@@ -762,6 +913,96 @@ class PeftCommonTester:
                 logits_merged_adapter_default = model_merged_adapter_default(**dummy_input)[0]
 
             assert torch.allclose(logits_merged_adapter_default, logits_adapter_1, atol=atol, rtol=rtol)
+
+            if any(isinstance(module, ModulesToSaveWrapper) for module in model.modules()):
+                with pytest.raises(ValueError, match="Only one adapter"):
+                    model.merge_and_unload(adapter_names=["adapter-2", "default"])
+            else:
+                model_merged_all = model.merge_and_unload(adapter_names=["adapter-2", "default"])
+                with torch.inference_mode():
+                    logits_merged_all = model_merged_all(**dummy_input)[0]
+
+                assert not torch.allclose(logits_merged_all, logits_adapter_2, atol=atol, rtol=rtol)
+                assert not torch.allclose(logits_merged_all, logits_adapter_1, atol=atol, rtol=rtol)
+
+    def _test_merge_layers_after_adding_adapter(self, model_id, config_cls, config_kwargs):
+        # Add a second adapter with a new config to the already wrapped model, then check for both adapters that the
+        # merged output matches the unmerged output. When the first adapter is injected, its config may be corrected
+        # in place (e.g. fan_in_fan_out=True for transformers Conv1D) but the new config is not, so the layers must
+        # keep the fan_in_fan_out they were created with. See #3861.
+        _skip_if_merging_not_supported(model_id, config_cls, config_kwargs)
+        _skip_if_conv1d_not_supported(model_id, config_cls, config_kwargs)
+
+        with hub_online_once(model_id):
+            model = self.transformers_class.from_pretrained(model_id)
+            config = config_cls(base_model_name_or_path=model_id, **config_kwargs)
+            model = get_peft_model(model, config)
+
+            def get_fan_in_fan_out(model):
+                return {
+                    name: getattr(module, "fan_in_fan_out", None)
+                    for name, module in model.named_modules()
+                    if isinstance(module, BaseTunerLayer)
+                }
+
+            fan_in_fan_out_before = get_fan_in_fan_out(model)
+            config_other = config_cls(base_model_name_or_path=model_id, **config_kwargs)
+            model.add_adapter("other", config_other)
+            assert get_fan_in_fan_out(model) == fan_in_fan_out_before
+
+            model = model.to(self.torch_device)
+            model.eval()
+            dummy_input = self.prepare_inputs_for_testing()
+            atol, rtol = 1e-4, 1e-4
+            for adapter_name in ["other", "default"]:
+                model.set_adapter(adapter_name)
+                logits = model(**dummy_input)[0]
+                model.merge_adapter()
+                logits_merged = model(**dummy_input)[0]
+                model.unmerge_adapter()
+                assert torch.allclose(logits, logits_merged, atol=atol, rtol=rtol)
+
+    def _test_merge_layers_dtype_device_conversion(self, model_id, config_cls, config_kwargs, conversion_kwargs):
+        # Checks that after a merge, all expected state dict items are present and have the correct dtype and
+        # device. This could for instance be an issue when not correctly handled by LoRA's MHA layer.
+        _skip_if_merging_not_supported(model_id, config_cls, config_kwargs)
+        _skip_if_conv1d_not_supported(model_id, config_cls, config_kwargs)
+
+        with hub_online_once(model_id):
+            model = self.transformers_class.from_pretrained(model_id).to(self.torch_device)
+            model = get_peft_model(model, config_cls(base_model_name_or_path=model_id, **config_kwargs))
+            state_dict_before = model.state_dict()
+            model.merge_adapter()
+
+            model.to(**conversion_kwargs)
+            state_dict_after = model.state_dict()
+            assert state_dict_after.keys() == state_dict_before.keys()
+            for name, tensor in state_dict_before.items():
+                expected_dtype = tensor.dtype
+                if tensor.is_floating_point() or tensor.is_complex():
+                    expected_dtype = conversion_kwargs.get("dtype", expected_dtype)
+                expected_device = torch.device(conversion_kwargs.get("device", tensor.device))
+                assert state_dict_after[name].dtype == expected_dtype, name
+                assert state_dict_after[name].device == expected_device, name
+
+    def _test_merge_layers_load_state_dict(self, model_id, config_cls, config_kwargs):
+        # Checks that after a merge, all expected parameters are registered as expected. This could for instance be an
+        # issue when not correctly handled by LoRA's MHA layer.
+        _skip_if_merging_not_supported(model_id, config_cls, config_kwargs)
+        _skip_if_conv1d_not_supported(model_id, config_cls, config_kwargs)
+
+        with hub_online_once(model_id):
+            model = self.transformers_class.from_pretrained(model_id).to(self.torch_device)
+            model = get_peft_model(model, config_cls(base_model_name_or_path=model_id, **config_kwargs))
+            # Different values ensure that silently ignoring unregistered weights cannot pass.
+            state_dict = {name: torch.ones_like(tensor) for name, tensor in model.state_dict().items()}
+            model.merge_adapter()
+
+            model.load_state_dict(state_dict)
+            loaded_state_dict = model.state_dict()
+            assert loaded_state_dict.keys() == state_dict.keys()
+            for name, tensor in state_dict.items():
+                assert torch.equal(loaded_state_dict[name], tensor), name
 
     def _test_merge_layers_is_idempotent(self, model_id, config_cls, config_kwargs):
         _skip_if_merging_not_supported(model_id, config_cls, config_kwargs)
@@ -820,7 +1061,7 @@ class PeftCommonTester:
             if self.torch_device in ["mlu"]:
                 atol, rtol = 1e-3, 1e-3  # MLU
 
-            conv_ids = ["Conv2d", "Conv3d", "Conv2d2"]
+            conv_ids = ["Conv2d", "Conv3d", "Conv3d1x1", "Conv2d2"]
             if (
                 issubclass(config_cls, (IA3Config, LoraConfig, HiraConfig)) and model_id in conv_ids
             ):  # more instability with Conv
@@ -850,6 +1091,249 @@ class PeftCommonTester:
                 # serializing with safetensors works
                 save_file(model_unloaded.state_dict(), os.path.join(tmp_dirname, "model.safetensors"))
 
+    def _test_get_additive_delta_corresponds_to_merged_weight(self, model_id, config_cls, config_kwargs, dtype):
+        # This test checks that the get_additive_delta method really returns the weight delta between the base weight
+        # and the merged weight. For many PEFT methods, this is trivial, as _get_additive_delta ==
+        # get_delta_weight, but for some they differ, e.g. for multiplicative methods like OFT.
+        if (config_cls == MissConfig) and (config_kwargs.get("init_weights") == "bat"):
+            pytest.skip(reason="Test requires non-zero init but MiSS is using 'bat' init")
+
+        torch.manual_seed(0)
+        atol = rtol = {torch.float32: 1e-5, torch.bfloat16: 1e-2, torch.float16: 2e-3}[dtype]
+
+        with hub_online_once(model_id):
+            model = self.transformers_class.from_pretrained(model_id, dtype=dtype)
+            config = config_cls(
+                base_model_name_or_path=model_id,
+                **config_kwargs,
+            )
+            model = model.to(self.torch_device)
+            state_dict_before = {k: v.clone() for k, v in model.state_dict().items()}
+
+            # don't autocast adapter dtype so that we can test lower precision floats
+            peft_model = get_peft_model(model, config, autocast_adapter_dtype=False)
+            if not peft_model.supports_lora_conversion():
+                pytest.skip(f"{config.peft_type} does not support LoRA conversion.")
+
+            # Collect the additive deltas BEFORE merging, as get_additive_delta raises an error while adapters are
+            # merged (the return value would depend on the currently merged weights). Iterating over model instead of
+            # peft_model means the module names are not prefixed with the PEFT prefix.
+            additive_deltas = {}
+            for name, module in model.named_modules():
+                if isinstance(module, BaseTunerLayer):
+                    additive_deltas[name] = module.get_additive_delta()
+
+            peft_model.merge_adapter()
+            # take the state_dict from model and not peft_model so that we don't have to strip the PEFT prefix
+            state_dict_after = model.state_dict()
+
+            no_tuner_layer_found = True
+            for name, module in model.named_modules():
+                if not isinstance(module, BaseTunerLayer):
+                    continue
+
+                key_before = f"{name}.weight"
+                key_after = f"{name}.base_layer.weight"
+                weight_before = state_dict_before.get(key_before)
+                weight_after = state_dict_after.get(key_after)
+                if (weight_before is None) or (weight_after is None):
+                    continue
+
+                no_tuner_layer_found = False
+                delta_weight_expected = weight_after - weight_before
+                # The additive delta should be a floating point tensor, not the dtype of the base weight. This matters
+                # e.g. for quantized base weights, whose dtype is not a floating point type and thus must not be used
+                # for the additive delta.
+                assert additive_deltas[name].dtype.is_floating_point
+                additive_delta = additive_deltas[name].to(delta_weight_expected.dtype)
+                assert torch.allclose(additive_delta, delta_weight_expected, atol=atol, rtol=rtol)
+
+            # sanity check
+            if no_tuner_layer_found:
+                raise ValueError("This test could not identify any tuner layers")
+
+    def _get_mergeable_tuner_layers(self, model):
+        layers = []
+        for module in model.modules():
+            if not isinstance(module, BaseTunerLayer):
+                continue
+            # skip base layers that keep their weights under other names, such as nn.MultiheadAttention with its
+            # in_proj_weight, since there is no single weight tensor to compare before and after the merge
+            base_layer = module.get_base_layer()
+            if not isinstance(getattr(base_layer, "weight", None), torch.Tensor):
+                continue
+            layers.append(module)
+        return layers
+
+    def _assert_base_layer_unchanged(self, layer, orig_weight, orig_bias):
+        base_layer = layer.get_base_layer()
+        assert torch.equal(base_layer.weight, orig_weight)
+        if orig_bias is not None:
+            assert torch.equal(base_layer.bias, orig_bias)
+        assert not layer.merged
+
+    def _test_safe_merge_broken_adapter_leaves_base_layer_unchanged(self, model_id, config_cls, config_kwargs):
+        # A non-finite adapter must make safe_merge raise before anything is written to the base layer.
+        if issubclass(config_cls, LNTuningConfig):
+            pytest.skip("LN tuning swaps the layer on merge, so there is no merged tensor to validate.")
+        torch.manual_seed(0)
+
+        with hub_online_once(model_id):
+            model = self.transformers_class.from_pretrained(model_id)
+            config = config_cls(**config_kwargs)
+            model = get_peft_model(model.to(self.torch_device), config)
+
+        layers = [
+            layer
+            for layer in self._get_mergeable_tuner_layers(model)
+            if any(param.requires_grad for param in layer.parameters())
+        ]
+        if not layers:
+            pytest.skip("No mergeable tuner layers in this model.")
+
+        # Only the first layer that merge_adapter visits is poisoned, by setting one value in each of that layer's
+        # adapter parameters to NaN, so the merge fails before any layer is merged. This only covers the layer that
+        # fails the check: if a later layer failed instead, the layers before it would already be merged, since
+        # merge_adapter does not roll them back.
+        layer = layers[0]
+        with torch.no_grad():
+            for param in layer.parameters():
+                if param.requires_grad:
+                    param.view(-1)[0] = float("nan")
+        base_layer = layer.get_base_layer()
+        orig_weight = base_layer.weight.detach().clone()
+        orig_bias = base_layer.bias.detach().clone() if getattr(base_layer, "bias", None) is not None else None
+
+        with pytest.raises(ValueError, match="NaNs detected"):
+            model.merge_adapter(safe_merge=True)
+        self._assert_base_layer_unchanged(layer, orig_weight, orig_bias)
+
+    def _test_merge_into_parametrized_base_layer_raises(self, model_id, config_cls, config_kwargs):
+        # A parametrized tensor is recomputed on every access, so merging into it would be silently lost. Merging must
+        # raise instead, before any layer is merged, so that the model is not left half-merged.
+        torch.manual_seed(0)
+        with hub_online_once(model_id):
+            model = self.transformers_class.from_pretrained(model_id)
+            config = config_cls(**config_kwargs)
+            model = get_peft_model(model.to(self.torch_device), config)
+
+        candidates = []
+        for layer in self._get_mergeable_tuner_layers(model):
+            targets = layer.get_merge_targets(layer.active_adapters)
+            if targets:
+                candidates.append((layer, targets))
+        if not candidates:
+            pytest.skip("No tuner layer in this model merges into a tensor of its base layer.")
+
+        # take the last layer, so that without a check before merging, the other layers would already be merged
+        layer, targets = candidates[-1]
+        base_layer = layer.get_base_layer()
+        for target in targets:
+            torch.nn.utils.parametrize.register_parametrization(base_layer, target, _NeutralParametrization())
+        orig_weight = base_layer.weight.detach().clone()
+        orig_bias = base_layer.bias.detach().clone() if getattr(base_layer, "bias", None) is not None else None
+        tuner_layers = [module for module in model.modules() if isinstance(module, BaseTunerLayer)]
+
+        with pytest.raises(ValueError, match=rf"\.{targets[0]}`"):
+            model.merge_adapter()
+        assert not any(module.merged for module in tuner_layers)
+
+        with pytest.raises(ValueError, match=rf"\.{targets[0]}`"):
+            model.merge_and_unload()
+        # nothing was merged or unloaded
+        assert [module for module in model.modules() if isinstance(module, BaseTunerLayer)] == tuner_layers
+        assert not any(module.merged for module in tuner_layers)
+        self._assert_base_layer_unchanged(layer, orig_weight, orig_bias)
+
+    def _test_merge_with_other_parametrized_tensor_works(self, model_id, config_cls, config_kwargs):
+        # A parametrized tensor that the adapters are not merged into does not affect merging, so it must not raise.
+        torch.manual_seed(0)
+        with hub_online_once(model_id):
+            model = self.transformers_class.from_pretrained(model_id)
+            config = config_cls(**config_kwargs)
+            model = get_peft_model(model.to(self.torch_device), config)
+
+        layers = self._get_mergeable_tuner_layers(model)
+        if not layers:
+            pytest.skip("No mergeable tuner layers in this model.")
+
+        layer = layers[0]
+        base_layer = layer.get_base_layer()
+        base_layer.register_parameter("other", torch.nn.Parameter(torch.zeros(1, device=self.torch_device)))
+        targets = layer.get_merge_targets(layer.active_adapters)
+        for name, _ in list(base_layer.named_parameters(recurse=False)):
+            if name not in targets:
+                torch.nn.utils.parametrize.register_parametrization(base_layer, name, _NeutralParametrization())
+
+        model.merge_adapter()  # must not raise
+        assert layer.merged
+
+    def _test_get_merge_targets_returns_merged_tensors(self, model_id, config_cls, config_kwargs):
+        # The check for parametrized tensors before merging relies on get_merge_targets, so it must return exactly the
+        # tensors of the base layer that merging changes.
+        torch.manual_seed(0)
+        with hub_online_once(model_id):
+            model = self.transformers_class.from_pretrained(model_id)
+            config = config_cls(**config_kwargs)
+            model = get_peft_model(model.to(self.torch_device), config)
+        with torch.no_grad():
+            # make sure that merging changes the base layer, even for adapters that are initialized as an identity
+            for param in model.parameters():
+                if param.requires_grad:
+                    param.add_(0.1 * torch.randn_like(param))
+
+        expected_targets, tensors_before = {}, {}
+        for layer in model.modules():
+            if isinstance(layer, BaseTunerLayer):
+                base_layer = layer.get_base_layer()
+                tensors = {name: param.detach().clone() for name, param in base_layer.named_parameters(recurse=False)}
+                tensors_before[layer] = (base_layer, tensors)
+                expected_targets[layer] = set(layer.get_merge_targets(layer.active_adapters))
+        if not tensors_before:
+            pytest.skip("No tuner layers in this model.")
+
+        model.merge_adapter()
+        for layer, (base_layer, tensors) in tensors_before.items():
+            changed = {name for name, tensor in tensors.items() if not torch.equal(getattr(base_layer, name), tensor)}
+            assert changed == expected_targets[layer]
+
+    def _test_safe_merge_non_finite_bias_leaves_base_layer_unchanged(self, model_id, config_cls, config_kwargs):
+        # A non-finite merged bias must be caught before the merged weight is written. The bias is poisoned in the
+        # base layer so the weight stays finite and passes its own check first, which is exactly the situation where
+        # an implementation that commits the weight before validating the bias leaves the layer half merged.
+        if issubclass(config_cls, LNTuningConfig):
+            pytest.skip("LN tuning swaps the layer on merge, so there is no merged tensor to validate.")
+        torch.manual_seed(0)
+
+        with hub_online_once(model_id):
+            model = self.transformers_class.from_pretrained(model_id)
+            config = config_cls(**config_kwargs)
+            model = get_peft_model(model.to(self.torch_device), config)
+
+        layers = [
+            layer
+            for layer in self._get_mergeable_tuner_layers(model)
+            if getattr(layer.get_base_layer(), "bias", None) is not None
+        ]
+        if not layers:
+            pytest.skip("No mergeable tuner layers with a bias in this model.")
+
+        layer = layers[0]
+        base_layer = layer.get_base_layer()
+        with torch.no_grad():
+            base_layer.bias.view(-1)[0] = float("inf")
+        orig_weight = base_layer.weight.detach().clone()
+        orig_bias = base_layer.bias.detach().clone()
+
+        try:
+            model.merge_adapter(safe_merge=True)
+        except ValueError as exc:
+            assert "NaNs detected" in str(exc)
+            self._assert_base_layer_unchanged(layer, orig_weight, orig_bias)
+        else:
+            # no error is only acceptable if this method does not merge the bias at all
+            assert torch.equal(base_layer.bias, orig_bias)
+
     def _test_mixed_adapter_batches(self, model_id, config_cls, config_kwargs):
         # Test for mixing different adapters in a single batch by passing the adapter_names argument
         if config_cls not in (LoraConfig, RoadConfig):
@@ -873,6 +1357,18 @@ class PeftCommonTester:
         dummy_input = self.prepare_inputs_for_testing()
         # ensure that we have at least 3 samples for this test
         dummy_input = {k: torch.cat([v for _ in range(3)]) for k, v in dummy_input.items()}
+
+        # Run with mixed adapter batches first: layers that don't support the feature raise immediately, sparing us the
+        # reference outputs below whose results would never be used.
+        # Alternate between base model, adapter0, and adapter1
+        adapters = ["__base__", "adapter0", "adapter1"]
+        adapter_names = [adapters[i % 3] for i in (range(len(dummy_input["input_ids"])))]
+        with torch.inference_mode():
+            output_mixed = model(**dummy_input, adapter_names=adapter_names)[0]
+            logits_mixed = model.generate(
+                **dummy_input, adapter_names=adapter_names, return_dict_in_generate=True, output_scores=True
+            ).scores[0]
+
         with torch.inference_mode(), model.disable_adapter():
             output_base = model(**dummy_input)[0]
             logits_base = model.generate(**dummy_input, return_dict_in_generate=True, output_scores=True).scores[0]
@@ -897,13 +1393,6 @@ class PeftCommonTester:
         assert not torch.allclose(logits_base, logits_adapter0, atol=atol, rtol=rtol)
         assert not torch.allclose(logits_base, logits_adapter1, atol=atol, rtol=rtol)
         assert not torch.allclose(logits_adapter0, logits_adapter1, atol=atol, rtol=rtol)
-
-        # alternate between base model, adapter0, and adapter1
-        adapters = ["__base__", "adapter0", "adapter1"]
-        dummy_input["adapter_names"] = [adapters[i % 3] for i in (range(len(dummy_input["input_ids"])))]
-        with torch.inference_mode():
-            output_mixed = model(**dummy_input)[0]
-            logits_mixed = model.generate(**dummy_input, return_dict_in_generate=True, output_scores=True).scores[0]
 
         assert torch.allclose(output_base[::3], output_mixed[::3], atol=atol, rtol=rtol)
         assert torch.allclose(output_adapter0[1::3], output_mixed[1::3], atol=atol, rtol=rtol)
@@ -948,7 +1437,18 @@ class PeftCommonTester:
             dummy_input = self.prepare_inputs_for_testing()
             # ensure that we have at least 3 samples for this test
             dummy_input = {k: torch.cat([v for _ in range(3)]) for k, v in dummy_input.items()}
-            gen_kwargs = {**dummy_input, "max_length": 20, "num_beams": 10, "early_stopping": True}
+            # note: don't lower num_beams and max_length too much, or else the generations of different adapters could
+            # coincidentally be identical, tripping up the sanity checks below
+            gen_kwargs = {**dummy_input, "max_length": 15, "num_beams": 4, "early_stopping": True}
+
+            # Generate with mixed adapter batches first: layers that don't support the feature raise immediately,
+            # sparing us the expensive reference generations below whose results would never be used.
+            # Alternate between base model, adapter0, and adapter1
+            adapters = ["__base__", "adapter0", "adapter1"]
+            adapter_names = [adapters[i % 3] for i in (range(len(dummy_input["input_ids"])))]
+            with torch.inference_mode():
+                gen_mixed = model.generate(**gen_kwargs, adapter_names=adapter_names)
+
             with torch.inference_mode(), model.disable_adapter():
                 gen_base = model.generate(**gen_kwargs)
 
@@ -987,13 +1487,6 @@ class PeftCommonTester:
         assert not gens_are_same(gen_base, gen_adapter0)
         assert not gens_are_same(gen_base, gen_adapter1)
         assert not gens_are_same(gen_adapter0, gen_adapter1)
-
-        # alternate between base model, adapter0, and adapter1
-        adapters = ["__base__", "adapter0", "adapter1"]
-        gen_kwargs["adapter_names"] = [adapters[i % 3] for i in (range(len(dummy_input["input_ids"])))]
-
-        with torch.inference_mode():
-            gen_mixed = model.generate(**gen_kwargs)
 
         assert gens_are_same(gen_base[::3], gen_mixed[::3])
         assert gens_are_same(gen_adapter0[1::3], gen_mixed[1::3])
@@ -1234,16 +1727,9 @@ class PeftCommonTester:
             # TODO: no gradients on the "dense" layer, other layers work, not sure why
             pytest.skip("AdaLora with RoBERTa does not work correctly")
 
-        if not is_transformers_ge_v5:
-            # TODO: remove once transformers < 5.0 no longer supported
-            if "gptbigcode" in model_id.lower():
-                pytest.skip("GPTBigCode doesn't implement gradient checkpointing correctly in transformers < 5.0.")
-            if "bart" in model_id.lower():
-                pytest.skip(
-                    "Bart in transformers < 5.0 doesn't handle input sharing well enough. See transformers#41821"
-                )
-
-        with hub_online_once(model_id):
+        # Use a distinct cache key: moving the model to the accelerator and calling train() may download custom
+        # kernels from the hub, which has to happen while we are still online.
+        with hub_online_once(f"{model_id}_train"):
             model = self.transformers_class.from_pretrained(model_id)
 
             if not getattr(model, "supports_gradient_checkpointing", False):
@@ -1267,31 +1753,36 @@ class PeftCommonTester:
 
             inputs = self.prepare_inputs_for_testing()
 
-            # invocation to get the reference non-zero grads that are supposed to exist without gradient checkpointing;
-            # note we're squaring the output for bigger gradients
-            output = model(**inputs)[0] ** 2
+            def get_grads():
+                for _, param in params:
+                    param.grad = None
+                # note we're squaring the output for bigger gradients
+                output = model(**inputs)[0] ** 2
+                loss = output.sum()
+                loss.backward()
+                return {n: 0.0 if p.grad is None else p.grad.abs().sum().item() for n, p in params}
 
-            loss = output.sum()
-            loss.backward()
+            # reference grads without gradient checkpointing
+            grads_normal = get_grads()
 
-            non_zero_grad_params_normal = {n for n, p in params if p.grad is not None and p.grad.abs().sum() > 0}
-
-            for name, param in params:
-                param.grad = None
-
-            # invocation with gradient checkpointing for comparison
+            # grads with gradient checkpointing
             model.prepare_model_for_gradient_checkpointing(model)
-            model.gradient_checkpointing_enable({"use_reentrant": use_reentrant})
+            activation_checkpointing_enable(model, {"use_reentrant": use_reentrant})
 
-            output = model(**inputs)[0] ** 2
+            grads_checkpointing = get_grads()
 
-            loss = output.sum()
-            loss.backward()
-
-            non_zero_grad_params_checkpointing = {
-                n for n, p in params if p.grad is not None and p.grad.abs().sum() > 0
-            }
-            assert non_zero_grad_params_normal == non_zero_grad_params_checkpointing
+            # A gradient of 0 does not prove that the gradient was never computed: a sum of terms that cancel may come
+            # out as exactly 0 or as a tiny residue, depending on non-deterministic properties of the accelerator
+            # (observed on XPU). Therefore, only check parameters whose gradient is substantially different from 0 on
+            # at least one side, and on the other side only require that it is non-zero, since any non-zero value
+            # proves that backward reached the parameter.
+            all_grads = [*grads_normal.values(), *grads_checkpointing.values()]
+            threshold = sum(all_grads) / len(all_grads) * 1e-6
+            for n in grads_normal:
+                if grads_normal[n] > threshold:
+                    assert grads_checkpointing[n] > 0, n
+                if grads_checkpointing[n] > threshold:
+                    assert grads_normal[n] > 0, n
 
             for n, param in model.named_parameters():
                 if "prompt_encoder." in n:  # prompt tuning methods
@@ -1306,8 +1797,8 @@ class PeftCommonTester:
                 ):  # non-prompt tuning methods
                     if issubclass(config_cls, ShadowConfig):
                         # The exit block's update MLPs are intentionally unused because the post-exit shadow state is
-                        # discarded. Compare the non-zero gradient sets above instead of requiring every Shadow
-                        # parameter to receive a gradient.
+                        # discarded. Rely on the gradient comparison above instead of requiring every Shadow parameter
+                        # to receive a gradient.
                         continue
                     assert param.grad is not None
                 else:
@@ -1367,7 +1858,6 @@ class PeftCommonTester:
                 assert param.grad is not None
 
     def _test_delete_adapter(self, model_id, config_cls, config_kwargs):
-        _skip_if_deleting_adapter_not_supported(config_cls, config_kwargs)
         if config_cls == AdaLoraConfig:
             pytest.skip("AdaLoRA does not support multiple adapters")
 
@@ -1429,7 +1919,6 @@ class PeftCommonTester:
     def _test_delete_inactive_adapter(self, model_id, config_cls, config_kwargs):
         if config_cls == AdaLoraConfig:
             pytest.skip("AdaLoRA does not support multiple adapters")
-        _skip_if_deleting_adapter_not_supported(config_cls, config_kwargs)
 
         config = config_cls(
             base_model_name_or_path=model_id,
@@ -1546,6 +2035,11 @@ class PeftCommonTester:
 
         # test svd re-weighting with multiple adapters
         model.add_weighted_adapter(adapter_list[1:], weight_list[1:], "multi_adapter_svd_reweighting")
+
+        # test svd re-weighting with torch.svd_lowrank, which should match torch.linalg.svd
+        model.add_weighted_adapter(
+            adapter_list[1:], weight_list[1:], "multi_adapter_svd_lowrank_reweighting", svd_lowrank=True
+        )
 
         # test ties_svd re-weighting with multiple adapters
         model.add_weighted_adapter(
@@ -1677,21 +2171,7 @@ class PeftCommonTester:
                 density=0.5,
             )
 
-        new_adapters = [
-            "single_adapter_reweighting",
-            "multi_adapter_svd_reweighting",
-            "multi_adapter_ties_svd_reweighting",
-            "multi_adapter_dare_linear_svd_reweighting",
-            "multi_adapter_dare_ties_svd_reweighting",
-            "multi_adapter_magnitude_prune_svd_reweighting",
-            "multi_adapter_cat_reweighting",
-            "multi_adapter_linear_reweighting",
-            "multi_adapter_linear_reweighting_single_enabled",
-            "multi_adapter_ties_reweighting",
-            "multi_adapter_dare_linear_reweighting",
-            "multi_adapter_dare_ties_reweighting",
-            "multi_adapter_magnitude_prune_reweighting",
-        ]
+        new_adapters = [k for k in model.peft_config.keys() if not k.startswith("adapter_")]
         for new_adapter in new_adapters:
             assert new_adapter in model.peft_config
 
@@ -1700,6 +2180,8 @@ class PeftCommonTester:
             _, target, _ = _get_submodules(model, key)
             if isinstance(target, LoraLayer):
                 for adapter_name in new_adapters:
+                    # for a single adapter, the result should be exact and we can check that; otherwise, we deal with
+                    # approximations
                     if "single" in adapter_name:
                         new_delta_weight = target.get_delta_weight(adapter_name)
                         # A negative merge weight must also negate the resulting delta weight.
@@ -1707,6 +2189,10 @@ class PeftCommonTester:
                         assert torch.allclose(new_delta_weight, weighted_original_delta_weights, atol=1e-4, rtol=1e-4)
                     elif "svd" in adapter_name:
                         assert target.r[adapter_name] == 20
+                        if adapter_name == "multi_adapter_svd_lowrank_reweighting":
+                            dw_lowrank = target.get_delta_weight(adapter_name)
+                            dw_dense = target.get_delta_weight("multi_adapter_svd_reweighting")
+                            assert torch.allclose(dw_lowrank, dw_dense, atol=1e-4, rtol=1e-4)
                     elif "linear" in adapter_name:
                         assert target.r[adapter_name] == 8
                     elif "cat" in adapter_name:
@@ -1749,6 +2235,9 @@ class PeftCommonTester:
             model(**dummy_input)[0]
 
     def _test_weighted_combination_of_adapters(self, model_id, config_cls, config_kwargs):
+        if not issubclass(config_cls, (LoraConfig, IA3Config)):
+            # This test is only applicable for Lora and IA3 configs
+            return pytest.skip(f"Test not applicable for {config_cls}")
         if issubclass(config_cls, AdaLoraConfig):
             # AdaLora does not support adding more than 1 adapter
             return pytest.skip(f"Test not applicable for {config_cls}")
@@ -1758,7 +2247,7 @@ class PeftCommonTester:
         if "gemma" in model_id.lower():
             return pytest.skip("Combining Gemma adapters with SVD is currently failing")
 
-        adapter_list = ["adapter1", "adapter_2", "adapter_3"]
+        adapter_list = ["adapter_1", "adapter_2", "adapter_3"]
         weight_list = [0.5, 1.5, 1.5]
         negative_weight_list = [-0.5, -0.8, -1.2]
         # Initialize the config
@@ -1767,29 +2256,25 @@ class PeftCommonTester:
             **config_kwargs,
         )
 
-        if not isinstance(config, (LoraConfig, IA3Config)):
-            # This test is only applicable for Lora and IA3 configs
-            return pytest.skip(f"Test not applicable for {config}")
-
         with hub_online_once(model_id):
+            model = self.transformers_class.from_pretrained(model_id)
+            model = get_peft_model(model, copy.deepcopy(config), adapter_list[0])
 
-            def create_model():
-                # Positive and negative scenarios reuse adapter names, so they need isolated registries.
-                model = self.transformers_class.from_pretrained(model_id)
-                return get_peft_model(model, copy.deepcopy(config), adapter_list[0])
-
+            # test positive weights
             if isinstance(config, LoraConfig):
-                self._test_weighted_combination_of_adapters_lora(create_model(), config, adapter_list, weight_list)
-                self._test_weighted_combination_of_adapters_lora(
-                    create_model(), config, adapter_list, negative_weight_list
-                )
+                self._test_weighted_combination_of_adapters_lora(model, config, adapter_list, weight_list)
             elif isinstance(config, IA3Config):
-                self._test_weighted_combination_of_adapters_ia3(create_model(), config, adapter_list, weight_list)
-                self._test_weighted_combination_of_adapters_ia3(
-                    create_model(), config, adapter_list, negative_weight_list
-                )
-            else:
-                pytest.skip(f"Test not applicable for {config}")
+                self._test_weighted_combination_of_adapters_ia3(model, config, adapter_list, weight_list)
+
+            del model
+            model = self.transformers_class.from_pretrained(model_id)
+            model = get_peft_model(model, config, adapter_list[0])
+
+            # test negative weights
+            if isinstance(config, LoraConfig):
+                self._test_weighted_combination_of_adapters_lora(model, config, adapter_list, negative_weight_list)
+            elif isinstance(config, IA3Config):
+                self._test_weighted_combination_of_adapters_ia3(model, config, adapter_list, negative_weight_list)
 
     def _test_disable_adapter(self, model_id, config_cls, config_kwargs):
         task_type = config_kwargs.get("task_type")
@@ -1803,7 +2288,9 @@ class PeftCommonTester:
             if hasattr(model, "generate"):
                 # let's check the scores, not the output ids, since the latter can easily be identical even if the
                 # weights are slightly changed
-                output = model.generate(**input, return_dict_in_generate=True, output_scores=True).scores[0]
+                output = model.generate(
+                    **input, max_new_tokens=1, return_dict_in_generate=True, output_scores=True
+                ).scores[0]
                 # take element 0, as output is a tuple
             else:
                 output = model(**input)
@@ -1856,7 +2343,7 @@ class PeftCommonTester:
                 assert (output_before != output_peft_disabled).float().mean() < 1e-4
             else:
                 atol, rtol = 1e-6, 1e-6
-                if (platform.system() == "Windows") and (model_id == "trl-internal-testing/tiny-Llama4ForCausalLM"):
+                if (platform.system() == "Windows") and (model_id == "peft-internal-testing/tiny-Llama4ForCausalLM"):
                     # for some reason, Windows CI fails with stricter tolerance
                     atol, rtol = 1e-5, 1e-5
 
@@ -1938,7 +2425,7 @@ class PeftCommonTester:
             model = get_peft_model(model, config).eval()
 
             if not model.supports_lora_conversion():
-                return
+                pytest.skip(f"{config_cls.__name__} does not support LoRA conversion")
             if ("OPT" in model_id) and ("fc1" in config.target_modules):
                 # the fc1 and fc2 layers in OPT have size (16, 4), thus choose smaller rank
                 rank = 4

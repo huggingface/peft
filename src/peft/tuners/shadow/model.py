@@ -25,12 +25,20 @@ from torch import nn
 from transformers import AutoConfig, AutoModel, PretrainedConfig
 from transformers.utils import cached_file
 
+from peft.import_utils import get_transformers_cache_name
 from peft.tuners.tuners_utils import BaseTuner, BaseTunerLayer
 from peft.utils import TaskType
 
 from .config import ShadowConfig
 from .diffusion_models import get_diffusion_shadow_backend
-from .layers import DetachedShadowModel, ShadowCache, ShadowCarrier, ShadowLayer, _sequence_classification_loss
+from .layers import (
+    DetachedShadowModel,
+    ShadowCache,
+    ShadowCarrier,
+    ShadowLayer,
+    _pool_last_token,
+    _sequence_classification_loss,
+)
 
 
 # --------------------------------------------------------------------------------------------------- backbone helpers
@@ -159,7 +167,7 @@ class _TokenShadowBackbone(nn.Module):
         hidden = self.proj_in(inputs_embeds)
         for block in self.blocks:
             hidden = hidden + block(hidden)
-        return type("TokenShadowOutput", (), {"last_hidden_state": hidden, "past_key_values": None})()
+        return type("TokenShadowOutput", (), {"last_hidden_state": hidden, get_transformers_cache_name(): None})()
 
 
 def _set_config_attr(config: Any, names: tuple[str, ...], value: int) -> None:
@@ -217,15 +225,6 @@ def _shifted_ce_loss(logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor
     shift_logits = logits[..., :-1, :].contiguous()
     shift_labels = labels[..., 1:].contiguous()
     return F.cross_entropy(shift_logits.view(-1, shift_logits.size(-1)), shift_labels.view(-1), ignore_index=-100)
-
-
-def _pool_last_token(hidden: torch.Tensor, attention_mask: Optional[torch.Tensor]) -> torch.Tensor:
-    """Pool the last non-padding token representation (used for sequence classification)."""
-    if attention_mask is None:
-        return hidden[:, -1, :]
-    token_counts = (attention_mask.long().sum(dim=1) - 1).clamp(min=0)
-    batch_idx = torch.arange(hidden.size(0), device=hidden.device)
-    return hidden[batch_idx, token_counts]
 
 
 # ------------------------------------------------------------------------------------------------------------- tuner
@@ -457,7 +456,9 @@ class ShadowModel(BaseTuner):
             )
 
         config_file = cached_file(config.shadow_model, "config.json")
-        with open(config_file) as f:
+        # Pin UTF-8: config.json can contain non-ASCII values (e.g. a CJK `_name_or_path`), and the
+        # locale default (e.g. cp936 on Windows) would crash on them.
+        with open(config_file, encoding="utf-8") as f:
             raw_config = json.load(f)
         if raw_config.get("model_type") == "causal_lm_with_hidden_projection":
             return self._load_projected_shadow_backbone(config, raw_config)
@@ -533,8 +534,7 @@ class ShadowModel(BaseTuner):
         self._boundary_hook_handles.append(
             self.model.register_forward_pre_hook(self._seed_shadow_pre_hook, with_kwargs=True)
         )
-        # Re-pack base + shadow pasts into a `ShadowCache` on the way out (generation threads this object as
-        # `past_key_values`).
+        # Re-pack base + shadow pasts into a `ShadowCache` on the way out for the next generation step.
         self._boundary_hook_handles.append(
             self.model.register_forward_hook(self._pack_shadow_cache_hook, with_kwargs=True)
         )
@@ -568,11 +568,12 @@ class ShadowModel(BaseTuner):
         self._should_pack_shadow_cache = False
         self._deferred_shadow_seed = False
 
-        past = kwargs.get("past_key_values")
+        cache_name = get_transformers_cache_name()
+        past = kwargs.get(cache_name)
         base_past, shadow_past = self._unpack_past_key_values(past)
         # Always rewrite kwargs when a ShadowCache was supplied -- the base model cannot consume it.
         if isinstance(past, ShadowCache):
-            kwargs = {**kwargs, "past_key_values": base_past}
+            kwargs = {**kwargs, cache_name: base_past}
 
         if not self._shadow_path_active():
             return args, kwargs
@@ -621,8 +622,9 @@ class ShadowModel(BaseTuner):
         shadow_past = self._shadow_past_out
         self._shadow_past_out = None
 
-        if hasattr(output, "past_key_values"):
-            output.past_key_values = ShadowCache(base=output.past_key_values, shadow=shadow_past)
+        cache_name = get_transformers_cache_name()
+        if hasattr(output, cache_name):
+            setattr(output, cache_name, ShadowCache(base=getattr(output, cache_name), shadow=shadow_past))
             return output
         return output
 
@@ -656,7 +658,7 @@ class ShadowModel(BaseTuner):
             raise ValueError(
                 f"Shadow state sequence shape {tuple(self._seed_shadow_state.shape[:-1])} does not match base hidden "
                 f"states {tuple(hidden.shape[:-1])}. When using a KV cache, both the base model and the shadow "
-                "backbone must see the same new-token length (pass a `ShadowCache` as `past_key_values`)."
+                f"backbone must see the same new-token length (pass a `ShadowCache` as `{get_transformers_cache_name()}`)."
             )
         carrier = ShadowCarrier(hidden, self._seed_shadow_state)
         if args:
@@ -689,7 +691,7 @@ class ShadowModel(BaseTuner):
             "attention_mask": attention_mask,
             "use_cache": use_cache,
             "return_dict": True,
-            "past_key_values": past_key_values,
+            get_transformers_cache_name(): past_key_values,
         }
         if position_ids is not None:
             kwargs["position_ids"] = position_ids
@@ -710,7 +712,7 @@ class ShadowModel(BaseTuner):
         if not hasattr(out, "last_hidden_state"):
             raise TypeError("The shadow backbone did not return a `last_hidden_state`; architecture is unsupported.")
         shadow_state = self.shadow_projection[adapter_name](out.last_hidden_state)
-        return shadow_state, getattr(out, "past_key_values", None)
+        return shadow_state, getattr(out, get_transformers_cache_name(), None)
 
     # ------------------------------------------------------------------------------------------ trainability
 
@@ -824,7 +826,7 @@ class ShadowModel(BaseTuner):
         # `super()` only retargets the wrapped blocks; the tuner-level shadow modules need the same switch.
         self._sync_shadow_module_trainability(inference_mode=inference_mode)
 
-    def _check_merge_allowed(self):
+    def _check_merge_allowed(self, adapter_names: Optional[list[str]] = None):
         raise NotImplementedError(
             "ShadowPEFT cannot be merged into the base model: the adaptation is an input-dependent, layer-space "
             "trajectory, not a static weight-space delta. Use `unload()` to recover the plain base model, or "
@@ -858,6 +860,9 @@ class ShadowModel(BaseTuner):
         )
 
     def delete_adapter(self, adapter_name: str) -> None:
+        deleted_adapter_was_training = adapter_name in self.shadow_backbone and any(
+            param.requires_grad for param in self.shadow_backbone[adapter_name].parameters()
+        )
         super().delete_adapter(adapter_name)
         for container in (self.shadow_backbone, self.shadow_projection, self.shadow_head):
             if adapter_name in container:
@@ -869,6 +874,7 @@ class ShadowModel(BaseTuner):
             bookkeeping.pop(adapter_name, None)
         # Coverage may have changed (the deleted adapter's blocks could be unwrapped now); rebind the boundary hooks.
         self._register_boundary_hooks()
+        self._sync_shadow_module_trainability(inference_mode=not deleted_adapter_was_training)
 
     def unload_shadow(self, adapter_name: Optional[str] = None, copy: bool = False) -> nn.Module:
         """Return the shadow backbone (+ head) as a standalone model, *without* the base model.

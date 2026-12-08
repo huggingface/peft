@@ -18,10 +18,12 @@ import torch
 from peft.import_utils import is_eetq_available
 from peft.tuners.lora.layer import LoraLayer
 from peft.tuners.tuners_utils import BaseTunerLayer
+from peft.utils.quantization_utils import warn_deprecated_quantization
 
 from .config import LoraConfig
 
 
+# TODO: Remove this EETQ integration in PEFT v1.2.
 if is_eetq_available():
     from eetq import EetqLinear
 
@@ -50,6 +52,7 @@ if is_eetq_available():
 
             super().__init__()
             LoraLayer.__init__(self, base_layer)
+            self.fan_in_fan_out = False
 
             # self.base_layer and self.quant_linear_module are the same; we need the former for consistency and the latter
             # for backwards compatibility
@@ -114,6 +117,7 @@ def dispatch_eetq(
         target_base_layer = target
 
     if is_eetq_available() and isinstance(target_base_layer, eetq_classes):
+        warn_deprecated_quantization("EETQ")
         new_module = EetqLoraLinear(target, adapter_name, config=config, **kwargs)
         target.weight = target_base_layer.weight
 

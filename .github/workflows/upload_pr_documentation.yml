@@ -10,7 +10,9 @@ permissions: {}
 
 jobs:
   build:
-    uses: huggingface/doc-builder/.github/workflows/upload_pr_documentation.yml@7ccf6c02dc2e3aea1b07f6668f783b20c3bf407c  # main
+    # skip on forks, the secrets used below only exist in the main repo
+    if: github.repository == 'huggingface/peft'
+    uses: huggingface/doc-builder/.github/workflows/upload_pr_documentation.yml@a12846defd1f1e7963ebac98bda504fc64a6f767  # main
     with:
       package_name: peft
     secrets:

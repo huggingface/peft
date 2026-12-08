@@ -23,12 +23,13 @@ import torch
 from accelerate.utils.memory import clear_device_cache
 from transformers import AutoModelForCausalLM, BitsAndBytesConfig, TorchAoConfig
 
-from peft import BOFTConfig, MissConfig, ShiraConfig, VeraConfig, get_peft_model
+from peft import BOFTConfig, MissConfig, OFTConfig, PacaConfig, ShiraConfig, VeraConfig, get_peft_model
 from peft.import_utils import (
     is_bnb_4bit_available,
     is_bnb_available,
     is_gptqmodel_available,
     is_torchao_available,
+    is_torchao_ge_v0_18_0,
 )
 from peft.tuners.tuners_utils import BaseTunerLayer
 from peft.utils import infer_device
@@ -109,7 +110,9 @@ class TorchAoInt8WeightOnlyLoader:
 class TorchAoInt8DynamicActivationInt8WeightLoader:
     name = "torchao_int8_dynamic_activation_int8"
     backend_cls = TorchaoBackend
-    supports_merge = False
+    # On torchao < 0.18.0, LinearActivationQuantizedTensor does not support dequantize, so merging
+    # is not available. On torchao >= 0.18.0, Int8Tensor supports dequantize, so merging works.
+    supports_merge = is_torchao_ge_v0_18_0()
     supports_non_quantized_comparison = True
     model_id = "peft-internal-testing/opt-125m"
     expected_layer_count = 24  # (q_proj, v_proj) x 12 layers
@@ -169,12 +172,28 @@ TEST_CASES = [
         {"boft_block_size": 4, "target_modules": ["q_proj", "v_proj"]},
     ),
     (
+        OFTConfig,
+        {"oft_block_size": 4, "target_modules": ["q_proj", "v_proj"]},
+    ),
+    # Test OFT with an Embedding target in addition to Linear targets. Embeddings are not
+    # quantized by bnb, so the Embedding OFT layer will have quantization_backend=None. This
+    # case ensures that merge/unmerge and forward work correctly when both quantized Linear
+    # and non-quantized Embedding OFT layers coexist.
+    (
+        OFTConfig,
+        {"oft_block_size": 4, "target_modules": ["q_proj", "v_proj", "embed_tokens"]},
+    ),
+    (
         MissConfig,
         {"r": 2},
     ),
     (
         MissConfig,
         {"r": 2, "init_weights": "bat"},
+    ),
+    (
+        PacaConfig,
+        {"r": 8, "random_seed": 42},
     ),
     (
         ShiraConfig,
@@ -272,7 +291,7 @@ class TestQuantization:
         model = get_peft_model(model, config)
 
         if not _config_supports_forward(config, quant):
-            with pytest.raises(ValueError, match="is not supported for quantization with"), torch.inference_mode():
+            with pytest.raises(ValueError, match="is not supported"), torch.inference_mode():
                 model(dummy_input).logits
             return
 
@@ -302,7 +321,7 @@ class TestQuantization:
         model = get_peft_model(model, config).eval()
 
         if not _config_supports_forward(config, quant):
-            with pytest.raises(ValueError, match="is not supported for quantization with"), torch.inference_mode():
+            with pytest.raises(ValueError, match="is not supported"), torch.inference_mode():
                 model(dummy_input).logits
             return
 

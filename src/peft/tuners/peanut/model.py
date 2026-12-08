@@ -33,7 +33,7 @@ class PeanutModel(BaseTuner):
 
     Args:
         model ([`torch.nn.Module`]): The model to be adapted.
-        config ([`PeanutConfig`]): The configuration of the PEANuT model.
+        peft_config ([`PeanutConfig`]): The configuration of the PEANuT model.
         adapter_name (`str`): The name of the adapter, defaults to `"default"`.
 
     Returns:
@@ -88,7 +88,10 @@ class PeanutModel(BaseTuner):
                 config=peanut_config,
             )
 
-        raise NotImplementedError(f"PEANuT does not support target modules of type {type(target_base_layer)} yet.")
+        raise ValueError(
+            f"Target module {target} is not supported. Currently, only the following modules are supported: "
+            "`torch.nn.Linear`."
+        )
 
     @classmethod
     def _remove_adapter_name_from_key(cls, key, adapter_name):

@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import collections
+import contextlib
 import copy
 import inspect
 import os
@@ -23,9 +24,8 @@ from collections.abc import Sequence
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass
-from typing import Any, Literal, Optional, Union
+from typing import Any, Literal, Optional, Self, Union
 
-import packaging.version
 import torch
 import transformers
 from accelerate import dispatch_model, infer_auto_device_map
@@ -40,14 +40,19 @@ from transformers.modeling_outputs import QuestionAnsweringModelOutput, Sequence
 from transformers.utils import PushToHubMixin
 
 from peft.tuners.lora.variants import get_alora_offsets_for_forward, get_alora_offsets_for_generate
-from peft.tuners.tuners_utils import BaseTuner, BaseTunerLayer
-from peft.utils import AuxiliaryTrainingWrapper
+from peft.tuners.tuners_utils import BaseTuner, BaseTunerLayer, _delete_auxiliary_adapter
+from peft.utils import AuxiliaryTrainingWrapper, is_activation_checkpointing
 from peft.utils.constants import DUMMY_MODEL_CONFIG
-from peft.utils.integrations import init_empty_weights
-from peft.utils.other import TrainableTokensWrapper, create_attention_mask, set_additional_trainable_modules
+from peft.utils.integrations import check_cache_in_signature, get_fsdp_modules, init_empty_weights
+from peft.utils.other import (
+    TrainableTokensWrapper,
+    create_attention_mask,
+    set_additional_trainable_modules,
+)
 
 from . import __version__
 from .config import PeftConfig
+from .import_utils import get_transformers_cache_name
 from .mapping import PEFT_TYPE_TO_CONFIG_MAPPING, PEFT_TYPE_TO_PREFIX_MAPPING, PEFT_TYPE_TO_TUNER_MAPPING
 from .utils import (
     SAFETENSORS_WEIGHTS_NAME,
@@ -104,16 +109,58 @@ def _get_layer_kv_target_shape(base_config, layer_idx: int) -> tuple[int, int] |
     return num_kv_heads, head_dim
 
 
-def _get_return_dict_transformers_v4(config) -> bool:
-    """Default value of `return_dict` from the model config.
+# Task heads that sequence and token classification models add to `modules_to_save`. `pre_classifier` is randomly
+# initialized in DistilBERT-style sequence classification heads and thus has to be trained and saved alongside
+# `classifier`.
+CLASSIFIER_MODULE_NAMES = ("classifier", "score", "pre_classifier")
 
-    Transformers v5 deprecated the `config.use_return_dict` property in favor of `config.return_dict`, so read the
-    attribute directly. The `torchscript` check replicates the old property's behavior on transformers v4 of never
-    returning dicts in torchscript mode (v5 removed the attribute), see:
-    https://github.com/huggingface/transformers/blob/753d61104116eefc8ffc977327b441ee0c8d599f/src/transformers/configuration_utils.py#L384-L390
+
+def _add_modules_to_save(peft_config: PeftConfig, module_names: Sequence[str]) -> None:
+    """Add a task head's module names to `peft_config.modules_to_save`.
+
+    The config belongs to the caller and is stored by reference, so the list is rebound instead of extended in place,
+    and names that are already present are skipped. This way, reusing the same config (e.g. across cross-validation
+    folds) neither accumulates duplicates nor changes the configs of models that were already created from it.
     """
-    # TODO: remove this function once Transformers v4 is no longer supported
-    return getattr(config, "return_dict", True) and not getattr(config, "torchscript", False)
+    if peft_config.modules_to_save is None:
+        peft_config.modules_to_save = list(module_names)
+    else:
+        existing = list(peft_config.modules_to_save)
+        peft_config.modules_to_save = existing + [name for name in module_names if name not in existing]
+
+
+def _filter_expected_adapter_keys(keys: list[str], config: PeftConfig) -> list[str]:
+    """Remove keys from a missing/unexpected adapter key list that are expected for structural reasons.
+
+    A key can legitimately be absent from, or extra in, a params-only comparison without indicating a real load
+    problem:
+
+    - VB-LoRA's shared `vblora_vector_bank` and TinyLoRA's layer-level `tinylora_v` are references to a model-level
+      parameter, not independent per-layer state.
+    - `prompt_encoder` itself is not part of the checkpoint.
+    - UniLoRA's `unilora_theta_d` outside its canonical `base_model.unilora_theta_d.` location is a reference, not the
+      owning parameter.
+    - Prompt learning's state is loaded through the prompt encoder ([`~BasePromptEncoder._load_adapter_state_dict`]),
+      not through `model.load_state_dict`, so its keys never resolve through the normal path and would otherwise always
+      show up as unexpected. Every prompt learning variant (plain prompt/prefix tuning, Cartridge,
+      MultitaskPromptTuning's extra `prefix_task_cols`/`prefix_task_rows`) reports this state as flat, top-level keys
+      with no `.` in them, see every `_get_adapter_state_dict` override under `src/peft/tuners/*/model.py` for prompt
+      learning tuners: none of them ever nest a key under a submodule path. That is the general signal used here,
+      rather than hardcoding each variant's key names one by one.
+    """
+
+    def is_expected(k: str) -> bool:
+        if "vblora_vector_bank" in k or "prompt_encoder" in k or ".tinylora_v." in k:
+            return True
+        if (
+            config.peft_type == PeftType.UNILORA
+            and ".unilora_theta_d." in k
+            and not k.startswith("base_model.unilora_theta_d.")
+        ):
+            return True
+        return config.is_prompt_learning and "." not in k
+
+    return [k for k in keys if not is_expected(k)]
 
 
 class PeftModel(PushToHubMixin, torch.nn.Module):
@@ -180,8 +227,8 @@ class PeftModel(PushToHubMixin, torch.nn.Module):
                 adapter_name=adapter_name, autocast_adapter_dtype=autocast_adapter_dtype
             )
 
-        if getattr(model, "is_gradient_checkpointing", True):
-            model = self.prepare_model_for_gradient_checkpointing(model)
+        if is_activation_checkpointing(model, default=True):
+            self.prepare_model_for_gradient_checkpointing(model)
 
         # the `pretraining_tp` is set for some models to simulate Tensor Parallelism during inference to avoid
         # numerical differences, https://github.com/pytorch/pytorch/issues/76232 - to avoid any unexpected
@@ -249,6 +296,10 @@ class PeftModel(PushToHubMixin, torch.nn.Module):
         reloaded using the [`PeftModel.from_pretrained`] class method, and also used by the [`PeftModel.push_to_hub`]
         method.
 
+        If the selected adapter weights contain distributed tensors (e.g. FSDP2/HSDP), all participating ranks must
+        call this method because gathering the weights is a collective operation. Set `is_main_process=True` only on
+        the rank writing the checkpoint. Calling this method on only one rank can cause the process group to time out.
+
         Args:
             save_directory (`str`):
                 Directory where the adapter model and configuration files will be saved (will be created if it does not
@@ -306,6 +357,7 @@ class PeftModel(PushToHubMixin, torch.nn.Module):
                 adapter_name=adapter_name,
                 save_embedding_layers=save_embedding_layers,
             )
+
             output_dir = os.path.join(save_directory, adapter_name) if adapter_name != "default" else save_directory
             os.makedirs(output_dir, exist_ok=True)
 
@@ -376,10 +428,7 @@ class PeftModel(PushToHubMixin, torch.nn.Module):
                     self.base_model.__dict__.get("name_or_path", None)
                     if peft_config.is_prompt_learning
                     else self.base_model.model.__dict__.get("name_or_path", None)
-                )
-            inference_mode = peft_config.inference_mode
-            peft_config.inference_mode = True
-
+                ) or None
             if peft_config.task_type is None:
                 # deal with auto mapping
                 base_model_class = self._get_base_model_class(
@@ -409,8 +458,12 @@ class PeftModel(PushToHubMixin, torch.nn.Module):
                     if peft_config.alpha_pattern:
                         peft_config.alpha_pattern = {key: 2 * val for key, val in peft_config.alpha_pattern.items()}
 
-                peft_config.save_pretrained(output_dir, auto_mapping_dict=auto_mapping_dict)
-            peft_config.inference_mode = inference_mode
+                inference_mode = peft_config.inference_mode
+                peft_config.inference_mode = True
+                try:
+                    peft_config.save_pretrained(output_dir, auto_mapping_dict=auto_mapping_dict)
+                finally:
+                    peft_config.inference_mode = inference_mode
 
     @classmethod
     def from_pretrained(
@@ -424,8 +477,9 @@ class PeftModel(PushToHubMixin, torch.nn.Module):
         ephemeral_gpu_offload: bool = False,
         low_cpu_mem_usage: bool = False,
         key_mapping: Optional[dict[str, str]] = None,
+        strict_adapter_check: Literal["warn", "error", "ignore"] = "warn",
         **kwargs: Any,
-    ) -> PeftModel:
+    ) -> Self:
         r"""
         Instantiate a PEFT model from a pretrained model and loaded PEFT weights.
 
@@ -464,14 +518,21 @@ class PeftModel(PushToHubMixin, torch.nn.Module):
             low_cpu_mem_usage (`bool`, `optional`, defaults to `False`):
                 Create empty adapter weights on meta device before loading the saved weights. Useful to speed up the
                 process.
-            torch_device (`str`, *optional*, defaults to None):
-                The device to load the adapter on. If `None`, the device will be inferred.
             key_mapping (dict, *optional*, defaults to None)
                 Extra mapping of PEFT `state_dict` keys applied before loading the `state_dict`. When this mapping is
                 applied, the PEFT-specific `"base_model.model"` prefix is removed beforehand and the adapter name (e.g.
                 `"default"`) is not inserted yet. Only pass this argument if you know what you're doing.
+            strict_adapter_check (`Literal["warn", "error", "ignore"]`, *optional*, defaults to `"warn"`):
+                What to do if the checkpoint has adapter keys that are missing from, or unexpected for, the model,
+                after accounting for keys that are expected to differ for structural reasons (shared parameters, the
+                prompt encoder path, etc.). `"warn"` emits a warning, `"error"` raises a `RuntimeError` and `"ignore"`
+                does nothing. This is not the same check as `torch.nn.Module.load_state_dict`'s `strict`: PEFT adapters
+                always coexist with a frozen base model, so this only concerns adapter-specific keys, never the base
+                model's own parameters.
             kwargs: (`optional`):
-                Additional keyword arguments passed along to the specific PEFT configuration class.
+                Additional keyword arguments passed along to the specific PEFT configuration class. This includes
+                `torch_device` (`str`, *optional*): the device to load the adapter on (forwarded to
+                [`load_adapter`][PeftModel.load_adapter]); if `None`, the device will be inferred.
 
         """
         from .auto import MODEL_TYPE_TO_PEFT_MODEL_MAPPING
@@ -596,48 +657,16 @@ class PeftModel(PushToHubMixin, torch.nn.Module):
                 low_cpu_mem_usage=low_cpu_mem_usage,
             )
 
-        load_result = model.load_adapter(
+        model.load_adapter(
             model_id,
             adapter_name,
             is_trainable=is_trainable,
             autocast_adapter_dtype=autocast_adapter_dtype,
             low_cpu_mem_usage=low_cpu_mem_usage,
             key_mapping=key_mapping,
+            strict_adapter_check=strict_adapter_check,
             **kwargs,
         )
-
-        # Filter out shared parameters that are duplicated at layer level:
-        # 1. Remove VB-LoRA vector bank, since it's a shared parameter set via the VBLoRAModel
-        # 2. Remove the prompt encoder, as it does not need to be part of the checkpoint
-        # 3. Remove TinyLoRA layer-level tinylora_v references (they share with model-level tinylora_v)
-        def is_shared_parameter(k):
-            # TinyLoRA: layer-level tinylora_v is a reference to model-level, exclude from warning
-            if "vblora_vector_bank" in k or "prompt_encoder" in k or ".tinylora_v." in k:
-                return True
-
-            return (
-                config.peft_type == PeftType.UNILORA
-                and ".unilora_theta_d." in k
-                and not k.startswith("base_model.unilora_theta_d.")
-            )
-
-        missing_keys = [k for k in load_result.missing_keys if not is_shared_parameter(k)]
-        if missing_keys:
-            # Let's warn here since (in contrast to load_adapter) we don't return the load result, so it could be quite
-            # difficult for users to even notice that something might have gone wrong here. As we filter out non PEFT
-            # keys from the missing keys, this gives no false positives.
-
-            # careful: if the wording of the warning is changed, adjust the unit tests accordingly!
-            warn_message = f"Found missing adapter keys while loading the checkpoint: {missing_keys}."
-
-            prefix = PEFT_TYPE_TO_PREFIX_MAPPING.get(config.peft_type)
-            if prefix and adapter_name in prefix:
-                warn_message = (
-                    f"Adapter name '{adapter_name}' should not be contained in the prefix '{prefix}'. "
-                    "This could be the potential reason for missing adapter keys. "
-                ) + warn_message
-
-            warnings.warn(warn_message)
 
         return model
 
@@ -712,6 +741,8 @@ class PeftModel(PushToHubMixin, torch.nn.Module):
             raise ValueError("Not supported")
 
         prompt_encoder = prompt_encoder.to(self.device)
+        if config.inference_mode:
+            prompt_encoder.requires_grad_(False)
         self.prompt_encoder.update(torch.nn.ModuleDict({adapter_name: prompt_encoder}))
         self.prompt_tokens[adapter_name] = torch.arange(
             config.num_virtual_tokens * config.num_transformer_submodules
@@ -720,10 +751,14 @@ class PeftModel(PushToHubMixin, torch.nn.Module):
     def prepare_model_for_gradient_checkpointing(self, model: PreTrainedModel):
         r"""
         Prepares the model for gradient checkpointing if necessary
+
+        Note: In newer Transformers versions, this is called 'activation checkpointing'.
         """
         self._prepare_model_for_gradient_checkpointing(model)
 
     def _prepare_model_for_gradient_checkpointing(self, model: PreTrainedModel):
+        # Note: In newer Transformers versions, this is called 'activation checkpointing'.
+        # TODO: Skip this workaround for use_reentrant=False if Transformers exposes a public API to check it.
         if not (
             getattr(model, "is_loaded_in_8bit", False)
             or getattr(model, "is_loaded_in_4bit", False)
@@ -760,9 +795,7 @@ class PeftModel(PushToHubMixin, torch.nn.Module):
 
         return prompt_embeddings[0].detach().cpu()
 
-    def get_prompt(
-        self, batch_size: int, task_ids: Optional[torch.Tensor] = None, max_cache_len: Optional[int] = None
-    ) -> torch.Tensor:
+    def get_prompt(self, batch_size: int, task_ids: Optional[torch.Tensor] = None) -> torch.Tensor:
         """
         Returns the virtual prompts to use for Peft. Only applicable when using a prompt learning method.
         """
@@ -804,34 +837,10 @@ class PeftModel(PushToHubMixin, torch.nn.Module):
                 post_process_fn = TRANSFORMERS_MODELS_TO_PREFIX_TUNING_POSTPROCESS_MAPPING[self.config.model_type]
                 past_key_values = post_process_fn(past_key_values)
             elif ("gemma2" in model_type) or ("gemma3_text" in model_type) or ("gemma4" in model_type):
-                # TODO: remove this logic once transformers < 4.56 is dropped
-                transformers_lt_4_56 = packaging.version.parse(transformers.__version__) < packaging.version.parse(
-                    "4.56.0.dev0"
-                )
-                # Gemma2 and Gemma3 only support HybridCache (which does not have the from_legacy_cache method)
-                if transformers_lt_4_56 and ((max_cache_len is None) or (max_cache_len == -1)):
-                    raise ValueError(
-                        "max_cache_len is missing but it should have been passed. Something went wrong, please open an "
-                        "issue on GitHub with a reproducer: https://github.com/huggingface/peft/issues"
-                    )
                 base_config = base_model.config
                 if hasattr(base_config, "get_text_config"):
                     base_config = base_config.get_text_config()
-                if transformers_lt_4_56:
-                    # HybridCache is deprecated, and will be removed in 4.60.0
-                    # see https://github.com/huggingface/transformers/pull/40276
-                    from transformers import HybridCache
-
-                    new_cache = HybridCache(
-                        config=base_config,
-                        max_batch_size=batch_size,
-                        max_cache_len=max_cache_len,
-                        dtype=past_key_values[0].dtype,
-                        device=past_key_values[0].device,
-                    )
-                else:
-                    # transformers 4.56+ uses DynamicCache for gemma
-                    new_cache = DynamicCache(config=base_config)
+                new_cache = DynamicCache(config=base_config)
                 cache_position = torch.arange(peft_config.num_virtual_tokens, device=past_key_values[0].device)
                 # Layers from `num_hidden_layers - num_kv_shared_layers` onward share KV with an earlier layer (no own
                 # k_proj/v_proj) and never call `cache.update`; the prefix reaches them transitively via the source
@@ -883,29 +892,10 @@ class PeftModel(PushToHubMixin, torch.nn.Module):
 
             elif peft_config.num_transformer_submodules == 1:
                 # Don't apply this to encoder-decoder models and not to models requiring special processing.
-                # TODO: remove from_legacy_cache once transformers < 4.56 is dropped
-                transformers_lt_4_56 = packaging.version.parse(transformers.__version__) < packaging.version.parse(
-                    "4.56.0.dev0"
-                )
-                if transformers_lt_4_56:
-                    past_key_values = DynamicCache.from_legacy_cache(past_key_values)
-                else:
-                    past_key_values = DynamicCache(past_key_values)
+                past_key_values = DynamicCache(past_key_values)
 
-            elif (peft_config.num_transformer_submodules == 2) and getattr(
-                self.base_model, "_supports_cache_class", True
-            ):
-                # Don't apply this to encoder-decoder models that don't support new Cache format yet
-                # If we don't apply this, prefix-tuning fails to update cross-attn cache
-                # TODO: remove check for _supports_cache_class once transformers 4.53 is no longer supported
-                # TODO: remove from_legacy_cache once transformers < 4.56 is dropped
-                transformers_lt_4_56 = packaging.version.parse(transformers.__version__) < packaging.version.parse(
-                    "4.56.0.dev0"
-                )
-                if transformers_lt_4_56:
-                    past_key_values = EncoderDecoderCache.from_legacy_cache(past_key_values)
-                else:
-                    past_key_values = EncoderDecoderCache(past_key_values)
+            elif peft_config.num_transformer_submodules == 2:
+                past_key_values = EncoderDecoderCache(past_key_values)
 
                 past_key_values.cross_attention_cache = DynamicCache()
                 # invalidate the cross attention cache, since we add virtual tokens to the encoder
@@ -1057,6 +1047,17 @@ class PeftModel(PushToHubMixin, torch.nn.Module):
                 self._adapters_disabled = was_disabled
 
         else:  # LoRA, LoHa, etc.
+            if get_fsdp_modules(self) and any(isinstance(m, BaseTunerLayer) and m.merged for m in self.modules()):
+                # Under FSDP2, the merged weights live in the sharded parameters. Disabling the adapter layers while
+                # the weights are still merged would forward the merged weights as if they were the base weights, so
+                # unmerge first, which also brings the merge into the shards.
+                warnings.warn(
+                    "The adapter layers are merged and FSDP2 was detected. To disable the adapter layers, the "
+                    "adapters have to be unmerged first, and they will not be merged again when exiting the "
+                    "`disable_adapter` context. This differs from the behavior without FSDP2, see the caveats section "
+                    "of the FSDP documentation for details."
+                )
+                self.unmerge_adapter(force_reshard=True)
             model_status = self.get_model_status()
             if model_status.enabled == "irregular":
                 warnings.warn(
@@ -1064,15 +1065,17 @@ class PeftModel(PushToHubMixin, torch.nn.Module):
                     "This is most likely unintentional. After exiting the disable_adapter context, all adapters "
                     "will be enabled"
                 )
-            try:
-                self.base_model.disable_adapter_layers()
-                self._adapters_disabled = True
-                yield
-            finally:
-                if model_status.enabled is not False:
-                    # model_status.enabled is `True` or `"irregular"`
-                    self.base_model.enable_adapter_layers()
-                self._adapters_disabled = was_disabled
+            # model_status.enabled is `True`, `False` or `"irregular"`
+            reenable = model_status.enabled is not False
+            with self._reenable_on_fsdp_shards(reenable):
+                try:
+                    self.base_model.disable_adapter_layers()
+                    self._adapters_disabled = True
+                    yield
+                finally:
+                    if reenable:
+                        self.base_model.enable_adapter_layers()
+                    self._adapters_disabled = was_disabled
 
     def get_base_model(self) -> torch.nn.Module:
         """
@@ -1171,6 +1174,28 @@ class PeftModel(PushToHubMixin, torch.nn.Module):
         if adapter_name not in self.peft_config:
             raise ValueError(f"Adapter {adapter_name} does not exist")
 
+        if self.peft_config[adapter_name].is_prompt_learning:
+            # The state of prompt learning methods lives on the PeftModel itself, so deletion cannot be delegated to
+            # self.base_model, which is the base model and not a tuner.
+            del self.peft_config[adapter_name]
+            del self.prompt_encoder[adapter_name]
+            del self.prompt_tokens[adapter_name]
+            remaining_adapters = list(self.peft_config)
+            _delete_auxiliary_adapter(
+                self.base_model, adapter_name=adapter_name, new_active_adapters=remaining_adapters or None
+            )
+            if adapter_name in self.active_adapters:
+                if not remaining_adapters:
+                    self.active_adapter = []
+                else:
+                    new_active_adapter = remaining_adapters[0]
+                    warnings.warn(
+                        f"Adapter {adapter_name} was active which is now deleted. Setting active adapter to "
+                        f"{new_active_adapter}."
+                    )
+                    self.active_adapter = new_active_adapter
+            return
+
         self.base_model.delete_adapter(adapter_name=adapter_name)
         new_active_adapters = self.active_adapters
         num_adapters = len(new_active_adapters)
@@ -1259,6 +1284,75 @@ class PeftModel(PushToHubMixin, torch.nn.Module):
 
         """
         return get_model_status(self)
+
+    def healthcheck(self, min_trainable_params: int = 1, max_trainable_params_percent=50) -> dict[str, Any]:
+        """Check this model for adapter states that are suspicious before training.
+
+        This function summarizes the model and layer status APIs, and includes findings for inconsistent adapter state,
+        merged adapters, and implausible numbers of trainable parameters. It does not validate the training loop,
+        optimizer, or dataset. A status will be reported as `"irregular"` if inconsistencies are found in the model,
+        e.g. when for the same adapter, some layers are enabled and some layers are disabled. This almost always means
+        that something went wrong and that you should check that you didn't accidentally change some attributes on the
+        model incorrectly.
+
+        For prompt learning and adaption prompt, the report includes model information and parameter counts without
+        layer-specific status, which these methods do not support.
+
+        If the check found something suspicious, it will be reported in the `"findings"` field. An empty `"findings""`
+        list means that no suspicious adapter state was detected, not that a training run is guaranteed to succeed.
+
+        Args:
+            min_trainable_params (`int`, *optional*, default=`1`)
+                Minimum expected number of parameters. If less than those are found, this is reported as an error.
+            max_trainable_params_percent (`int`, *optional*, default=`50`)
+                The maximum percentage of parameters that should be trainable. If more than those are found, this is
+                reported as a warning.
+
+        Returns:
+            result
+                Dictionary containing the different findings. The returned dictionary is JSON-serializable.
+        """
+        from .utils.healthcheck import run_healthcheck
+
+        return run_healthcheck(
+            self, min_trainable_params=min_trainable_params, max_trainable_params_percent=max_trainable_params_percent
+        )
+
+    def print_healthcheck(
+        self, sink=print, min_trainable_params: int = 1, max_trainable_params_percent=50, **kwargs
+    ) -> None:
+        """
+        Print a compact, human-readable healthcheck report.
+
+        The output summarizes the state of your PEFT model and includes findings for inconsistent adapter state, merged
+        adapters, and implausible numbers of trainable parameters. It does not validate the training loop, optimizer,
+        or dataset. A status will be reported as `"irregular"` if inconsistencies are found in the model, e.g. when for
+        the same adapter, some layers are enabled and some layers are disabled. This almost always means that something
+        went wrong and that you should check that you didn't accidentally change some attributes on the model
+        incorrectly.
+
+        If issues were detected, they will be shown in the last section under "findings". If no issues were detected,
+        it does mean that a training run is guaranteed to succeed.
+
+        Args:
+            sink (`callable`, *optional*, default=`print`)
+                Function which is called to print the output. By default, just the builtin `print` function, but can
+                also be something else like `logger.info`.
+            min_trainable_params (`int`, *optional*, default=`1`)
+                Minimum expected number of parameters. If less than those are found, this is reported as an error.
+            max_trainable_params_percent (`int`, *optional*, default=`50`)
+                The maximum percentage of parameters that should be trainable. If more than those are found, this is
+                reported as a warning.
+            kwargs
+                Further keyword arguments are passed along to `format_healthcheck`.
+        """
+        from .utils.healthcheck import format_healthcheck
+
+        healthcheck = self.healthcheck(
+            min_trainable_params=min_trainable_params,
+            max_trainable_params_percent=max_trainable_params_percent,
+        )
+        sink(format_healthcheck(healthcheck, **kwargs))
 
     @classmethod
     def _split_kwargs(cls, kwargs: dict[str, Any]):
@@ -1382,6 +1476,14 @@ class PeftModel(PushToHubMixin, torch.nn.Module):
                     "https://github.com/huggingface/peft/tree/main/examples/corda_finetuning#convert-corda-to-lora"
                 )
                 warnings.warn(msg)
+            elif any(getattr(config, "init_lora_weights", None) == "astra" for config in all_configs):
+                msg = (
+                    "Astra changes the base weights of the model and should thus not be used with other adapters. "
+                    "Consider converting the Astra adapter into a normal LoRA adapter: "
+                    "https://github.com/huggingface/peft/tree/main/examples/astra_finetuning"
+                    "#convert-astra-to-a-standard-lora-adapter"
+                )
+                warnings.warn(msg)
             elif any(getattr(config, "init_lora_weights", None) == "olora" for config in all_configs):
                 msg = (
                     "OLoRA changes the base weights of the model and should thus not be used with other adapters. "
@@ -1400,6 +1502,7 @@ class PeftModel(PushToHubMixin, torch.nn.Module):
         ephemeral_gpu_offload: bool = False,
         low_cpu_mem_usage: bool = False,
         key_mapping: Optional[dict[str, str]] = None,
+        strict_adapter_check: Literal["warn", "error", "ignore"] = "warn",
         **kwargs: Any,
     ):
         """
@@ -1438,10 +1541,22 @@ class PeftModel(PushToHubMixin, torch.nn.Module):
                 Extra mapping of PEFT `state_dict` keys applied before loading the `state_dict`. When this mapping is
                 applied, the PEFT-specific `"base_model.model"` prefix is removed beforehand and the adapter name (e.g.
                 `"default"`) is not inserted yet. Only pass this argument if you know what you're doing.
+            strict_adapter_check (`Literal["warn", "error", "ignore"]`, *optional*, defaults to `"warn"`):
+                What to do if the checkpoint has adapter keys that are missing from, or unexpected for, the model,
+                after accounting for keys that are expected to differ for structural reasons (shared parameters, the
+                prompt encoder path, etc.). `"warn"` emits a warning, `"error"` raises a `RuntimeError` and `"ignore"`
+                does nothing. This is not the same check as `torch.nn.Module.load_state_dict`'s `strict`: PEFT adapters
+                always coexist with a frozen base model, so this only concerns adapter-specific keys, never the base
+                model's own parameters.
             kwargs: (`optional`):
                 Additional arguments to modify the way the adapter is loaded, e.g. the token for Hugging Face Hub.
         """
         from .mapping import PEFT_TYPE_TO_CONFIG_MAPPING
+
+        if strict_adapter_check not in ("warn", "error", "ignore"):
+            raise ValueError(
+                f"strict_adapter_check must be one of 'warn', 'error' or 'ignore', got {strict_adapter_check!r}."
+            )
 
         hf_hub_download_kwargs, kwargs = self._split_kwargs(kwargs)
         if torch_device is None:
@@ -1467,6 +1582,10 @@ class PeftModel(PushToHubMixin, torch.nn.Module):
                 low_cpu_mem_usage=low_cpu_mem_usage,
                 autocast_adapter_dtype=autocast_adapter_dtype,
             )
+            # add_adapter preserves existing trainability and leaves the new inactive adapter frozen. Explicitly
+            # enable it only when load_adapter was called with is_trainable=True.
+            if is_trainable:
+                self.set_requires_grad(adapter_name)
 
         adapters_weights = load_peft_weights(
             model_id, device=torch_device, key_mapping=key_mapping, **hf_hub_download_kwargs
@@ -1474,34 +1593,59 @@ class PeftModel(PushToHubMixin, torch.nn.Module):
 
         # load the weights into the model
         ignore_mismatched_sizes = kwargs.get("ignore_mismatched_sizes", False)
-        load_result = set_peft_model_state_dict(
-            self,
-            adapters_weights,
-            adapter_name=adapter_name,
-            ignore_mismatched_sizes=ignore_mismatched_sizes,
-            low_cpu_mem_usage=low_cpu_mem_usage,
-        )
+        if self.peft_config[adapter_name].is_adaption_prompt:
+            # the modules of an inactive adaption prompt adapter are cached outside of the model, so they have to be
+            # swapped in before their weights can be loaded
+            load_context = self.base_model._temporarily_active(adapter_name)
+        else:
+            load_context = contextlib.nullcontext()
+        with load_context:
+            load_result = set_peft_model_state_dict(
+                self,
+                adapters_weights,
+                adapter_name=adapter_name,
+                ignore_mismatched_sizes=ignore_mismatched_sizes,
+                low_cpu_mem_usage=low_cpu_mem_usage,
+            )
 
-        tuner = self.peft_config[adapter_name].peft_type
+        adapter_config = self.peft_config[adapter_name]
+        tuner = adapter_config.peft_type
         tuner_prefix = PEFT_TYPE_TO_PREFIX_MAPPING.get(tuner, "")
         adapter_missing_keys = []
 
         # Filter missing keys specific to the current adapter and tuner prefix.
         for key in load_result.missing_keys:
             if tuner_prefix in key and adapter_name in key:
-                # TinyLoRA: layer-level tinylora_v is a reference to model-level, skip it
-                if ".tinylora_v." in key:
-                    continue
-                if (
-                    tuner == PeftType.UNILORA
-                    and ".unilora_theta_d." in key
-                    and not key.startswith("base_model.unilora_theta_d.")
-                ):
-                    continue
                 adapter_missing_keys.append(key)
+        adapter_missing_keys = _filter_expected_adapter_keys(adapter_missing_keys, adapter_config)
 
         load_result.missing_keys.clear()
         load_result.missing_keys.extend(adapter_missing_keys)
+
+        adapter_unexpected_keys = _filter_expected_adapter_keys(load_result.unexpected_keys, adapter_config)
+        load_result.unexpected_keys.clear()
+        load_result.unexpected_keys.extend(adapter_unexpected_keys)
+
+        if strict_adapter_check != "ignore" and (load_result.missing_keys or load_result.unexpected_keys):
+            problems = []
+            if load_result.missing_keys:
+                problems.append(f"missing adapter keys: {load_result.missing_keys}")
+            if load_result.unexpected_keys:
+                problems.append(f"unexpected adapter keys: {load_result.unexpected_keys}")
+            problems = " and ".join(problems)
+
+            hint = ""
+            prefix = PEFT_TYPE_TO_PREFIX_MAPPING.get(tuner)
+            if prefix and adapter_name in prefix:
+                hint = (
+                    f"Adapter name '{adapter_name}' should not be contained in the prefix '{prefix}'. "
+                    "This could be the potential reason for missing adapter keys. "
+                )
+
+            if strict_adapter_check == "error":
+                raise RuntimeError(f"{hint}Error(s) in loading adapter '{adapter_name}' state_dict: found {problems}.")
+            # careful: if the wording of the warning is changed, adjust the unit tests accordingly!
+            warnings.warn(f"{hint}Found {problems} while loading the checkpoint.")
 
         if (
             (getattr(self, "hf_device_map", None) is not None)
@@ -1573,7 +1717,8 @@ class PeftModel(PushToHubMixin, torch.nn.Module):
         """
         Sets the active adapter.
 
-        Only one adapter can be active at a time.
+        Only one adapter can be active at a time because not all PEFT methods support multiple active adapters. To
+        activate multiple adapters for supported methods, use `model.base_model.set_adapter(adapter_names)`.
 
         Additionally, this function will set the specified adapter to trainable (i.e., requires_grad=True) unless
         inference_mode is True.
@@ -1584,10 +1729,30 @@ class PeftModel(PushToHubMixin, torch.nn.Module):
             inference_mode (`bool`, optional):
                 Whether the activated adapter should be frozen (i.e. `requires_grad=False`). Default is False.
         """
+        if not isinstance(adapter_name, str):
+            raise TypeError(
+                "PeftModel.set_adapter only supports a single adapter name as a string. "
+                "To activate multiple adapters, use model.base_model.set_adapter(adapter_names) "
+                "if the PEFT method supports it."
+            )
         if adapter_name not in self.peft_config:
             raise ValueError(f"Adapter {adapter_name} not found.")
+        is_prompt_learning = self.peft_config[adapter_name].is_prompt_learning
+        # Prompt learning methods have no BaseTunerLayer modules, so they can never be merged; skip the check.
+        if not is_prompt_learning and any(
+            isinstance(module, BaseTunerLayer) and module.merged for module in self.modules()
+        ):
+            # Unmerge before resharding. FSDP2 can't reshard an FSDP unit that still holds a merge (it would
+            # drop the merged weights), so _reshard_fsdp_modules() below would skip it, and the requires_grad
+            # change that follows would then land on a transient unsharded copy that the next reshard silently
+            # drops, leaving the newly active adapter frozen (#3872). base_model.set_adapter() below already
+            # unmerges a merged layer before setting it active, but only after the reshard attempt already ran,
+            # and by unmerging here first, that call never sees a merged layer to warn about, so warn here instead.
+            warnings.warn("Adapter cannot be set when the model is merged. Unmerging the model first.")
+            self.unmerge_adapter()
+        self._reshard_fsdp_modules()
         self.active_adapter = adapter_name
-        if not self.peft_config[adapter_name].is_prompt_learning:
+        if not is_prompt_learning:
             # _set_adapter does not need to be called, since it's called through the BaseTuner class.
             self.base_model.set_adapter(adapter_name, inference_mode=inference_mode)
         else:
@@ -1612,7 +1777,135 @@ class PeftModel(PushToHubMixin, torch.nn.Module):
                 f"{self.active_peft_config.peft_type.value}."
             )
 
+        self._reshard_fsdp_modules()
         self.base_model.set_requires_grad(adapter_names=adapter_names, requires_grad=requires_grad)
+
+    def _reshard_fsdp_modules(self, include_merged: bool = False) -> None:
+        """
+        Reshard the FSDP2 modules in this model, including itself, so that changes to `requires_grad` land on the
+        sharded parameters. Must be called on all ranks, since a resharded module is all-gathered again in its next
+        forward.
+
+        Args:
+            include_merged (`bool`, *optional*):
+                Whether to also reshard the FSDP2 modules that shard the parameters of a merged layer. This is only
+                safe if the merge is in the sharded parameters, which is what [`~PeftModel.merge_adapter`] ensures.
+        """
+        fsdp_modules = set(get_fsdp_modules(self))
+        if not fsdp_modules:
+            return
+
+        # resharding drops the unsharded parameters, including weights that were merged into them, so FSDP modules
+        # that shard parameters of a merged layer are skipped
+        merged_modules = {
+            submodule
+            for tuner_layer in self.modules()
+            if isinstance(tuner_layer, BaseTunerLayer) and tuner_layer.merged
+            for submodule in tuner_layer.modules()
+        }
+        for fsdp_module in fsdp_modules:
+            if merged_modules and not include_merged:
+                # an FSDP module shards the parameters of its submodules, except those inside nested FSDP modules
+                sharded_modules, stack = set(), [fsdp_module]
+                while stack:
+                    module = stack.pop()
+                    sharded_modules.add(module)
+                    stack.extend(child for child in module.children() if child not in fsdp_modules)
+                if not sharded_modules.isdisjoint(merged_modules):
+                    continue
+            fsdp_module.reshard()
+
+    @contextmanager
+    def _reenable_on_fsdp_shards(self, reenable: bool):
+        """
+        Context manager for `disable_adapter()` that makes re-enabling the adapter layers at its end reach the FSDP2
+        shards.
+
+        The parameters registered on entry are the shards, or unsharded copies with the same `requires_grad`. If they
+        are still registered after re-enabling, with unchanged `requires_grad`, re-enabling already reached the shards.
+        Otherwise, as when a forward inside the context replaced them, the FSDP2 modules are resharded and the adapter
+        layers are enabled again.
+        """
+        check_fsdp_params = reenable and bool(get_fsdp_modules(self))
+        if not check_fsdp_params:
+            yield
+            return
+
+        entry_params = {name: (param, param.requires_grad) for name, param in self.named_parameters()}
+        try:
+            yield
+        finally:
+            params = dict(self.named_parameters())
+            if any(
+                params.get(name) is not param or param.requires_grad != requires_grad
+                for name, (param, requires_grad) in entry_params.items()
+            ):
+                self._reshard_fsdp_modules()
+                self.base_model.enable_adapter_layers()
+
+    def _check_merge_allowed(self) -> None:
+        """Raise an error if the active PEFT method does not support merging."""
+        if self.active_peft_config.is_prompt_learning:
+            raise TypeError(
+                f"Merging is not supported for prompt learning methods like {self.active_peft_config.peft_type.value}."
+            )
+        if self.active_peft_config.is_adaption_prompt:
+            raise TypeError("Merging is not supported for adaption prompt.")
+
+    def merge_adapter(
+        self, adapter_names: Optional[list[str]] = None, safe_merge: bool = False, **kwargs: Any
+    ) -> None:
+        """
+        Merge the active adapters into the base model.
+
+        Merging is supported by most PEFT methods that add weights to the base model, like LoRA, IA³, or OFT. For
+        prompt learning methods (e.g. prompt tuning) and for adaption prompt, merging is not supported and a
+        `TypeError` is raised.
+
+        Note: Even PEFT methods that generally support merging can raise an error for certain model or layer
+        configurations, e.g. a `ValueError` for gptq-quantized models, a `NotImplementedError` for LoRA on `_ConvNd`
+        layers with `groups > 1`, or an `AttributeError` for LoRA on Eetq layers.
+
+        Args:
+            adapter_names (`list[str]`, *optional*):
+                The list of adapter names that should be merged. If `None`, all active adapters will be merged.
+                Defaults to `None`.
+            safe_merge (`bool`, *optional*):
+                If `True`, the merge operation will be performed in a copy of the original weights and check for NaNs
+                before merging the weights. This is useful if you want to check if the merge operation will produce
+                NaNs. Defaults to `False`.
+        """
+        self._check_merge_allowed()
+        # The merge has to end up in the weights that FSDP2 keeps, i.e. the shards. A forward with
+        # `reshard_after_forward=False` leaves the unsharded parameters registered, and a merge into those is dropped
+        # by the next reshard, see #3800. Resharding is safe even if a layer is already merged, because the merge is
+        # written in place into the sharded parameters.
+        self._reshard_fsdp_modules(include_merged=True)
+        self.base_model.merge_adapter(adapter_names=adapter_names, safe_merge=safe_merge, **kwargs)
+
+    def unmerge_adapter(self, force_reshard: bool = False, **kwargs: Any) -> None:
+        """
+        Unmerge the adapters from the base model.
+
+        Unmerging is supported by most PEFT methods that add weights to the base model, like LoRA, IA³, or OFT. For
+        prompt learning methods (e.g. prompt tuning) and for adaption prompt, unmerging is not supported and a
+        `TypeError` is raised.
+
+        Note: Even PEFT methods that generally support unmerging can raise an error for certain layer types, e.g. an
+        `AttributeError` for LoRA on Eetq layers or a `NotImplementedError` for unmerging LoRA from INC layers.
+
+        Args:
+            force_reshard (`bool`, *optional*):
+                Whether to reshard the FSDP2 modules even if no merged adapter layer was detected. This can be used to
+                avoid scanning the whole model for merged layers when the caller has already established that there is
+                at least one. Defaults to `False`.
+        """
+        self._check_merge_allowed()
+        # The unmerge has to end up in the shards as well, see merge_adapter. Resharding a merged layer is safe here
+        # because the merge is in the sharded parameters.
+        if force_reshard or any(isinstance(module, BaseTunerLayer) and module.merged for module in self.modules()):
+            self._reshard_fsdp_modules(include_merged=True)
+        self.base_model.unmerge_adapter(**kwargs)
 
     @property
     def base_model_torch_dtype(self):
@@ -1779,7 +2072,6 @@ class PeftModelForSequenceClassification(PeftModel):
         ...     "num_layers": 12,
         ...     "encoder_hidden_size": 768,
         ...     "prefix_projection": False,
-        ...     "postprocess_past_key_value_function": None,
         ... }
 
         >>> peft_config = get_peft_config(config)
@@ -1793,13 +2085,8 @@ class PeftModelForSequenceClassification(PeftModel):
     def __init__(
         self, model: torch.nn.Module, peft_config: PeftConfig, adapter_name: str = "default", **kwargs
     ) -> None:
-        classifier_module_names = ["classifier", "score"]
-
         if hasattr(peft_config, "modules_to_save"):
-            if peft_config.modules_to_save is None:
-                peft_config.modules_to_save = classifier_module_names[:]
-            else:
-                peft_config.modules_to_save.extend(classifier_module_names)
+            _add_modules_to_save(peft_config, CLASSIFIER_MODULE_NAMES)
 
         # The modification of peft_config must happen before the init call as the `modules_to_save` information
         # will be used to guard the target layer matching against matching `modules_to_save` layers. Only the
@@ -1853,13 +2140,14 @@ class PeftModelForSequenceClassification(PeftModel):
         """
         # ensure that additional adapters also add the classifier layer to modules_to_save
         if hasattr(peft_config, "modules_to_save"):
-            classifier_module_names = ["classifier", "score"]
-            if peft_config.modules_to_save is None:
-                peft_config.modules_to_save = classifier_module_names[:]
-            else:
-                peft_config.modules_to_save.extend(classifier_module_names)
+            _add_modules_to_save(peft_config, CLASSIFIER_MODULE_NAMES)
 
-        return super().add_adapter(adapter_name, peft_config, low_cpu_mem_usage=low_cpu_mem_usage)
+        return super().add_adapter(
+            adapter_name,
+            peft_config,
+            low_cpu_mem_usage=low_cpu_mem_usage,
+            autocast_adapter_dtype=autocast_adapter_dtype,
+        )
 
     def forward(
         self,
@@ -1873,7 +2161,7 @@ class PeftModelForSequenceClassification(PeftModel):
         task_ids=None,
         **kwargs,
     ):
-        return_dict = return_dict if return_dict is not None else _get_return_dict_transformers_v4(self.config)
+        return_dict = return_dict if return_dict is not None else getattr(self.config, "return_dict", True)
         peft_config = self.active_peft_config
         if not peft_config.is_prompt_learning:
             with self._enable_peft_forward_hooks(**kwargs):
@@ -1938,7 +2226,6 @@ class PeftModelForSequenceClassification(PeftModel):
     ):
         batch_size = _get_batch_size(input_ids, inputs_embeds)
         past_key_values = self.get_prompt(batch_size)
-        fwd_params = list(inspect.signature(self.base_model.forward).parameters.keys())
         kwargs.update(
             {
                 "input_ids": input_ids,
@@ -1947,15 +2234,14 @@ class PeftModelForSequenceClassification(PeftModel):
                 "output_attentions": output_attentions,
                 "output_hidden_states": output_hidden_states,
                 "return_dict": return_dict,
-                "past_key_values": past_key_values,
+                get_transformers_cache_name(): past_key_values,
             }
         )
-        if "past_key_values" in fwd_params:
+        if check_cache_in_signature(self.base_model.forward):
             return self.base_model(labels=labels, **kwargs)
         else:
             transformer_backbone_name = self.base_model.get_submodule(self.transformer_backbone_name)
-            fwd_params = list(inspect.signature(transformer_backbone_name.forward).parameters.keys())
-            if "past_key_values" not in fwd_params:
+            if not check_cache_in_signature(transformer_backbone_name.forward):
                 raise ValueError("Model does not support past key values which are required for prefix tuning.")
             outputs = transformer_backbone_name(**kwargs)
             pooled_output = outputs[1] if len(outputs) > 1 else outputs[0]
@@ -2027,7 +2313,6 @@ class PeftModelForCausalLM(PeftModel):
         ...     "num_layers": 36,
         ...     "encoder_hidden_size": 1280,
         ...     "prefix_projection": False,
-        ...     "postprocess_past_key_value_function": None,
         ... }
 
         >>> peft_config = get_peft_config(config)
@@ -2111,12 +2396,7 @@ class PeftModelForCausalLM(PeftModel):
 
         if peft_config.peft_type in (PeftType.PREFIX_TUNING, PeftType.CARTRIDGE):
             # overwrite past_kv in kwargs
-            # some archs require max_cache_len to re-initialize the cache
-            if input_ids is not None:
-                max_cache_len = input_ids.shape[1] + peft_config.num_virtual_tokens
-            else:
-                max_cache_len = inputs_embeds.shape[1] + peft_config.num_virtual_tokens
-            kwargs["past_key_values"] = self.get_prompt(batch_size, max_cache_len=max_cache_len)
+            kwargs[get_transformers_cache_name()] = self.get_prompt(batch_size)
             return self.base_model(input_ids=input_ids, inputs_embeds=inputs_embeds, **kwargs)
         elif peft_config.peft_type == PeftType.CPT:
             return self._cpt_forward(input_ids, inputs_embeds, peft_config, task_ids, batch_size, **kwargs)
@@ -2133,60 +2413,72 @@ class PeftModelForCausalLM(PeftModel):
             return self.base_model(inputs_embeds=inputs_embeds, **kwargs)
 
     def _cpt_forward(self, input_ids, inputs_embeds, peft_config, task_ids, batch_size, **kwargs):
-        # Extract labels from kwargs
+        # Pop labels to extend them so that they accommodate the prefix embedding we will add.
         labels = kwargs.pop("labels")
         device = next(i.device for i in [input_ids, inputs_embeds, labels] if i is not None)
-        # Extract input_type_mask from kwargs and move it to the same device as labels
+
+        # Retrieve per-token role mask for user input; fallback assigns Type 4 (target/label role)
+        # to all input tokens if unannotated, ensuring they are not masked in the loss computation.
         if "input_type_mask" in kwargs.keys():
             input_type_mask = kwargs.pop("input_type_mask").to(device)
         else:
-            if input_ids is None:
-                N_tokens = inputs_embeds.shape[1]
-            else:
-                N_tokens = input_ids.shape[1]
-            input_type_mask = torch.ones((batch_size, N_tokens)).to(device) * 4
+            N_tokens = inputs_embeds.shape[1] if input_ids is None else input_ids.shape[1]
+            input_type_mask = torch.ones((batch_size, N_tokens), device=device) * 4
 
         cpt_token_ids = peft_config.cpt_token_ids
         cpt_tokens_type_mask = peft_config.cpt_tokens_type_mask
 
-        # Generate embeddings if not provided
+        # Project tokens to embeddings if not already in continuous vector form to combine them with the
+        # learned prompt embedding: [Learnable Prompt ; Input]
         if inputs_embeds is None:
             inputs_embeds = self.word_embeddings(input_ids)
-        # Get prompt and concatenate with input embeddings
-        prompts = self.get_prompt(batch_size=batch_size, task_ids=task_ids)
-        prompts = prompts.to(inputs_embeds.dtype)
+        prompts = self.get_prompt(batch_size=batch_size, task_ids=task_ids).to(inputs_embeds.dtype)
         inputs_embeds = torch.cat((prompts, inputs_embeds), dim=1)
-        # If labels are provided, generate prefix labels and type mask
+
+        # If we were provided with labels we need to modify the labels so that they match with the updated
+        # sequence length (since we prepended the soft prompt embeddings).
         cpt_labels = None
         if labels is not None:
-            # Generate prefix labels and concatenate with the input labels
-            prefix_labels = torch.Tensor(cpt_token_ids).long().view(1, -1)
-            prefix_labels = prefix_labels.repeat(batch_size, 1).to(labels.device)
+            # Prepend static prompt token IDs to the labels to match the newly extended sequence length.
+            prefix_labels = torch.Tensor(cpt_token_ids).long().view(1, -1).repeat(batch_size, 1).to(labels.device)
             cpt_labels = torch.cat((prefix_labels, labels), dim=1)
-            # Generate prefix type mask and shift input type mask values to avoid conflicts
-            prefix_type_mask = torch.Tensor(cpt_tokens_type_mask).long().view(1, -1)
-            prefix_type_mask = prefix_type_mask.repeat(batch_size, 1).to(labels.device)
-            adjusted_input_type_mask = input_type_mask
-            adjusted_input_type_mask[adjusted_input_type_mask > 0] += prefix_type_mask.max()
-            # Concatenate prefix and shifted input type masks
+
+            # Match prefix type mask to sequence and offset the input mask to create distinct demonstration namespaces.
+            #
+            # We can have multiple demonstrations in the prompt, each getting their own loss decay. These
+            # demonstrations are identified by being multiples of the 4 token types we have. Demonstration 1 will use
+            # id 4 for its labels, demonstration 2 will use 8 for its labels, etc. To make sure that the prefix
+            # we added is treated with its own decay, we need to shift all these values up.
+            #
+            # (Note: prefix_type_offset must be a multiple of 4 to preserve modulo-4 label identification)
+            prefix_type_mask = (
+                torch.Tensor(cpt_tokens_type_mask).long().view(1, -1).repeat(batch_size, 1).to(labels.device)
+            )
+            # Copy before shifting so the caller-provided mask is not modified in place.
+            adjusted_input_type_mask = input_type_mask.clone()
+            # Round an incomplete prefix group up to a multiple of four before shifting the input types.
+            prefix_type_offset = ((prefix_type_mask.max() + 3) // 4) * 4
+            adjusted_input_type_mask[adjusted_input_type_mask > 0] += prefix_type_offset
+
+            # Merge masks across full sequence: [Prefix Types ; Shifted Input Types]
             cpt_type_mask = torch.cat((prefix_type_mask, adjusted_input_type_mask), dim=1)
-            # Identify valid label positions and mask invalid ones with -100
+
+            # In CPT, labels occupy slot 4 (or 4*k for demonstration k).
+            # Mask all non-label tokens (templates, inputs, delimiters) with PyTorch ignore index -100
             labels_idx = (cpt_type_mask > 0) & (cpt_type_mask % 4 == 0)
             cpt_labels[~labels_idx] = -100
-            # Update kwargs with the modified labels
 
+        # Run forward pass through frozen backbone using combined embeddings and masked labels
         kwargs["labels"] = cpt_labels
-        # Pass the modified inputs to the base model
         base_model_output = self.base_model(inputs_embeds=inputs_embeds, **kwargs)
+
         if labels is None:
             return base_model_output
-        else:
-            # Calculate the loss using the custom CPT loss function
-            cpt_embedding = PEFT_TYPE_TO_TUNER_MAPPING[peft_config.peft_type]
-            base_model_output = cpt_embedding.calculate_loss(
-                base_model_output, cpt_labels, cpt_type_mask, self.peft_config["default"]
-            )
-            return base_model_output
+
+        # Delegate to custom CPT loss (computes weighted cross-entropy per demonstration and type-specific gradients)
+        cpt_embedding = PEFT_TYPE_TO_TUNER_MAPPING[peft_config.peft_type]
+        base_model_output = cpt_embedding.calculate_loss(base_model_output, cpt_labels, cpt_type_mask, peft_config)
+        return base_model_output
 
     def generate(self, *args, **kwargs):
         peft_config = self.active_peft_config
@@ -2214,20 +2506,7 @@ class PeftModelForCausalLM(PeftModel):
     def prepare_inputs_for_generation(self, *args, task_ids: Optional[torch.Tensor] = None, **kwargs):
         peft_config = self.active_peft_config
         model_kwargs = self.base_model_prepare_inputs_for_generation(*args, **kwargs)
-
-        # https://github.com/huggingface/transformers/pull/26681/ introduced new cache format
-        # for some architectures which requires a special fix for prompt tuning etc.
-        # TODO: starting with transformers 4.38, all architectures should support caching.
-        uses_transformers_4_38 = packaging.version.parse(transformers.__version__) >= packaging.version.parse("4.38.0")
-        uses_transformers_4_36 = packaging.version.parse(transformers.__version__) >= packaging.version.parse("4.36.0")
-        transformers_new_cache_archs = ["llama", "mistral", "persimmon", "phi"]
-        if packaging.version.parse(transformers.__version__) > packaging.version.parse("4.43.3"):
-            # https://github.com/huggingface/transformers/pull/31445
-            transformers_new_cache_archs.append("bloom")
-
-        uses_cache = uses_transformers_4_38 or (
-            uses_transformers_4_36 and self.base_model.config.model_type in transformers_new_cache_archs
-        )
+        cache_name = get_transformers_cache_name()
 
         # heuristic to determine if we're in 'prefill stage' (when the KV cache is filled with the values from the
         # initial input)
@@ -2236,11 +2515,11 @@ class PeftModelForCausalLM(PeftModel):
         if peft_config.peft_type == PeftType.POLY:
             model_kwargs["task_ids"] = task_ids
         if peft_config.is_prompt_learning:
-            if uses_cache and (model_kwargs.get("past_key_values", None) is not None):
+            if model_kwargs.get(cache_name) is not None:
                 # change in the logic of `prepare_inputs_for_generation` makes the below code necessary
                 # In prompt learning methods, past key values are longer when compared to the `input_ids`.
                 # As such only consider the last input ids in the autogressive generation phase.
-                past_key_values = model_kwargs["past_key_values"]
+                past_key_values = model_kwargs[cache_name]
                 if isinstance(past_key_values, (tuple, list)):
                     seq_len = past_key_values[0][0].shape[-2]
                 else:  # using transformers kv cache
@@ -2270,20 +2549,10 @@ class PeftModelForCausalLM(PeftModel):
                     total_seq_len = prefix_attention_mask.shape[1] + attention_mask.shape[2]
                     attention_mask_2d = torch.ones((bs, total_seq_len), dtype=attention_mask.dtype)
 
-                    if is_prefill and (peft_config.peft_type not in (PeftType.PREFIX_TUNING, PeftType.CARTRIDGE)):
-                        # if in prefill stage, for prompt learning methods that are not prefix tuning, new tokens
-                        # (embeddings) are inserted, thus set cache_position to correspond to these tokens
-                        cache_position_ = torch.arange(total_seq_len, device=model_kwargs["input_ids"].device)
-                    else:
-                        # prefix tuning acts directly on the cache, no need to update cache_position
-                        cache_position_ = model_kwargs["cache_position"]
-
                     attention_mask_new = create_attention_mask(
                         self.get_base_model(),
-                        model_input=None,
                         attention_mask=attention_mask_2d,
-                        past_key_values=model_kwargs.get("past_key_values"),
-                        cache_position=cache_position_,
+                        past_key_values=model_kwargs.get(cache_name),
                         batch_size=bs,
                         sequence_length=total_seq_len,
                         position_ids=model_kwargs.get("position_ids", None),
@@ -2293,28 +2562,22 @@ class PeftModelForCausalLM(PeftModel):
                     # 2d attention mask
                     model_kwargs["attention_mask"] = torch.cat((prefix_attention_mask, attention_mask), dim=1)
 
+            if peft_config.peft_type not in (PeftType.PREFIX_TUNING, PeftType.CARTRIDGE):
+                # `generate` builds position_ids itself; prompt learning methods ignore them
+                model_kwargs["position_ids"] = None
             self._adjust_prompt_learning_kwargs(
                 peft_config,
                 kwargs=model_kwargs,
             )
 
-            cache: transformers.Cache | None = model_kwargs.get("past_key_values", None)
-            # no past_key_values or past_key_values empty cache
+            cache: transformers.Cache | None = model_kwargs.get(cache_name, None)
+            # Inject the prompt when the cache is absent or empty.
             requires_prompt_injection = (cache is None) or (
                 isinstance(cache, transformers.Cache) and not cache.get_seq_length()
             )
 
             if requires_prompt_injection and peft_config.peft_type in (PeftType.PREFIX_TUNING, PeftType.CARTRIDGE):
-                # some archs require max_cache_len to re-initialize the cache, but DynamicCache has no max len
-                if isinstance(cache, transformers.Cache) and not isinstance(cache, transformers.DynamicCache):
-                    max_cache_len = cache.max_cache_len
-                else:
-                    max_cache_len = -1  # -1 means no max length
-                new_past_key_values = self.get_prompt(
-                    batch_size=model_kwargs["input_ids"].shape[0],
-                    max_cache_len=max_cache_len,
-                )
-                model_kwargs["past_key_values"] = new_past_key_values
+                model_kwargs[cache_name] = self.get_prompt(batch_size=model_kwargs["input_ids"].shape[0])
             elif requires_prompt_injection:
                 inputs_embeds = self.word_embeddings(model_kwargs["input_ids"])
                 prompts = self.get_prompt(batch_size=model_kwargs["input_ids"].shape[0], task_ids=task_ids)
@@ -2367,7 +2630,6 @@ class PeftModelForSeq2SeqLM(PeftModel):
         ...     "lora_alpha": 32,
         ...     "lora_dropout": 0.1,
         ...     "fan_in_fan_out": False,
-        ...     "enable_lora": None,
         ...     "bias": "none",
         ... }
 
@@ -2384,9 +2646,6 @@ class PeftModelForSeq2SeqLM(PeftModel):
     ) -> None:
         super().__init__(model, peft_config, adapter_name, **kwargs)
         self.base_model_prepare_inputs_for_generation = self.base_model.prepare_inputs_for_generation
-        self.base_model_prepare_encoder_decoder_kwargs_for_generation = (
-            self.base_model._prepare_encoder_decoder_kwargs_for_generation
-        )
 
     def forward(
         self,
@@ -2450,7 +2709,7 @@ class PeftModelForSeq2SeqLM(PeftModel):
 
         if peft_config.peft_type in (PeftType.PREFIX_TUNING, PeftType.CARTRIDGE):
             # overwrite past_kv in kwargs
-            kwargs["past_key_values"] = self.get_prompt(batch_size)
+            kwargs[get_transformers_cache_name()] = self.get_prompt(batch_size)
             return self.base_model(
                 input_ids=input_ids,
                 inputs_embeds=inputs_embeds,
@@ -2517,9 +2776,6 @@ class PeftModelForSeq2SeqLM(PeftModel):
     def generate(self, **kwargs):
         peft_config = self.active_peft_config
         self.base_model.prepare_inputs_for_generation = self.prepare_inputs_for_generation
-        self.base_model._prepare_encoder_decoder_kwargs_for_generation = (
-            self._prepare_encoder_decoder_kwargs_for_generation
-        )
         try:
             if not peft_config.is_prompt_learning:
                 with self._enable_peft_forward_hooks(**kwargs):
@@ -2563,29 +2819,24 @@ class PeftModelForSeq2SeqLM(PeftModel):
                         )
                         kwargs["attention_mask"] = torch.cat((prefix_attention_mask, kwargs["attention_mask"]), dim=1)
 
-                    return self.base_model.generate(**kwargs)
+                    outputs = self.base_model.generate(**kwargs)
                 else:
                     raise NotImplementedError
         except Exception:
             self.base_model.prepare_inputs_for_generation = self.base_model_prepare_inputs_for_generation
-            self.base_model._prepare_encoder_decoder_kwargs_for_generation = (
-                self.base_model_prepare_encoder_decoder_kwargs_for_generation
-            )
             raise
         else:
             self.base_model.prepare_inputs_for_generation = self.base_model_prepare_inputs_for_generation
-            self.base_model._prepare_encoder_decoder_kwargs_for_generation = (
-                self.base_model_prepare_encoder_decoder_kwargs_for_generation
-            )
             return outputs
 
     def prepare_inputs_for_generation(self, *args, task_ids: torch.Tensor = None, **kwargs):
         peft_config = self.active_peft_config
         model_kwargs = self.base_model_prepare_inputs_for_generation(*args, **kwargs)
+        cache_name = get_transformers_cache_name()
         if peft_config.peft_type == PeftType.POLY:
             model_kwargs["task_ids"] = task_ids
         elif peft_config.peft_type in (PeftType.PREFIX_TUNING, PeftType.CARTRIDGE):
-            past_key_values = model_kwargs.get("past_key_values", None)
+            past_key_values = model_kwargs.get(cache_name, None)
             # check prefill stage
             is_prefill_stage = kwargs.get("is_first_iteration")
             if is_prefill_stage is None:  # transformers < v5
@@ -2598,7 +2849,7 @@ class PeftModelForSeq2SeqLM(PeftModel):
             if is_prefill_stage:
                 batch_size = model_kwargs["decoder_input_ids"].shape[0]
                 new_past_key_values = self.get_prompt(batch_size)
-                model_kwargs["past_key_values"] = new_past_key_values
+                model_kwargs[cache_name] = new_past_key_values
 
         return model_kwargs
 
@@ -2623,7 +2874,7 @@ class PeftModelForTokenClassification(PeftModel):
     Example:
 
         ```py
-        >>> from transformers import AutoModelForSequenceClassification
+        >>> from transformers import AutoModelForTokenClassification
         >>> from peft import PeftModelForTokenClassification, get_peft_config
 
         >>> config = {
@@ -2637,7 +2888,6 @@ class PeftModelForTokenClassification(PeftModel):
         ...     "num_layers": 12,
         ...     "encoder_hidden_size": 768,
         ...     "prefix_projection": False,
-        ...     "postprocess_past_key_value_function": None,
         ... }
 
         >>> peft_config = get_peft_config(config)
@@ -2653,12 +2903,8 @@ class PeftModelForTokenClassification(PeftModel):
     ) -> None:
         super().__init__(model, peft_config, adapter_name, **kwargs)
 
-        classifier_module_names = ["classifier", "score"]
         if hasattr(peft_config, "modules_to_save"):
-            if peft_config.modules_to_save is None:
-                peft_config.modules_to_save = classifier_module_names[:]
-            else:
-                peft_config.modules_to_save.extend(classifier_module_names)
+            _add_modules_to_save(peft_config, CLASSIFIER_MODULE_NAMES)
 
         for name, _ in self.base_model.named_children():
             if any(module_name in name for module_name in self.modules_to_save):
@@ -2707,13 +2953,14 @@ class PeftModelForTokenClassification(PeftModel):
         """
         # ensure that additional adapters also add the classifier layer to modules_to_save
         if hasattr(peft_config, "modules_to_save"):
-            classifier_module_names = ["classifier", "score"]
-            if peft_config.modules_to_save is None:
-                peft_config.modules_to_save = classifier_module_names[:]
-            else:
-                peft_config.modules_to_save.extend(classifier_module_names)
+            _add_modules_to_save(peft_config, CLASSIFIER_MODULE_NAMES)
 
-        return super().add_adapter(adapter_name, peft_config, low_cpu_mem_usage=low_cpu_mem_usage)
+        return super().add_adapter(
+            adapter_name,
+            peft_config,
+            low_cpu_mem_usage=low_cpu_mem_usage,
+            autocast_adapter_dtype=autocast_adapter_dtype,
+        )
 
     def forward(
         self,
@@ -2728,7 +2975,7 @@ class PeftModelForTokenClassification(PeftModel):
         **kwargs,
     ):
         peft_config = self.active_peft_config
-        return_dict = return_dict if return_dict is not None else _get_return_dict_transformers_v4(self.config)
+        return_dict = return_dict if return_dict is not None else getattr(self.config, "return_dict", True)
 
         if not peft_config.is_prompt_learning:
             with self._enable_peft_forward_hooks(**kwargs):
@@ -2793,7 +3040,6 @@ class PeftModelForTokenClassification(PeftModel):
     ):
         batch_size = _get_batch_size(input_ids, inputs_embeds)
         past_key_values = self.get_prompt(batch_size)
-        fwd_params = list(inspect.signature(self.base_model.forward).parameters.keys())
         kwargs.update(
             {
                 "input_ids": input_ids,
@@ -2802,15 +3048,14 @@ class PeftModelForTokenClassification(PeftModel):
                 "output_attentions": output_attentions,
                 "output_hidden_states": output_hidden_states,
                 "return_dict": return_dict,
-                "past_key_values": past_key_values,
+                get_transformers_cache_name(): past_key_values,
             }
         )
-        if "past_key_values" in fwd_params:
+        if check_cache_in_signature(self.base_model.forward):
             return self.base_model(labels=labels, **kwargs)
         else:
             transformer_backbone_name = self.base_model.get_submodule(self.transformer_backbone_name)
-            fwd_params = list(inspect.signature(transformer_backbone_name.forward).parameters.keys())
-            if "past_key_values" not in fwd_params:
+            if not check_cache_in_signature(transformer_backbone_name.forward):
                 raise ValueError("Model does not support past key values which are required for prefix tuning.")
             outputs = transformer_backbone_name(**kwargs)
             sequence_output = outputs[0]
@@ -2885,10 +3130,7 @@ class PeftModelForQuestionAnswering(PeftModel):
 
         qa_module_names = ["qa_outputs"]
         if hasattr(peft_config, "modules_to_save"):
-            if peft_config.modules_to_save is None:
-                peft_config.modules_to_save = qa_module_names[:]
-            else:
-                peft_config.modules_to_save.extend(qa_module_names)
+            _add_modules_to_save(peft_config, qa_module_names)
 
         for name, _ in self.base_model.named_children():
             if any(module_name in name for module_name in self.modules_to_save):
@@ -2938,12 +3180,14 @@ class PeftModelForQuestionAnswering(PeftModel):
         # ensure that additional adapters also add the classifier layer to modules_to_save
         if hasattr(peft_config, "modules_to_save"):
             qa_module_names = ["qa_outputs"]
-            if peft_config.modules_to_save is None:
-                peft_config.modules_to_save = qa_module_names[:]
-            else:
-                peft_config.modules_to_save.extend(qa_module_names)
+            _add_modules_to_save(peft_config, qa_module_names)
 
-        return super().add_adapter(adapter_name, peft_config, low_cpu_mem_usage=low_cpu_mem_usage)
+        return super().add_adapter(
+            adapter_name,
+            peft_config,
+            low_cpu_mem_usage=low_cpu_mem_usage,
+            autocast_adapter_dtype=autocast_adapter_dtype,
+        )
 
     def forward(
         self,
@@ -2961,7 +3205,14 @@ class PeftModelForQuestionAnswering(PeftModel):
         **kwargs,
     ):
         peft_config = self.active_peft_config
-        return_dict = return_dict if return_dict is not None else _get_return_dict_transformers_v4(self.config)
+        return_dict = return_dict if return_dict is not None else getattr(self.config, "return_dict", True)
+
+        # token_type_ids and position_ids are named arguments here, unlike in the other task classes, so put them back
+        # into kwargs to pass them to the base model
+        if token_type_ids is not None:
+            kwargs["token_type_ids"] = token_type_ids
+        if position_ids is not None:
+            kwargs["position_ids"] = position_ids
 
         if not peft_config.is_prompt_learning:
             if peft_config.peft_type == PeftType.POLY:
@@ -3030,7 +3281,6 @@ class PeftModelForQuestionAnswering(PeftModel):
     ):
         batch_size = _get_batch_size(input_ids, inputs_embeds)
         past_key_values = self.get_prompt(batch_size)
-        fwd_params = list(inspect.signature(self.base_model.forward).parameters.keys())
         kwargs.update(
             {
                 "input_ids": input_ids,
@@ -3039,15 +3289,14 @@ class PeftModelForQuestionAnswering(PeftModel):
                 "output_attentions": output_attentions,
                 "output_hidden_states": output_hidden_states,
                 "return_dict": return_dict,
-                "past_key_values": past_key_values,
+                get_transformers_cache_name(): past_key_values,
             }
         )
-        if "past_key_values" in fwd_params:
+        if check_cache_in_signature(self.base_model.forward):
             return self.base_model(start_positions=start_positions, end_positions=end_positions, **kwargs)
         else:
             transformer_backbone_name = self.base_model.get_submodule(self.transformer_backbone_name)
-            fwd_params = list(inspect.signature(transformer_backbone_name.forward).parameters.keys())
-            if "past_key_values" not in fwd_params:
+            if not check_cache_in_signature(transformer_backbone_name.forward):
                 raise ValueError("Model does not support past key values which are required for prefix tuning.")
             outputs = transformer_backbone_name(**kwargs)
             sequence_output = outputs[0]
@@ -3179,7 +3428,7 @@ class PeftModelForFeatureExtraction(PeftModel):
 
         if peft_config.peft_type in (PeftType.PREFIX_TUNING, PeftType.CARTRIDGE):
             # overwrite past_kv in kwargs
-            kwargs["past_key_values"] = self.get_prompt(batch_size)
+            kwargs[get_transformers_cache_name()] = self.get_prompt(batch_size)
             return self.base_model(input_ids=input_ids, inputs_embeds=inputs_embeds, **kwargs)
         else:
             if inputs_embeds is None:
@@ -3479,6 +3728,7 @@ def get_model_status(model: torch.nn.Module) -> TunerModelStatus:
     else:
         quantization_backend = "irregular"
 
+    # TODO: consider adding info about tied modules (_get_module_names_tied_with_embedding) and DTensors here
     adapter_model_status = TunerModelStatus(
         base_model_type=base_model_type,
         adapter_model_type=adapter_model_type,

@@ -67,6 +67,10 @@
         title: MoE-to-dense
       - local: package_reference/trainable_tokens
         title: Trainable Tokens
+      - local: package_reference/paca
+        title: PaCA
+      - local: package_reference/shira
+        title: SHiRA
       title: Layer Tuning
     - sections:
       - local: package_reference/adalora
@@ -83,6 +87,10 @@
         title: DeLoRA
       - local: package_reference/fourierft
         title: FourierFT
+      - local: package_reference/frod
+        title: FRoD
+      - local: package_reference/glora
+        title: GLoRA
       - local: package_reference/gralora
         title: GraLoRA
       - local: package_reference/hira
@@ -131,8 +139,6 @@
         title: RoAd
       - local: package_reference/shadow
         title: ShadowPEFT
-      - local: package_reference/shira
-        title: SHiRA
       - local: package_reference/supertuning
         title: Super-Tuning
       - local: package_reference/tinylora
@@ -184,6 +190,10 @@
       title: DeLoRA
     - local: package_reference/fourierft
       title: FourierFT
+    - local: package_reference/frod
+      title: FRoD
+    - local: package_reference/glora
+      title: GLoRA
     - local: package_reference/gralora
       title: GraLoRA
     - local: package_reference/hira
@@ -216,6 +226,8 @@
       title: OFT
     - local: package_reference/osf
       title: OSF
+    - local: package_reference/paca
+      title: PaCA
     - local: package_reference/p_tuning
       title: P-tuning
     - local: package_reference/peanut
@@ -230,26 +242,6 @@
       title: PSOFT
     - local: package_reference/pvera
       title: PVeRA
-    - local: package_reference/fourierft
-      title: FourierFT
-    - local: package_reference/frod
-      title: FRoD
-    - local: package_reference/glora
-      title: GLoRA
-    - local: package_reference/gralora
-      title: GraLoRA
-    - local: package_reference/vblora
-      title: VB-LoRA
-    - local: package_reference/hira
-      title: HiRA
-    - local: package_reference/hra
-      title: HRA
-    - local: package_reference/deft
-      title: DEFT
-    - local: package_reference/cpt
-      title: CPT
-    - local: package_reference/trainable_tokens
-      title: Trainable Tokens
     - local: package_reference/randlora
       title: RandLora
     - local: package_reference/road

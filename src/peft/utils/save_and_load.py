@@ -27,11 +27,11 @@ from huggingface_hub.errors import EntryNotFoundError, LocalEntryNotFoundError
 from safetensors.torch import load_file as safe_load_file
 from transformers.utils import http_user_agent
 
-from peft.import_utils import is_transformers_ge_v5
+from peft.import_utils import is_transformers_dtensor_tp
 from peft.mapping import PEFT_TYPE_TO_TUNER_MAPPING
 
 from .constants import INCLUDE_LINEAR_LAYERS_SHORTHAND
-from .integrations import TpInfo
+from .integrations import TpInfo, dtensor_from_local_like, remove_torch_wrapper_names
 from .other import (
     EMBEDDING_LAYER_NAMES,
     SAFETENSORS_WEIGHTS_NAME,
@@ -42,6 +42,60 @@ from .other import (
     match_target_against_key,
 )
 from .peft_types import PeftType
+from .warning import PeftWarning
+
+
+def _validate_lora_adapter_state_dict(
+    state_dict: dict[str, torch.Tensor],
+    adapter_name: str = "default",
+) -> None:
+    """Warn during saving a LoRA adapter state dict whose ``lora_A`` / ``lora_B`` tensors look unsharded.
+
+    A correctly-saved LoRA adapter has ``lora_A`` of shape ``(rank, in_dim)`` and ``lora_B`` of shape ``(out_dim,
+    rank)`` - both 2-D and non-empty. If any such tensor is 1-D or has a zero-sized dimension, it typically indicates a
+    partitioned-parameter export under DeepSpeed ZeRO-3 / FSDP that did not gather model shards before
+    ``save_pretrained``. The artifact looks structurally valid (filenames + ``adapter_config.json`` present), but
+    downstream loaders fail due to the tensor being incomplete.
+
+    Raise a warning so the failure surfaces at write time, with an actionable hint, instead of corrupting the artifact
+    and deferring the crash to whatever later loads it. Only the ``lora_A`` / ``lora_B`` keys are inspected;
+    legitimately 1-D parameters such as DoRA's ``lora_magnitude_vector`` and AdaLoRA's ``lora_E`` are not affected.
+
+    Args:
+        state_dict: LoRA-only state dict that will be written to disk.
+        adapter_name: Adapter name being saved, used in the error message only.
+
+    Warns:
+        PeftWarning: When at least one ``lora_A`` / ``lora_B`` tensor is empty or has fewer than 2 dimensions.
+    """
+    bad: list[tuple[str, tuple[int, ...]]] = []
+    for name, tensor in state_dict.items():
+        if not isinstance(tensor, torch.Tensor):
+            continue
+        if not (
+            ".lora_A." in name or ".lora_B." in name or ".lora_embedding_A." in name or ".lora_embedding_B." in name
+        ):
+            continue
+        if ".weight" not in name:
+            continue
+        shape = tuple(tensor.shape)
+        if len(shape) < 2 or any(d == 0 for d in shape):
+            bad.append((name, shape))
+
+    if not bad:
+        return
+
+    preview = ", ".join(f"{n}:{s}" for n, s in bad[:3])
+    suffix = f" (+{len(bad) - 3} more)" if len(bad) > 3 else ""
+    warnings.warn(
+        f"Adapter {adapter_name!r}: {len(bad)} LoRA tensor(s) have invalid shape: "
+        f"{preview}{suffix}. A 1-D or zero-sized lora_A / lora_B tensor indicates that DeepSpeed ZeRO-3 / FSDP shards "
+        "were not gathered before save_pretrained() and are therefore incomplete. "
+        "Wrap the save in deepspeed.zero.GatheredParameters([...], modifier_rank=None) for "
+        "ZeRO-3, or torch.distributed.fsdp.FullyShardedDataParallel.summon_full_params(model) for FSDP, before "
+        "calling save_pretrained().",
+        PeftWarning,
+    )
 
 
 def has_valid_embedding_base_layer(layer):
@@ -58,7 +112,12 @@ def get_embedding_layer_name(model, layer, is_embedding_in_target_modules) -> st
 
 
 def _get_tp_info(model) -> TpInfo | None:
-    """Collect TP info from lora modules that have _tp_info set."""
+    """
+    Collect TP info from lora modules that have _tp_info set.
+
+    DEPRECATED: This is only used for the legacy, pre-DTensor TP integration. It returns `None` under the DTensor TP
+    integration.
+    """
     tp_plan, device_mesh, tp_size = {}, None, None
     # We check if there is a TP plan, otherwise it is not worth looping over the modules for nothing.
     if getattr(model, "_tp_plan", None) is None:
@@ -74,20 +133,69 @@ def _get_tp_info(model) -> TpInfo | None:
 
 
 def _filter_state_dict_for_adapter_name(
-    state_dict: dict[str, torch.Tensor], unwanted_adapter_names: list[str]
+    state_dict: dict[str, torch.Tensor],
+    unwanted_adapter_names: list[str],
+    model: torch.nn.Module,
 ) -> dict[str, torch.Tensor]:
-    """Filter the state dict to remove keys that correspond to the unwanted adapter
+    """Filter the state dict to remove keys that correspond to the unwanted adapter.
 
-    Use a negative filter to avoid removing keys that correspond to keys that contain no adapter name at all, e.g. when
-    using modules_to_save.
+    A key is dropped if it ends with an unwanted adapter name, or if the segment immediately after a tuner prefix (e.g.
+    `lora_A`, `lora_B`, `ia3_l`) is an unwanted adapter name. Both checks are needed: the suffix check covers
+    adapter-keyed entries whose container is not a parameter or buffer, thus not part of the structural prefixes (the
+    SHiRA indices live in a plain dict on the layer), while the positional check avoids dropping the selected adapter's
+    tensors when an unwanted adapter's *name* happens to equal a base-model module path segment (e.g. an adapter called
+    "mlp"). Keys outside any tuner prefix are kept unless they end with an unwanted adapter name; auxiliary modules
+    such as `modules_to_save` are resolved per adapter downstream.
     """
-    return {
-        k: v
-        for k, v in state_dict.items()
-        if not any(
-            f".{adapter_name}." in k or k.endswith(f".{adapter_name}") for adapter_name in unwanted_adapter_names
-        )
-    }
+    # avoid circular import
+    from peft.tuners.tuners_utils import _get_tuner_state_dict_key_prefixes
+
+    prefixes = _get_tuner_state_dict_key_prefixes(model)
+    unwanted = set(unwanted_adapter_names)
+
+    filtered_state_dict = {}
+    for key, value in state_dict.items():
+        if any(key.endswith(f".{adapter_name}") for adapter_name in unwanted):
+            continue
+
+        keep = True
+        for prefix in prefixes:
+            prefix = prefix + "."
+            if not key.startswith(prefix):
+                continue
+
+            suffix = key[len(prefix) :]
+            adapter_name = suffix.partition(".")[0]
+            if adapter_name in unwanted:
+                keep = False
+                break
+
+        if keep:
+            filtered_state_dict[key] = value
+
+    return filtered_state_dict
+
+
+def _gather_state_dict_for_save(state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """Gather DTensors into full CPU tensors. All participating ranks must call this function."""
+    # Adapted from transformers.distributed.tensor_parallel.gather_state_dict_for_save, without unused TP arguments.
+    # Vendored so FSDP2 saving also works with Transformers versions that predate DTensor TP.
+    # https://github.com/huggingface/transformers/blob/144ecf007b8b4f2910da104c84a79801db6985a6/src/transformers/distributed/tensor_parallel.py#L749-L767
+    from torch.distributed.tensor import DTensor
+
+    # Ordinary state dicts retain their tensors' device, layout and autograd behavior.
+    if not any(isinstance(tensor, DTensor) for tensor in state_dict.values()):
+        return state_dict
+
+    gathered = {}
+    for key, tensor in state_dict.items():
+        if isinstance(tensor, torch.Tensor):
+            if isinstance(tensor, DTensor):
+                tensor = tensor.full_tensor()
+            gathered[key] = tensor.detach().cpu().contiguous()
+        else:
+            gathered[key] = tensor
+    return gathered
 
 
 def get_peft_model_state_dict(
@@ -102,6 +210,10 @@ def get_peft_model_state_dict(
 
     This only includes the PEFT parameters, not the parameters of the base model. Thus the returned `state_dict` is
     generally small compared to the full model size. To retrieve the full `state_dict`, just call `model.state_dict()`.
+
+    If the selected entries contain distributed tensors (e.g. FSDP2 or DTensor TP), all participating ranks must call
+    this function: gathering those entries into full tensors is a collective. Unselected base model weights remain
+    sharded.
 
     Note that the adapter name is removed from the `state_dict`, as this is just an arbitrary name that can be changed
     when loading the adapter. So e.g. if the adapter name is `'default'` and the original key is
@@ -127,6 +239,9 @@ def get_peft_model_state_dict(
         model = getattr(model, "_orig_mod", model)
 
     config = model.peft_config[adapter_name]
+    # Only validate shapes for state dicts we infer ourselves. When the caller passes an explicit `state_dict` we have
+    # no guarantee about its provenance (e.g. a manually post-processed export), so we must not second-guess it.
+    state_dict_was_inferred = state_dict is None
     if state_dict is None:
         state_dict = model.state_dict()
 
@@ -135,7 +250,9 @@ def get_peft_model_state_dict(
     if not config.is_prompt_learning:
         # Prompt learning methods don't support multiple adapters and hence don't have the adapter name in the Parameter
         # name.
-        state_dict_filtered_for_adapter_name = _filter_state_dict_for_adapter_name(state_dict, unwanted_adapter_names)
+        state_dict_filtered_for_adapter_name = _filter_state_dict_for_adapter_name(
+            state_dict, unwanted_adapter_names, model
+        )
         if len(state_dict_filtered_for_adapter_name) > 0:
             # If, after filtering the state dict for the adapter name, we end up with an empty state dict, it means that
             # the adapter weights are not stored with the adapter name as suffix. This can happen e.g. for adaption
@@ -145,6 +262,8 @@ def get_peft_model_state_dict(
     # If model was sharded with TP, gather full tensors for saving
     tp_info = _get_tp_info(model)
     if tp_info is not None:
+        # Legacy, pre-DTensor TP integration: `gather_state_dict_for_save` needs the tp_plan/device_mesh/tp_size
+        # collected from the `_tp_info` markers to know how each adapter weight was sharded.
         from transformers.integrations.tensor_parallel import gather_state_dict_for_save
 
         from peft.peft_model import PeftModel
@@ -181,10 +300,7 @@ def get_peft_model_state_dict(
     # ADDITIONAL TRAINING MODULES / MODULES_TO_SAVE
     for name, module in model.named_modules():
         if isinstance(module, AuxiliaryTrainingWrapper):
-            if name.startswith("_fsdp_wrapped_module."):
-                # If FSDP is used, the state_dict is from the unwrapped model, which will result in a key mismatch if we
-                # don't remove the FSDP-specific prefix
-                name = name.removeprefix("_fsdp_wrapped_module.")
+            name = remove_torch_wrapper_names(name)
             # Compute the module-relative state dict to make it easier for the adapter to fetch the appropriate
             # keys that the module thinks need to be saved. We cannot rely on `.state_dict()` internally of the
             # module since accelerators like DeepSpeed require special handling which is done for the model
@@ -215,7 +331,7 @@ def get_peft_model_state_dict(
             # not needed.
             _model = model.get_base_model() if hasattr(model, "get_base_model") else model
             embedding_is_targeted = any(
-                match_target_against_key(config.target_modules, k)
+                match_target_against_key(config.target_modules, remove_torch_wrapper_names(k))
                 for k, _ in _model.named_modules()
                 if any(re.match(rf"(.*\.)?{e}$", k) for e in EMBEDDING_LAYER_NAMES)
             )
@@ -238,7 +354,8 @@ def get_peft_model_state_dict(
         has_base_config = False
 
         # ensure that this check is not performed in HF offline mode, see #1452
-        if model_id is not None:
+        # empty name_or_path (from-config models) is not a Hub repo id
+        if model_id:
             local_config_exists = os.path.exists(os.path.join(model_id, "config.json"))
             exists = local_config_exists or check_file_exists_on_hf_hub(model_id, "config.json")
             if exists is None:
@@ -271,15 +388,24 @@ def get_peft_model_state_dict(
             if not embedding_is_targeted or has_valid_embedding_base_layer(layer):
                 embedding_module_name = get_embedding_layer_name(model, layer, embedding_is_targeted)
                 if embedding_module_name:
-                    embedding_prefix = f"{embedding_module_name}."
+                    embedding_prefix = f"{remove_torch_wrapper_names(embedding_module_name)}."
                     to_return.update({k: v for k, v in state_dict.items() if k.startswith(embedding_prefix)})
     elif save_embedding_layers:
         warnings.warn("Could not identify embedding layer(s) because the model is not a 🤗 transformers model.")
+
+    if torch.distributed.is_available():
+        # FSDP2 has no TP metadata. Gather only selected entries using each tensor's mesh and placements, so
+        # unselected base model weights remain sharded.
+        to_return = _gather_state_dict_for_save(to_return)
 
     # REMOVE ADAPTER NAME
     # Key formats can be method-specific, so the removal is delegated to the tuner class, see
     # BaseTuner._remove_adapter_name_from_key for the default implementation.
     to_return = {tuner_cls._remove_adapter_name_from_key(k, adapter_name): v for k, v in to_return.items()}
+
+    if state_dict_was_inferred and config.peft_type in (PeftType.LORA, PeftType.ADALORA):
+        _validate_lora_adapter_state_dict(to_return, adapter_name=adapter_name)
+
     return to_return
 
 
@@ -296,7 +422,11 @@ def _find_mismatched_keys(
             continue
 
         # see https://github.com/huggingface/transformers/blob/09f9f566de83eef1f13ee83b5a1bbeebde5c80c1/src/transformers/modeling_utils.py#L3858-L3864
-        if (state_dict[key].shape[-1] == 1) and (state_dict[key].numel() * 2 == tensor.numel()):
+        if (
+            state_dict[key].ndim > 0
+            and (state_dict[key].shape[-1] == 1)
+            and (state_dict[key].numel() * 2 == tensor.numel())
+        ):
             # This skips size mismatches for 4-bit weights. Two 4-bit values share an 8-bit container, causing size
             # differences. Without matching with module type or parameter type it seems like a practical way to detect
             # valid 4bit weights.
@@ -309,6 +439,26 @@ def _find_mismatched_keys(
         del peft_model_state_dict[key]
 
     return peft_model_state_dict, mismatched
+
+
+def _reshard_dtensor_values_for_load(
+    model: torch.nn.Module, state_dict: dict[str, torch.Tensor]
+) -> dict[str, torch.Tensor]:
+    from transformers.distributed.sharding_utils import DtensorShardOperation
+    from transformers.distributed.utils import is_dtensor
+
+    named_params = dict(model.named_parameters())
+    for key, tensor in state_dict.items():
+        ref = named_params.get(key)
+        if ref is None or not is_dtensor(ref) or is_dtensor(tensor):
+            continue
+        if tensor.shape == ref.shape:
+            tensor = DtensorShardOperation(ref).shard_tensor(tensor)
+        elif tensor.shape != ref._local_tensor.shape:
+            # Neither the global nor the local shape matches: leave it as-is for the normal mismatch handling.
+            continue
+        state_dict[key] = dtensor_from_local_like(tensor, ref)
+    return state_dict
 
 
 def _insert_adapter_name_into_state_dict(
@@ -334,7 +484,7 @@ def _insert_adapter_name_into_state_dict(
 
 def _maybe_shard_state_dict_for_tp(model, state_dict, adapter_name):
     """
-    Shard LoRA adapter weights in-place in `state_dict` according to the tensor-parallel plan of the model.
+    Shard LoRA adapter weights in-place in `state_dict` for the pre-DTensor tensor-parallel integration.
 
     Args:
         model (`nn.Module`): The TP base model (with `_hf_tp_plan` and `_hf_device_mesh` set on its layers).
@@ -475,7 +625,7 @@ def set_peft_model_state_dict(
         adapter_name (`str`, *optional*, defaults to `"default"`):
             The name of the adapter whose state dict should be set.
         ignore_mismatched_sizes (`bool`, *optional*, defaults to `False`):
-            Whether to ignore mismatched in the state dict.
+            Whether to ignore mismatched sizes in the state dict.
         low_cpu_mem_usage (`bool`, `optional`, defaults to `False`):
             This argument must be `True` if the `model` was loaded with adapter weights on the meta device, e.g. after
             calling `inject_adapter_in_model` with `low_cpu_mem_usage=True`. Otherwise, leave it as `False`.
@@ -491,7 +641,7 @@ def set_peft_model_state_dict(
         raise ValueError(f"Unknown PEFT type passed: {config.peft_type}")
 
     is_like_transformers_model = hasattr(getattr(model, "config", None), "model_type")
-    if is_transformers_ge_v5 and is_like_transformers_model:
+    if is_like_transformers_model:
         # apply transformers v5 weight conversion to the state_dict, if necessary
         from peft.utils.transformers_weight_conversion import convert_peft_adapter_state_dict_for_transformers
 
@@ -511,10 +661,7 @@ def set_peft_model_state_dict(
             # `modules_to_save.{adapter_name}.` prefix. This prefix must be restored when loading the model from the
             # saved state dict which is why we fetch a load key map from the wrapper.
             key_map = module.adapter_state_dict_load_map(adapter_name)
-            if name.startswith("_fsdp_wrapped_module."):
-                # If FSDP is used, the state_dict is from the unwrapped model, which will result in a key mismatch if we
-                # don't remove the FSDP-specific prefix
-                name = name.removeprefix("_fsdp_wrapped_module.")
+            name = remove_torch_wrapper_names(name)
             for k in key_map:
                 lookup_key = f"{name}.{k}"
                 store_key = f"{name}.{key_map[k]}"
@@ -535,15 +682,37 @@ def set_peft_model_state_dict(
     # can introduce the base model prefix, but when loading the state_dict directly into the model (i.e. no PeftModel,
     # e.g. when using set_peft_model_state_dict), there is no prefix.
     prefix = "base_model.model."
-    requires_prefix = any(n.startswith(prefix) for n, _ in model.named_parameters())
+    requires_prefix = any(remove_torch_wrapper_names(n).startswith(prefix) for n, _ in model.named_parameters())
     if not requires_prefix:
         peft_model_state_dict = {k.removeprefix(prefix): v for k, v in peft_model_state_dict.items()}
 
     peft_model_state_dict, mismatched_keys = _find_mismatched_keys(
         model, peft_model_state_dict, ignore_mismatched_sizes=ignore_mismatched_sizes
     )
+    if is_transformers_dtensor_tp:
+        peft_model_state_dict = _reshard_dtensor_values_for_load(model, peft_model_state_dict)
     if low_cpu_mem_usage:
+        # assign=True swaps the checkpoint tensor object into the module, so anything it
+        # loads takes the checkpoint's dtype and device instead of the model's. That is
+        # what makes the fast path fast for freshly injected adapter weights, which live
+        # on meta until they are replaced. It is wrong for every other key the checkpoint
+        # can carry: modules_to_save weights, and the base weights that
+        # save_embedding_layers writes in when the adapter targets an embedding. Those
+        # already exist as real tensors on the model, so record what they were and put it
+        # back for exactly the entries that changed.
+        expected_dtype_device = {}
+        for name, tensor in list(model.named_parameters()) + list(model.named_buffers()):
+            if name in peft_model_state_dict and tensor.device.type != "meta":
+                expected_dtype_device[name] = (tensor.dtype, tensor.device)
+
         load_result = model.load_state_dict(peft_model_state_dict, strict=False, assign=True)
+
+        for name, (dtype, device) in expected_dtype_device.items():
+            module_name, _, attr = name.rpartition(".")
+            tensor = getattr(model.get_submodule(module_name), attr)
+            if tensor.dtype != dtype or tensor.device != device:
+                tensor.data = tensor.data.to(device=device, dtype=dtype)
+
         # ensure that the correct device is set
         for module in model.modules():
             if hasattr(module, "_move_adapter_to_device_of_base_layer"):
@@ -570,16 +739,6 @@ def set_peft_model_state_dict(
         )
         warnings.warn(msg)
     return load_result
-
-
-# TODO: remove this function, use vanilla torch.load as soon as torch < 2.6.0 is no longer supported
-def torch_load(*args, weights_only=True, **kwargs):
-    """Call torch.load and handle weights_only.
-
-    Defaults to weights_only=True to anticipate upcoming switch on the PyTorch side.
-
-    """
-    return torch.load(*args, weights_only=weights_only, **kwargs)
 
 
 def load_peft_weights(
@@ -610,12 +769,8 @@ def load_peft_weights(
         device = infer_device()
 
     def get_hub_filename(use_safetensors=True):
-        weights_name = SAFETENSORS_WEIGHTS_NAME if use_safetensors else WEIGHTS_NAME
-        return (
-            os.path.join(hf_hub_download_kwargs["subfolder"], weights_name)
-            if hf_hub_download_kwargs.get("subfolder", None) is not None
-            else weights_name
-        )
+        # the subfolder is not prepended, as hf_hub_download receives it via hf_hub_download_kwargs
+        return SAFETENSORS_WEIGHTS_NAME if use_safetensors else WEIGHTS_NAME
 
     if "user_agent" not in hf_hub_download_kwargs:
         hf_hub_download_kwargs["user_agent"] = http_user_agent()
@@ -645,6 +800,10 @@ def load_peft_weights(
             token = hf_hub_download_kwargs.get("use_auth_token", None)
 
         hub_filename = get_hub_filename(use_safetensors=True)
+        subfolder = hf_hub_download_kwargs.get("subfolder", None)
+        if subfolder:
+            # file_exists has no subfolder argument; like hf_hub_download, join with "/" since this is a Hub path
+            hub_filename = f"{subfolder}/{hub_filename}"
         has_remote_safetensors_file = file_exists(
             repo_id=model_id,
             filename=hub_filename,
@@ -676,7 +835,7 @@ def load_peft_weights(
         else:
             adapters_weights = safe_load_file(filename, device=device)
     else:
-        adapters_weights = torch_load(filename, map_location=torch.device(device))
+        adapters_weights = torch.load(filename, map_location=torch.device(device), weights_only=True)
 
     if not key_mapping:
         remapped_adapters_weights = adapters_weights
@@ -720,6 +879,7 @@ def _get_adapter_state_dict_key_prefixes(model) -> set[str]:
 
     adapter_key_prefixes: set[str] = set()
     for module_name, module in model.base_model.model.named_modules():
+        module_name = remove_torch_wrapper_names(module_name)
         if isinstance(module, AuxiliaryTrainingWrapper):
             # Use adapter_state_dict_load_map to get the actual state dict keys owned by
             # each adapter

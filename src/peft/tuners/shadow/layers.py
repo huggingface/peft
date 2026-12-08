@@ -19,6 +19,7 @@ from torch import nn
 from transformers import Cache, GenerationConfig, GenerationMixin, PreTrainedModel
 from transformers.modeling_outputs import CausalLMOutputWithPast, SequenceClassifierOutput
 
+from peft.import_utils import get_transformers_cache_name
 from peft.tuners.tuners_utils import BaseTunerLayer
 
 from .config import ShadowConfig
@@ -36,6 +37,16 @@ def _sequence_classification_loss(logits: torch.Tensor, labels: torch.Tensor) ->
     if labels.dtype in (torch.long, torch.int):
         return torch.nn.functional.cross_entropy(logits.view(-1, num_labels), labels.view(-1))
     return torch.nn.functional.binary_cross_entropy_with_logits(logits, labels)
+
+
+def _pool_last_token(hidden: torch.Tensor, attention_mask: Optional[torch.Tensor]) -> torch.Tensor:
+    """Return the hidden state of the last non-padding token for both left- and right-padded sequences."""
+    if attention_mask is None:
+        return hidden[:, -1, :]
+    token_positions = torch.arange(attention_mask.shape[-1], device=attention_mask.device)
+    last_non_padding_token_indices = (attention_mask.ne(0) * token_positions).argmax(dim=-1)
+    batch_idx = torch.arange(hidden.shape[0], device=hidden.device)
+    return hidden[batch_idx, last_non_padding_token_indices]
 
 
 class ShadowCarrier:
@@ -444,15 +455,6 @@ class DetachedShadowModel(PreTrainedModel, GenerationMixin):
     def get_output_embeddings(self):
         return None if getattr(self, "is_classification", False) else self.head
 
-    @staticmethod
-    def _pool_last_token(hidden: torch.Tensor, attention_mask: Optional[torch.Tensor]) -> torch.Tensor:
-        """Pool the last non-padding token representation (used for sequence classification)."""
-        if attention_mask is None:
-            return hidden[:, -1, :]
-        token_counts = (attention_mask.long().sum(dim=1) - 1).clamp(min=0)
-        batch_idx = torch.arange(hidden.size(0), device=hidden.device)
-        return hidden[batch_idx, token_counts]
-
     def forward(
         self,
         input_ids: Optional[torch.Tensor] = None,
@@ -476,7 +478,7 @@ class DetachedShadowModel(PreTrainedModel, GenerationMixin):
             return hidden
 
         if self.is_classification:
-            pooled = self._pool_last_token(hidden, attention_mask)
+            pooled = _pool_last_token(hidden, attention_mask)
             logits = self.head(pooled)
             loss = None
             if labels is not None:
@@ -491,4 +493,10 @@ class DetachedShadowModel(PreTrainedModel, GenerationMixin):
             loss = torch.nn.functional.cross_entropy(
                 shift_logits.view(-1, shift_logits.size(-1)), shift_labels.view(-1), ignore_index=-100
             )
-        return CausalLMOutputWithPast(loss=loss, logits=logits, past_key_values=getattr(out, "past_key_values", None))
+
+        cache_name = get_transformers_cache_name()
+        return CausalLMOutputWithPast(
+            loss=loss,
+            logits=logits,
+            **{cache_name: getattr(out, cache_name, None)},
+        )

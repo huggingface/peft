@@ -35,7 +35,7 @@ class LilyModel(BaseTuner):
 
     Args:
         model ([`torch.nn.Module`]): The model to be adapted.
-        config ([`LilyConfig`]): The configuration of the Lily model.
+        peft_config ([`LilyConfig`]): The configuration of the Lily model.
         adapter_name (`str`): The name of the adapter, defaults to `"default"`.
 
     Returns:
@@ -94,7 +94,10 @@ class LilyModel(BaseTuner):
                 config=lily_config,
             )
 
-        raise NotImplementedError(f"Lily does not support target modules of type {type(target_base_layer)} yet.")
+        raise ValueError(
+            f"Target module {target} is not supported. Currently, only the following modules are supported: "
+            "`torch.nn.Linear`."
+        )
 
     def _post_injection_hook(self, model: nn.Module, config: LilyConfig, adapter_name: str) -> None:
         """

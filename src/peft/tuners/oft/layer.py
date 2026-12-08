@@ -20,8 +20,8 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from peft.tuners.tuners_utils import BaseTunerLayer, check_adapters_to_merge
-from peft.utils.other import is_gptqmodel_quant_linear
+from peft.tuners.tuners_utils import BaseTunerLayer, _get_in_out_features, check_adapters_to_merge
+from peft.utils import quantization_extra_repr, resolve_quantization_backend
 
 from .config import OFTConfig
 
@@ -80,7 +80,6 @@ class OFTRotationModule(nn.Module):
         coft=False,
         eps=6e-5,
         block_share=False,
-        kernel_size=(0, 0),
         use_cayley_neumann=True,
         num_cayley_neumann_terms=5,
     ):
@@ -93,8 +92,6 @@ class OFTRotationModule(nn.Module):
         self.coft = coft
         self.eps = eps
         self.block_share = block_share
-        # Conv2d specific parameters
-        self.kernel_size = kernel_size
         self.use_cayley_neumann = use_cayley_neumann
         self.num_cayley_neumann_terms = num_cayley_neumann_terms
         # Create indices for upper triangle (excluding diagonal)
@@ -122,7 +119,16 @@ class OFTRotationModule(nn.Module):
         Perform the Cayley parametrization on a batch of skew-symmetric matrices.
 
         Args:
-            data: A batch of skew-symmetric matrices of shape (b, r, c).
+            Q: The strictly upper-triangular entries of a batch of skew-symmetric matrices, of shape
+                `(b, block_size * (block_size - 1) // 2)`.
+            block_size: The size of each square block.
+            use_cayley_neumann: Whether to approximate the inverse with a truncated Neumann series instead of an exact
+                solve.
+            num_neumann_terms: The number of Neumann series terms, used only when `use_cayley_neumann=True`.
+
+        Returns:
+            `torch.Tensor`: The Cayley transforms, of shape `(b, block_size, block_size)`; orthogonal up to the Neumann
+                truncation when `use_cayley_neumann=True`.
         """
 
         b, _ = Q.shape
@@ -185,63 +191,6 @@ class OFTRotationModule(nn.Module):
 
         return A
 
-    def _unfold(self, x):
-        """
-        Unfold with stride=1, padding=0 to preserve spatial dimensions. Only use kernel_size from base layer to define
-        patch size.
-        """
-        batch_size, _, in_height, in_width = x.shape
-
-        if isinstance(self.kernel_size, int):
-            kernel_height, kernel_width = self.kernel_size, self.kernel_size
-        else:
-            kernel_height, kernel_width = self.kernel_size
-
-        stride_h = stride_w = 1
-        pad_h = pad_w = 0
-
-        # output dimensions
-        out_height = (in_height + 2 * pad_h - kernel_height) // stride_h + 1
-        out_width = (in_width + 2 * pad_w - kernel_width) // stride_w + 1
-
-        # Reshape input from [B, C, H, W] to [B, C, H_out, W_out, K_H, K_W]
-        x_unfolded = x.unfold(2, kernel_height, stride_h).unfold(3, kernel_width, stride_w)
-        x_unfolded = x_unfolded.permute(0, 2, 3, 1, 4, 5).contiguous()
-        x_unfolded = x_unfolded.view(batch_size * out_height * out_width, -1)
-
-        return x_unfolded
-
-    def _fold(self, x_unfolded, orig_shape):
-        """
-        Fold back to preserve spatial dimensions.
-        """
-        batch_size, in_channels, in_height, in_width = orig_shape
-
-        if isinstance(self.kernel_size, int):
-            kernel_height, kernel_width = self.kernel_size, self.kernel_size
-        else:
-            kernel_height, kernel_width = self.kernel_size
-
-        # With stride=1, padding=0:
-        out_height = in_height - kernel_height + 1
-        out_width = in_width - kernel_width + 1
-
-        # Reshape: [B*H_out*W_out, C*K_H*K_W] -> [B, H_out, W_out, C, K_H, K_W]
-        x_reshaped = x_unfolded.view(batch_size, out_height, out_width, in_channels, kernel_height, kernel_width)
-
-        # Permute to: [B, C, H_out, W_out, K_H, K_W]
-        x_reshaped = x_reshaped.permute(0, 3, 1, 2, 4, 5).contiguous()
-
-        # Use F.fold to reconstruct 4D tensor
-        x_folded = F.fold(
-            x_reshaped.view(batch_size, in_channels * kernel_height * kernel_width, out_height * out_width),
-            output_size=(in_height, in_width),
-            kernel_size=(kernel_height, kernel_width),
-            stride=(1, 1),
-        )
-
-        return x_folded
-
     def forward(self, x):
         # This module doesn't need to implement the orthogonal transform
         # It's primarily a container for the parameter
@@ -261,11 +210,8 @@ class OFTRotationModule(nn.Module):
             self.weight, self.block_size, self.use_cayley_neumann, self.num_cayley_neumann_terms
         )
 
-        # Unfold the input for Conv2d layer
-        if len(orig_shape) == 4:
-            x = self._unfold(x)
-
-        folded_shape = x.shape
+        # Inputs are rotated along the last dimension, including 4d inputs of Linear and Embedding layers, e.g.
+        # (batch, height, width, channels). Conv2d layers rotate their weight instead, see `Conv2d.forward`.
         rank = self.in_features // self.block_size if self.block_share else self.r
         batch_dims = x.shape[:-1]
         x_reshaped = x.reshape(*batch_dims, rank, self.block_size)
@@ -276,20 +222,16 @@ class OFTRotationModule(nn.Module):
         else:
             x_rotated_reshaped = torch.einsum("...rk,rkc->...rc", x_reshaped, orth_rotate)
 
-        x_rotated = x_rotated_reshaped.reshape(*folded_shape)
-
-        if len(orig_shape) == 4:
-            x_rotated = self._fold(x_rotated, orig_shape)
+        x_rotated = x_rotated_reshaped.reshape(*orig_shape)
 
         return x_rotated.to(required_dtype)
 
     def get_weight(self):
         """
-        Compute the delta weight for the given adapter.
+        Compute the delta weight for the current layer.
 
-        Args:
-            adapter (str):
-                The name of the adapter for which the delta weight should be computed.
+        Returns:
+            `torch.Tensor`: The delta weight applied by this OFT layer.
         """
         weight = self.weight
 
@@ -304,6 +246,24 @@ class OFTRotationModule(nn.Module):
 
         rank = self.r if not self.block_share else self.in_features // self.block_size
         return self._block_diagonal(orth_rotate, rank)
+
+    def rotate(self, x: torch.Tensor) -> torch.Tensor:
+        """
+        Multiply `x` of shape (in_features, n) from the left with the rotation of `get_weight`, block by block.
+
+        This avoids building the dense (in_features, in_features) rotation matrix.
+        """
+        if self.coft:
+            with torch.no_grad():
+                self.weight.copy_(self._project_batch(self.weight, eps=self.eps))
+
+        orth_rotate = self._cayley_batch(
+            self.weight, self.block_size, self.use_cayley_neumann, self.num_cayley_neumann_terms
+        )
+        rank = self.in_features // self.block_size if self.block_share else self.r
+        if self.block_share:
+            orth_rotate = orth_rotate.expand(rank, -1, -1)
+        return torch.bmm(orth_rotate, x.reshape(rank, self.block_size, -1)).reshape(x.shape)
 
 
 class OFTLayer(BaseTunerLayer):
@@ -327,6 +287,9 @@ class OFTLayer(BaseTunerLayer):
         base_layer: the pretrained model layer
         """
         self.base_layer = base_layer
+        self.quantization_backend = resolve_quantization_backend(
+            self.get_base_layer(), get_apply_tensor_subclass=kwargs.get("get_apply_tensor_subclass")
+        )
         self.oft_R = nn.ModuleDict({})
         # For Embedding layer
         self.oft_embedding_R = nn.ModuleDict({})
@@ -342,39 +305,11 @@ class OFTLayer(BaseTunerLayer):
         self.kwargs = kwargs
 
         base_layer = self.get_base_layer()
-        if isinstance(base_layer, nn.Linear):
-            in_features, out_features = base_layer.in_features, base_layer.out_features
-        elif isinstance(base_layer, nn.Conv2d):
-            in_features, out_features = base_layer.in_channels, base_layer.out_channels
-        elif isinstance(base_layer, nn.Embedding):
+        if isinstance(base_layer, nn.Embedding):
+            # For embedding layers, in_features is the embedding dimension (the dimension that gets rotated)
             in_features, out_features = base_layer.embedding_dim, base_layer.num_embeddings
-        elif hasattr(base_layer, "infeatures") and hasattr(base_layer, "outfeatures"):
-            # QuantLinear
-            in_features, out_features = base_layer.infeatures, base_layer.outfeatures
-        elif hasattr(base_layer, "input_size") and hasattr(base_layer, "output_size"):
-            # Megatron ColumnParallelLinear,RowParallelLinear
-            in_features, out_features = base_layer.input_size, base_layer.output_size
-        elif hasattr(base_layer, "codebooks") and base_layer.__class__.__name__ == "QuantizedLinear":
-            # AQLM QuantLinear
-            in_features, out_features = base_layer.in_features, base_layer.out_features
-        elif is_gptqmodel_quant_linear(base_layer):
-            # GPT-QModel quantized linears
-            in_features, out_features = base_layer.in_features, base_layer.out_features
-        elif base_layer.__class__.__name__ == "EetqLinear":
-            # Eetq layers
-            in_features, out_features = base_layer.in_features, base_layer.out_features
-        elif hasattr(base_layer, "W_q") and base_layer.__class__.__name__ == "HQQLinear":
-            # HQQ layers
-            in_features, out_features = base_layer.in_features, base_layer.out_features
         else:
-            # possibly support user provided custom layer types using dynamic dispatch
-            if hasattr(base_layer, "in_features") and hasattr(base_layer, "out_features"):
-                in_features, out_features = base_layer.in_features, base_layer.out_features
-            else:
-                in_features, out_features = None, None
-            warnings.warn(
-                f"Unsupported layer type '{type(base_layer)}' encountered, proceed at your own risk.", UserWarning
-            )
+            in_features, out_features = _get_in_out_features(base_layer)
 
         self.in_features = in_features
         self.out_features = out_features
@@ -577,33 +512,37 @@ class Linear(nn.Module, OFTLayer):
         if not adapter_names:
             # no adapter to merge
             return
-
-        for active_adapter in adapter_names:
+        # `forward` rotates the input as x @ R1 @ R2 @ ..., so the equivalent weight update is
+        # W @ R2.T @ R1.T @ ... . As each iteration applies W @ R.T, the adapters have to be merged in
+        # reverse order to reproduce the same composition.
+        for active_adapter in reversed(adapter_names):
             if active_adapter in self.oft_R.keys():
-                base_layer = self.get_base_layer()
-                orig_dtype = base_layer.weight.dtype
-                if safe_merge:
-                    # Note that safe_merge will be slower than the normal merge
-                    orig_weights = base_layer.weight.data
-                    oft_mat = self.get_delta_weight(active_adapter)
-                    orig_weights = torch.transpose(orig_weights, 0, 1)
-                    orig_weights = torch.mm(oft_mat, orig_weights.to(oft_mat.dtype))
-                    orig_weights = torch.transpose(orig_weights, 0, 1)
+                oft_mat = self.get_delta_weight(active_adapter)
+                if safe_merge or self.quantization_backend is not None:
+                    # safe_merge needs a copy to check for NaNs before writing;
+                    # quantized layers need dequantize -> modify -> re-quantize.
+                    orig_weight = self.get_base_weight()
+                    orig_dtype = orig_weight.dtype
+                    orig_weight = torch.transpose(orig_weight, 0, 1)
+                    orig_weight = torch.mm(oft_mat, orig_weight.to(oft_mat.dtype))
+                    orig_weight = torch.transpose(orig_weight, 0, 1)
 
-                    if not torch.isfinite(orig_weights).all():
-                        raise ValueError(
-                            f"NaNs detected in the merged weights. The adapter {active_adapter} seems to be broken"
-                        )
+                    if safe_merge:
+                        # Note that safe_merge will be slower than the normal merge
+                        # because of the NaN check.
+                        if not torch.isfinite(orig_weight).all():
+                            raise ValueError(
+                                f"NaNs detected in the merged weights. The adapter {active_adapter} seems to be broken"
+                            )
 
-                    base_layer.weight.data = orig_weights.contiguous().to(orig_dtype)
+                    self.set_base_weight(orig_weight.contiguous().to(orig_dtype))
                 else:
-                    orig_weights = base_layer.weight.data
-                    oft_mat = self.get_delta_weight(active_adapter)
-                    orig_weights = torch.transpose(orig_weights, 0, 1)
-                    orig_weights = torch.mm(oft_mat, orig_weights.to(oft_mat.dtype))
-                    orig_weights = torch.transpose(orig_weights, 0, 1)
-
-                    base_layer.weight.data = orig_weights.contiguous().to(orig_dtype)
+                    # Non-quantized unsafe merge: write the result directly into the
+                    # existing weight storage to avoid the extra copy that
+                    # set_base_weight would create via .contiguous().
+                    weight = self.get_base_layer().weight.data
+                    result = torch.mm(oft_mat, weight.t().to(oft_mat.dtype))
+                    weight.copy_(result.t())
 
                 self.merged_adapters.append(active_adapter)
 
@@ -615,8 +554,6 @@ class Linear(nn.Module, OFTLayer):
             warnings.warn("Already unmerged. Nothing to do.")
             return
 
-        base_layer = self.get_base_layer()
-        orig_dtype = base_layer.weight.dtype
         while len(self.merged_adapters) > 0:
             active_adapter = self.merged_adapters.pop()
             if active_adapter in self.oft_R.keys():
@@ -626,12 +563,13 @@ class Linear(nn.Module, OFTLayer):
                 if previous_dtype != torch.float32:
                     oft_mat = oft_mat.to(torch.float32)
 
-                orig_weights = self.get_base_layer().weight.data
-                orig_weights = torch.transpose(orig_weights, 0, 1)
-                orig_weights = torch.mm(torch.linalg.inv(oft_mat).to(previous_dtype), orig_weights.to(previous_dtype))
-                orig_weights = torch.transpose(orig_weights, 0, 1)
+                orig_weight = self.get_base_weight()
+                orig_dtype = orig_weight.dtype
+                orig_weight = torch.transpose(orig_weight, 0, 1)
+                orig_weight = torch.mm(torch.linalg.inv(oft_mat).to(previous_dtype), orig_weight.to(previous_dtype))
+                orig_weight = torch.transpose(orig_weight, 0, 1)
 
-                base_layer.weight.data = orig_weights.to(orig_dtype)
+                self.set_base_weight(orig_weight.to(orig_dtype))
 
     def get_delta_weight(self, adapter) -> torch.Tensor:
         """
@@ -661,6 +599,23 @@ class Linear(nn.Module, OFTLayer):
         else:
             return oft_R_module.get_weight()
 
+    def _get_additive_delta(self, adapter_name: str = "default") -> torch.Tensor:
+        """Return the additive delta W' - W for OFT.
+
+        OFT is a multiplicative method: W' = W @ R^T, where R is the orthogonal rotation matrix. The additive delta is
+        thus W @ R^T - W.
+        """
+        oft_mat = self.get_delta_weight(adapter_name)
+        base_weight = self.get_base_weight()
+        # compute in float32 for numerical stability
+        effective_weight = torch.mm(base_weight.float(), oft_mat.float().t())
+        delta = effective_weight - base_weight.float()
+        # return in the dtype of the adapter weights
+        return delta.to(self.oft_R[adapter_name].weight.dtype)
+
+    def supports_lora_conversion(self, adapter_name: str = "default") -> bool:
+        return True
+
     def forward(self, x: torch.Tensor, *args, **kwargs) -> torch.Tensor:
         previous_dtype = x.dtype
 
@@ -688,6 +643,9 @@ class Linear(nn.Module, OFTLayer):
         rep = super().__repr__()
         return "oft." + rep
 
+    def extra_repr(self) -> str:
+        return quantization_extra_repr(self)
+
 
 class Conv2d(nn.Module, OFTLayer):
     """OFT implemented in Conv2d layer"""
@@ -702,7 +660,7 @@ class Conv2d(nn.Module, OFTLayer):
         **kwargs,
     ) -> None:
         super().__init__()
-        OFTLayer.__init__(self, base_layer)
+        OFTLayer.__init__(self, base_layer, **kwargs)
         self.fan_in_fan_out = fan_in_fan_out
 
         self._active_adapter = adapter_name
@@ -743,10 +701,15 @@ class Conv2d(nn.Module, OFTLayer):
 
         # layer information from the base layer
         base_layer = self.get_base_layer()
-        if base_layer.dilation[0] > 1:
-            raise ValueError("Conv2d with dilation > 1 is not supported by OFT.")
+        if base_layer.groups > 1:
+            # The rotation acts on all in_features * kernel_height * kernel_width inputs of a filter, but a grouped
+            # weight only holds in_features // groups of them.
+            raise NotImplementedError(
+                f"OFT does not support {type(base_layer).__name__} layers with groups > 1 "
+                f"(got groups={base_layer.groups})."
+            )
 
-        conv_filter_dim = self.in_features * base_layer.kernel_size[0] * base_layer.kernel_size[0]
+        conv_filter_dim = self.in_features * base_layer.kernel_size[0] * base_layer.kernel_size[1]
 
         if r == 0 and oft_block_size != 0:
             if conv_filter_dim % oft_block_size != 0 or oft_block_size > conv_filter_dim:
@@ -777,7 +740,6 @@ class Conv2d(nn.Module, OFTLayer):
             coft=coft,
             eps=eps,
             block_share=block_share,
-            kernel_size=base_layer.kernel_size,
             use_cayley_neumann=use_cayley_neumann,
             num_cayley_neumann_terms=num_cayley_neumann_terms,
         )
@@ -811,42 +773,41 @@ class Conv2d(nn.Module, OFTLayer):
             # no adapter to merge
             return
 
-        for active_adapter in adapter_names:
+        # The unmerged forward rotates the weight as W @ R2.T @ R1.T @ ... for adapters R1, R2, ... . As each
+        # iteration applies W @ R.T, the adapters are merged in reverse order to reproduce the same composition.
+        for active_adapter in reversed(adapter_names):
             if active_adapter in self.oft_R.keys():
                 base_layer = self.get_base_layer()
-                orig_dtype = base_layer.weight.dtype
-                if safe_merge:
-                    # Note that safe_merge will be slower than the normal merge
-                    # because of the copy operation.
-                    orig_weights = base_layer.weight.data.clone()
-                    oft_mat = self.get_delta_weight(active_adapter)
+                oft_mat = self.get_delta_weight(active_adapter)
+                if safe_merge or self.quantization_backend is not None:
+                    # safe_merge needs a copy to check for NaNs before writing;
+                    # quantized layers need dequantize -> modify -> re-quantize.
+                    orig_weight = self.get_base_weight()
+                    orig_dtype = orig_weight.dtype
+                    weight_shape = orig_weight.shape
 
-                    orig_weights = orig_weights.view(
-                        self.out_features, self.in_features * base_layer.kernel_size[0] * base_layer.kernel_size[0]
-                    )
-                    orig_weights = torch.transpose(orig_weights, 0, 1)
-                    orig_weights = torch.mm(oft_mat, orig_weights.to(oft_mat.dtype))
-                    orig_weights = torch.transpose(orig_weights, 0, 1)
-                    orig_weights = orig_weights.view(
-                        self.out_features, self.in_features, base_layer.kernel_size[0], base_layer.kernel_size[0]
-                    )
+                    orig_weight = orig_weight.view(self.out_features, -1)
+                    orig_weight = torch.transpose(orig_weight, 0, 1)
+                    orig_weight = torch.mm(oft_mat, orig_weight.to(oft_mat.dtype))
+                    orig_weight = torch.transpose(orig_weight, 0, 1)
+                    orig_weight = orig_weight.view(weight_shape)
 
-                    base_layer.weight.data = orig_weights.contiguous().to(orig_dtype)
+                    if safe_merge:
+                        # Note that safe_merge will be slower than the normal merge
+                        # because of the NaN check.
+                        if not torch.isfinite(orig_weight).all():
+                            raise ValueError(
+                                f"NaNs detected in the merged weights. The adapter {active_adapter} seems to be broken"
+                            )
+
+                    self.set_base_weight(orig_weight.contiguous().to(orig_dtype))
                 else:
-                    oft_mat = self.get_delta_weight(active_adapter)
-
-                    orig_weights = base_layer.weight.data.clone()
-                    orig_weights = orig_weights.view(
-                        self.out_features, self.in_features * base_layer.kernel_size[0] * base_layer.kernel_size[0]
-                    )
-                    orig_weights = torch.transpose(orig_weights, 0, 1)
-                    orig_weights = torch.mm(oft_mat, orig_weights.to(oft_mat.dtype))
-                    orig_weights = torch.transpose(orig_weights, 0, 1)
-                    orig_weights = orig_weights.view(
-                        self.out_features, self.in_features, base_layer.kernel_size[0], base_layer.kernel_size[0]
-                    )
-
-                    base_layer.weight.data = orig_weights.contiguous().to(orig_dtype)
+                    # Non-quantized unsafe merge: write the result directly into the
+                    # existing weight storage to avoid the extra copy that
+                    # set_base_weight would create via .contiguous().
+                    weight = base_layer.weight.data.view(self.out_features, -1)
+                    result = torch.mm(oft_mat, weight.t().to(oft_mat.dtype))
+                    weight.copy_(result.t())
 
                 self.merged_adapters.append(active_adapter)
 
@@ -858,8 +819,6 @@ class Conv2d(nn.Module, OFTLayer):
             warnings.warn("Already unmerged. Nothing to do.")
             return
 
-        base_layer = self.get_base_layer()
-        orig_dtype = base_layer.weight.dtype
         while len(self.merged_adapters) > 0:
             active_adapter = self.merged_adapters.pop()
             if active_adapter in self.oft_R.keys():
@@ -869,22 +828,16 @@ class Conv2d(nn.Module, OFTLayer):
                 if previous_dtype != torch.float32:
                     oft_mat = oft_mat.to(torch.float32)
 
-                orig_weights = self.get_base_layer().weight.data.clone()
-                orig_weights = orig_weights.view(
-                    self.out_features,
-                    self.in_features * self.get_base_layer().kernel_size[0] * self.get_base_layer().kernel_size[0],
-                )
-                orig_weights = torch.transpose(orig_weights, 0, 1)
-                orig_weights = torch.mm(torch.linalg.inv(oft_mat).to(previous_dtype), orig_weights.to(previous_dtype))
-                orig_weights = torch.transpose(orig_weights, 0, 1)
-                orig_weights = orig_weights.view(
-                    self.out_features,
-                    self.in_features,
-                    self.get_base_layer().kernel_size[0],
-                    self.get_base_layer().kernel_size[0],
-                )
+                orig_weight = self.get_base_weight()
+                orig_dtype = orig_weight.dtype
+                weight_shape = orig_weight.shape
+                orig_weight = orig_weight.view(self.out_features, -1)
+                orig_weight = torch.transpose(orig_weight, 0, 1)
+                orig_weight = torch.mm(torch.linalg.inv(oft_mat).to(previous_dtype), orig_weight.to(previous_dtype))
+                orig_weight = torch.transpose(orig_weight, 0, 1)
+                orig_weight = orig_weight.view(weight_shape)
 
-                base_layer.weight.data = orig_weights.to(orig_dtype)
+                self.set_base_weight(orig_weight.to(orig_dtype))
 
     def get_delta_weight(self, adapter) -> torch.Tensor:
         """
@@ -924,15 +877,22 @@ class Conv2d(nn.Module, OFTLayer):
         elif self.merged:
             result = self.base_layer(x, *args, **kwargs)
         else:
-            for active_adapter in self.active_adapters:
+            # Rotating the weight is the same as rotating every input patch that the convolution sees. The adapters
+            # are applied in the same order as in `merge`.
+            base_layer = self.get_base_layer()
+            orig_weight = self.get_base_weight()
+            rotated_weight = orig_weight.view(self.out_features, -1).t()
+            for active_adapter in reversed(self.active_adapters):
                 if active_adapter not in self.oft_R.keys():
                     continue
 
                 oft_R = self.oft_R[active_adapter]
-                x = self._cast_input_dtype(x, oft_R.weight.dtype)
-                x = oft_R(x)
+                rotated_weight = oft_R.rotate(rotated_weight.to(oft_R.weight.dtype))
 
-            result = self.base_layer(x.to(previous_dtype), *args, **kwargs)
+            # Run the convolution in the dtype of the base layer, as the merged layer does.
+            rotated_weight = rotated_weight.t().reshape(orig_weight.shape).to(orig_weight.dtype)
+            x = self._cast_input_dtype(x, orig_weight.dtype)
+            result = base_layer._conv_forward(x, rotated_weight, bias=base_layer.bias)
 
         result = result.to(previous_dtype)
         return result
@@ -940,6 +900,9 @@ class Conv2d(nn.Module, OFTLayer):
     def __repr__(self) -> str:
         rep = super().__repr__()
         return "oft." + rep
+
+    def extra_repr(self) -> str:
+        return quantization_extra_repr(self)
 
 
 class Embedding(nn.Module, OFTLayer):
@@ -954,7 +917,7 @@ class Embedding(nn.Module, OFTLayer):
         **kwargs,
     ) -> None:
         super().__init__()
-        OFTLayer.__init__(self, base_layer)
+        OFTLayer.__init__(self, base_layer, **kwargs)
         self.fan_in_fan_out = fan_in_fan_out
 
         self._active_adapter = adapter_name
@@ -1044,26 +1007,31 @@ class Embedding(nn.Module, OFTLayer):
 
         for active_adapter in adapter_names:
             if active_adapter in self.oft_embedding_R.keys():
-                base_layer = self.get_base_layer()
-                orig_dtype = base_layer.weight.dtype
-                if safe_merge:
-                    # Note that safe_merge will be slower than the normal merge
-                    orig_weights = base_layer.weight.data
-                    oft_mat = self.get_delta_weight(active_adapter)
-                    orig_weights = torch.mm(orig_weights.to(oft_mat.dtype), oft_mat)
+                oft_mat = self.get_delta_weight(active_adapter)
+                if safe_merge or self.quantization_backend is not None:
+                    # safe_merge needs a copy to check for NaNs before writing;
+                    # quantized layers need dequantize -> modify -> re-quantize.
+                    orig_weight = self.get_base_weight()
+                    orig_dtype = orig_weight.dtype
+                    orig_weight = torch.mm(orig_weight.to(oft_mat.dtype), oft_mat)
 
-                    if not torch.isfinite(orig_weights).all():
-                        raise ValueError(
-                            f"NaNs detected in the merged weights. The adapter {active_adapter} seems to be broken"
-                        )
+                    if safe_merge:
+                        # Note that safe_merge will be slower than the normal merge
+                        # because of the NaN check.
+                        if not torch.isfinite(orig_weight).all():
+                            raise ValueError(
+                                f"NaNs detected in the merged weights. The adapter {active_adapter} seems to be broken"
+                            )
 
-                    base_layer.weight.data = orig_weights.contiguous().to(orig_dtype)
+                    self.set_base_weight(orig_weight.contiguous().to(orig_dtype))
                 else:
-                    orig_weights = base_layer.weight.data
-                    oft_mat = self.get_delta_weight(active_adapter)
-                    orig_weights = torch.mm(orig_weights.to(oft_mat.dtype), oft_mat)
+                    # Non-quantized unsafe merge: write the result directly into the
+                    # existing weight storage to avoid the extra copy that
+                    # set_base_weight would create via .contiguous().
+                    weight = self.get_base_layer().weight.data
+                    result = torch.mm(weight.to(oft_mat.dtype), oft_mat)
+                    weight.copy_(result)
 
-                    base_layer.weight.data = orig_weights.contiguous().to(orig_dtype)
                 self.merged_adapters.append(active_adapter)
 
     def unmerge(self) -> None:
@@ -1074,8 +1042,6 @@ class Embedding(nn.Module, OFTLayer):
             warnings.warn("Already unmerged. Nothing to do.")
             return
 
-        base_layer = self.get_base_layer()
-        orig_dtype = base_layer.weight.dtype
         while len(self.merged_adapters) > 0:
             active_adapter = self.merged_adapters.pop()
             if active_adapter in self.oft_embedding_R.keys():
@@ -1085,10 +1051,11 @@ class Embedding(nn.Module, OFTLayer):
                 if previous_dtype != torch.float32:
                     oft_mat = oft_mat.to(torch.float32)
 
-                orig_weights = self.get_base_layer().weight.data
-                orig_weights = torch.mm(orig_weights.to(oft_mat.dtype), torch.linalg.inv(oft_mat))
+                orig_weight = self.get_base_weight()
+                orig_dtype = orig_weight.dtype
+                orig_weight = torch.mm(orig_weight.to(oft_mat.dtype), torch.linalg.inv(oft_mat))
 
-                base_layer.weight.data = orig_weights.to(orig_dtype)
+                self.set_base_weight(orig_weight.to(orig_dtype))
 
     def get_delta_weight(self, adapter) -> torch.Tensor:
         """
@@ -1155,33 +1122,5 @@ class Embedding(nn.Module, OFTLayer):
         rep = super().__repr__()
         return "oft." + rep
 
-
-def dispatch_default(
-    target: torch.nn.Module,
-    adapter_name: str,
-    oft_config: OFTConfig,
-    **kwargs,
-) -> Optional[torch.nn.Module]:
-    new_module = None
-
-    if isinstance(target, BaseTunerLayer):
-        target_base_layer = target.get_base_layer()
-    else:
-        target_base_layer = target
-
-    if isinstance(target_base_layer, torch.nn.Conv2d):
-        new_module = Conv2d(target, adapter_name, config=oft_config, **kwargs)
-    elif isinstance(target_base_layer, torch.nn.Linear):
-        if kwargs["fan_in_fan_out"]:
-            warnings.warn(
-                "fan_in_fan_out is set to True but the target module is `torch.nn.Linear`. "
-                "Setting fan_in_fan_out to False."
-            )
-            kwargs["fan_in_fan_out"] = oft_config.fan_in_fan_out = False
-        new_module = Linear(target, adapter_name, config=oft_config, **kwargs)
-    elif isinstance(target_base_layer, torch.nn.Embedding):
-        embedding_kwargs = kwargs.copy()
-        embedding_kwargs.pop("fan_in_fan_out", None)
-        new_module = Embedding(target, adapter_name, config=oft_config, **embedding_kwargs)
-
-    return new_module
+    def extra_repr(self) -> str:
+        return quantization_extra_repr(self)

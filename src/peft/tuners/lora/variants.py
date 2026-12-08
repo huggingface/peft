@@ -19,13 +19,12 @@ from typing import Any, Optional
 
 import torch
 import torch.nn.functional as F
-from accelerate.utils.imports import is_xpu_available
 from torch import nn
 
 from peft.tuners._buffer_dict import BufferDict
 from peft.tuners.lora.config import BdLoraConfig, MontecloraConfig
-from peft.utils.integrations import gather_params_ctx
-from peft.utils.other import transpose
+from peft.utils.integrations import dequantize_module_weight, gather_params_ctx
+from peft.utils.other import infer_device, transpose
 
 from .arrow import ArrowLoraLinearLayer
 from .config import LoraConfig, PeftConfig
@@ -147,14 +146,13 @@ class DoraLinearVariant(LoraVariant):
         lora_B = module.lora_B[adapter_name].weight
         place_on_cpu = module.ephemeral_gpu_offload and (lora_A.device.type == "cpu" or lora_B.device.type == "cpu")
         if module.ephemeral_gpu_offload:
-            if lora_A.device.type in ["cuda", "xpu"]:
+            if lora_A.device.type in ["cuda", "xpu", "npu"]:
                 lora_B = lora_B.to(lora_A.device)
             else:
-                if lora_B.device.type not in ["cuda", "xpu"]:
-                    if is_xpu_available():
-                        lora_B = lora_B.to("xpu")
-                    else:
-                        lora_B = lora_B.to("cuda")
+                if lora_B.device.type not in ["cuda", "xpu", "npu"]:
+                    # Move offloaded LoRA weights to the active accelerator device
+                    # (device-agnostic: handles CUDA, XPU, NPU, MPS, etc.)
+                    lora_B = lora_B.to(infer_device())
                 lora_A = lora_A.to(lora_B.device)
         scaling = module.scaling[adapter_name]
         dora_layer.update_layer(
@@ -172,11 +170,17 @@ class DoraLinearVariant(LoraVariant):
         delta_weight = module.get_delta_weight(active_adapter)
 
         # since delta_weight already includes scaling, set it to 1 here
-        weight_norm = (
-            module.lora_magnitude_vector[active_adapter]
-            .get_weight_norm(orig_weight, transpose(delta_weight, module.fan_in_fan_out), scaling=1)
-            .detach()
-        )
+        # The weight norm has to be based on the unmerged weight, the same way `forward` computes it. When several
+        # DoRA adapters are merged in turn, the weight passed in already holds the previously merged ones.
+        with module._unmerged_base_weight(safe_merge=True) as base_weight:
+            weight_norm = (
+                module.lora_magnitude_vector[active_adapter]
+                .get_weight_norm(base_weight, transpose(delta_weight, module.fan_in_fan_out), scaling=1)
+                .detach()
+            )
+        # `merge` copied the weight before the replay rebuilt it, and in lower precisions the copy and the
+        # rebuilt weight differ, so carry on from the rebuilt one.
+        orig_weight = dequantize_module_weight(module.get_base_layer())
         # We need to cache weight_norm because it has to be based on the original weights. We
         # cannot calculate it on the fly based on the merged weights when unmerging because its a
         # different value
@@ -191,11 +195,14 @@ class DoraLinearVariant(LoraVariant):
     def merge_unsafe(module: Linear, active_adapter: str, orig_weight: torch.Tensor) -> None:
         orig_dtype = orig_weight.dtype
         delta_weight = module.get_delta_weight(active_adapter)
-        weight_norm = (
-            module.lora_magnitude_vector[active_adapter]
-            .get_weight_norm(orig_weight, transpose(delta_weight, module.fan_in_fan_out), scaling=1)
-            .detach()
-        )
+        # The weight norm has to be based on the unmerged weight, the same way `forward` computes it. When several
+        # DoRA adapters are merged in turn, the weight passed in already holds the previously merged ones.
+        with module._unmerged_base_weight() as base_weight:
+            weight_norm = (
+                module.lora_magnitude_vector[active_adapter]
+                .get_weight_norm(base_weight, transpose(delta_weight, module.fan_in_fan_out), scaling=1)
+                .detach()
+            )
         # We need to cache weight_norm because it has to be based on the original weights. We
         # cannot calculate it on the fly based on the merged weights when unmerging because its a
         # different value
@@ -204,7 +211,7 @@ class DoraLinearVariant(LoraVariant):
         dora_factor = transpose(dora_factor.view(-1, 1), module.fan_in_fan_out)
         new_weight = dora_factor * (orig_weight.data + delta_weight)
         new_weight = new_weight.to(orig_dtype)
-        orig_weight.data = new_weight
+        orig_weight.data.copy_(new_weight)
 
     @staticmethod
     def unmerge(module: Linear, active_adapter: str, orig_weight: torch.Tensor) -> torch.Tensor:
@@ -270,11 +277,17 @@ class DoraEmbeddingVariant(DoraLinearVariant):
         delta_weight = module.get_delta_weight(active_adapter)
 
         # since delta_weight already includes scaling, set it to 1 here
-        weight_norm = (
-            module.lora_magnitude_vector[active_adapter]
-            .get_weight_norm(orig_weight, delta_weight.T, scaling=1)
-            .detach()
-        )
+        # The weight norm has to be based on the unmerged weight, the same way `forward` computes it. When several
+        # DoRA adapters are merged in turn, the weight passed in already holds the previously merged ones.
+        with module._unmerged_base_weight(safe_merge=True) as base_weight:
+            weight_norm = (
+                module.lora_magnitude_vector[active_adapter]
+                .get_weight_norm(base_weight, delta_weight.T, scaling=1)
+                .detach()
+            )
+        # `merge` copied the weight before the replay rebuilt it, and in lower precisions the copy and the
+        # rebuilt weight differ, so carry on from the rebuilt one.
+        orig_weight = dequantize_module_weight(module.get_base_layer())
         # We need to cache weight_norm because it has to be based on the original weights. We
         # cannot calculate it on the fly based on the merged weights when unmerging because its a
         # different value
@@ -289,11 +302,14 @@ class DoraEmbeddingVariant(DoraLinearVariant):
     def merge_unsafe(module: Embedding, active_adapter: str, orig_weight: torch.Tensor) -> None:
         orig_dtype = orig_weight.dtype
         delta_weight = module.get_delta_weight(active_adapter)
-        weight_norm = (
-            module.lora_magnitude_vector[active_adapter]
-            .get_weight_norm(orig_weight, delta_weight.T, scaling=1)
-            .detach()
-        )
+        # The weight norm has to be based on the unmerged weight, the same way `forward` computes it. When several
+        # DoRA adapters are merged in turn, the weight passed in already holds the previously merged ones.
+        with module._unmerged_base_weight() as base_weight:
+            weight_norm = (
+                module.lora_magnitude_vector[active_adapter]
+                .get_weight_norm(base_weight, delta_weight.T, scaling=1)
+                .detach()
+            )
         # We need to cache weight_norm because it has to be based on the original weights. We
         # cannot calculate it on the fly based on the merged weights when unmerging because its a
         # different value
@@ -302,7 +318,7 @@ class DoraEmbeddingVariant(DoraLinearVariant):
         dora_factor = dora_factor.view(1, -1)
         new_weight = dora_factor * (orig_weight.data + delta_weight)
         new_weight = new_weight.to(orig_dtype)
-        orig_weight.data = new_weight
+        orig_weight.data.copy_(new_weight)
 
     @staticmethod
     def unmerge(module: Embedding, active_adapter: str, orig_weight: torch.Tensor) -> torch.Tensor:
@@ -366,9 +382,17 @@ class _DoraConvNdVariant(LoraVariant):
         delta_weight = module.get_delta_weight(active_adapter)
 
         # since delta_weight already includes scaling, set it to 1 here
-        weight_norm = (
-            module.lora_magnitude_vector[active_adapter].get_weight_norm(orig_weight, delta_weight, scaling=1).detach()
-        )
+        # The weight norm has to be based on the unmerged weight, the same way `forward` computes it. When several
+        # DoRA adapters are merged in turn, the weight passed in already holds the previously merged ones.
+        with module._unmerged_base_weight(safe_merge=True) as base_weight:
+            weight_norm = (
+                module.lora_magnitude_vector[active_adapter]
+                .get_weight_norm(base_weight, delta_weight, scaling=1)
+                .detach()
+            )
+        # `merge` copied the weight before the replay rebuilt it, and in lower precisions the copy and the
+        # rebuilt weight differ, so carry on from the rebuilt one.
+        orig_weight = dequantize_module_weight(module.get_base_layer())
         # We need to cache weight_norm because it has to be based on the original weights. We
         # cannot calculate it on the fly based on the merged weights when unmerging because its a
         # different value
@@ -383,9 +407,14 @@ class _DoraConvNdVariant(LoraVariant):
         orig_dtype = orig_weight.dtype
         delta_weight = module.get_delta_weight(active_adapter)
         # since delta_weight already includes scaling, set it to 1 here
-        weight_norm = (
-            module.lora_magnitude_vector[active_adapter].get_weight_norm(orig_weight, delta_weight, scaling=1).detach()
-        )
+        # The weight norm has to be based on the unmerged weight, the same way `forward` computes it. When several
+        # DoRA adapters are merged in turn, the weight passed in already holds the previously merged ones.
+        with module._unmerged_base_weight() as base_weight:
+            weight_norm = (
+                module.lora_magnitude_vector[active_adapter]
+                .get_weight_norm(base_weight, delta_weight, scaling=1)
+                .detach()
+            )
         # We need to cache weight_norm because it has to be based on the original weights. We
         # cannot calculate it on the fly based on the merged weights when unmerging because its a
         # different value
@@ -393,7 +422,7 @@ class _DoraConvNdVariant(LoraVariant):
         dora_factor = module.lora_magnitude_vector[active_adapter].weight / weight_norm
         new_weight = dora_factor.view(*module._get_dora_factor_view()) * (orig_weight.data + delta_weight)
         new_weight = new_weight.to(orig_dtype)
-        orig_weight.data = new_weight
+        orig_weight.data.copy_(new_weight)
 
     @staticmethod
     def unmerge(module: _ConvNd, active_adapter: str, orig_weight: torch.Tensor) -> torch.Tensor:
@@ -966,7 +995,7 @@ class BdLoraLinearVariant(LoraVariant):
             r = module.lora_A[adapter_name].out_features
             base_layer = module.get_base_layer()
             layer = BlockDiagonalLinear(
-                base_layer.in_features,
+                module.in_features,
                 r,
                 nblocks=nblocks,
                 init_zero=False,
@@ -979,7 +1008,7 @@ class BdLoraLinearVariant(LoraVariant):
             base_layer = module.get_base_layer()
             layer = BlockDiagonalLinear(
                 r,
-                base_layer.out_features,
+                module.out_features,
                 nblocks=nblocks,
                 init_zero=True,
                 dtype=base_layer.weight.dtype,
@@ -1023,7 +1052,8 @@ class BdLoraLinearVariant(LoraVariant):
             weight_A = weight_A.float()
             weight_B = weight_B.float()
 
-        output_tensor = transpose(weight_B @ weight_A, module.fan_in_fan_out) * module.scaling[adapter]
+        output_tensor = transpose(weight_B @ weight_A, module.fan_in_fan_out)
+        output_tensor.mul_(module.scaling[adapter])
 
         if cast_to_fp32:
             output_tensor = output_tensor.to(dtype=dtype)
@@ -1473,7 +1503,8 @@ class KasaLinearVariant(LoraVariant):
 
         # (out, r) * (r,) -> scale columns of B by the diagonal, then (out, r) @ (r, in) -> (out, in).
         delta = (weight_B * diag) @ weight_A
-        output_tensor = transpose(delta, module.fan_in_fan_out) * module.scaling[adapter]
+        output_tensor = transpose(delta, module.fan_in_fan_out)
+        output_tensor.mul_(module.scaling[adapter])
 
         if cast_to_fp32:
             output_tensor = output_tensor.to(dtype=dtype)

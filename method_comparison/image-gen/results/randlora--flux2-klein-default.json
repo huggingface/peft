@@ -1,9 +1,10 @@
 {
   "run_info": {
-    "created_at": "2026-06-09T20:17:03+00:00",
-    "total_time": 2401.9957280300005,
+    "created_at": "2026-11-19T14:17:59+00:00",
+    "total_time": 2238.029326388001,
     "experiment_name": "randlora/flux2-klein-default",
     "peft_branch": "main",
+    "peft_worktree_is_dirty": true,
     "train_config": {
       "model_id": "black-forest-labs/FLUX.2-klein-base-4B",
       "dataset_id": "peft-internal-testing/cat-image-dataset",
@@ -90,23 +91,23 @@
       "task_type": null,
       "peft_type": "RANDLORA",
       "auto_mapping": null,
-      "peft_version": null,
+      "peft_version": "0.21.4.dev0@UNKNOWN",
       "base_model_name_or_path": null,
       "revision": null,
       "inference_mode": false,
       "r": 32,
       "target_modules": [
-        "add_k_proj",
-        "to_add_out",
-        "add_q_proj",
-        "add_v_proj",
-        "to_k",
-        "to_qkv_mlp_proj",
         "linear_in",
-        "linear_out",
-        "to_q",
+        "to_k",
+        "add_v_proj",
         "to_out.0",
-        "to_v"
+        "add_q_proj",
+        "add_k_proj",
+        "to_v",
+        "to_add_out",
+        "to_qkv_mlp_proj",
+        "to_q",
+        "linear_out"
       ],
       "projection_prng_key": 0,
       "save_projection": true,
@@ -124,97 +125,97 @@
     "error_msg": ""
   },
   "train_info": {
-    "accelerator_memory_reserved_avg": 11311657604,
-    "accelerator_memory_max": 11456741376,
-    "accelerator_memory_reserved_99th": 11456741376,
-    "train_time": 2124.7402266980134,
-    "file_size": 99999999,
+    "accelerator_memory_reserved_avg": 11509600791,
+    "accelerator_memory_max": 11540627456,
+    "accelerator_memory_reserved_99th": 11540627456,
+    "train_time": 2009.5705448479712,
+    "file_size": 1115773280,
     "num_trainable_params": 23838720,
     "num_total_params": 3899383296,
     "status": "success",
     "metrics": [
       {
         "step": 100,
-        "valid dino_similarity": 0.6218022108078003,
-        "train loss": 0.7680090069770813,
+        "valid dino_similarity": 0.691839337348938,
+        "train loss": 0.7673102617263794,
         "train samples": 200,
-        "train time": 224.56330100700143,
-        "eval time": 38.93820964999759,
-        "mem allocated avg": 9691056670.72,
-        "mem reserved avg": 11264327680.0,
-        "elapsed time": 269.9678261020017
+        "train time": 218.66859394899802,
+        "eval time": 29.70498655301344,
+        "mem allocated avg": 9713771448.32,
+        "mem reserved avg": 11309961707.52,
+        "elapsed time": 257.6588232459908
       },
       {
         "step": 200,
-        "valid dino_similarity": 0.7159435749053955,
-        "train loss": 0.7397028207778931,
+        "valid dino_similarity": 0.7142662405967712,
+        "train loss": 0.7423480153083801,
         "train samples": 400,
-        "train time": 228.395642837997,
-        "eval time": 37.7776130179991,
-        "mem allocated avg": 9690448291.84,
-        "mem reserved avg": 11416874516.48,
-        "elapsed time": 536.2968212320047
+        "train time": 213.68241071904777,
+        "eval time": 31.956611497997073,
+        "mem allocated avg": 9713914112.0,
+        "mem reserved avg": 11539054592.0,
+        "elapsed time": 503.3216280310007
       },
       {
         "step": 300,
-        "valid dino_similarity": 0.7299408912658691,
-        "train loss": 0.7075288891792297,
+        "valid dino_similarity": 0.7244823575019836,
+        "train loss": 0.7127448320388794,
         "train samples": 600,
-        "train time": 235.1546070290351,
-        "eval time": 38.53865340599441,
-        "mem allocated avg": 9690802268.16,
-        "mem reserved avg": 11265858600.96,
-        "elapsed time": 810.1462682580022
+        "train time": 217.3334862650372,
+        "eval time": 29.623453109001275,
+        "mem allocated avg": 9713965312.0,
+        "mem reserved avg": 11540333854.72,
+        "elapsed time": 750.3055514659936
       },
       {
         "step": 400,
-        "valid dino_similarity": 0.7317898273468018,
-        "train loss": 0.6752651333808899,
+        "valid dino_similarity": 0.6760055422782898,
+        "train loss": 0.6751930713653564,
         "train samples": 800,
-        "train time": 230.55097187395586,
-        "eval time": 37.91794563899748,
-        "mem allocated avg": 9690845603.84,
-        "mem reserved avg": 11265900544.0,
-        "elapsed time": 1078.7743308600038
+        "train time": 214.51333539893676,
+        "eval time": 31.894893518008757,
+        "mem allocated avg": 9714016512.0,
+        "mem reserved avg": 11540585512.96,
+        "elapsed time": 996.7396528089885
       },
       {
         "step": 500,
-        "valid dino_similarity": 0.6655710339546204,
-        "train loss": 0.6499471664428711,
+        "valid dino_similarity": 0.7668577432632446,
+        "train loss": 0.6480306386947632,
         "train samples": 1000,
-        "train time": 230.8947472640357,
-        "eval time": 37.84093423200102,
-        "mem allocated avg": 9690908600.32,
-        "mem reserved avg": 11265879572.48,
-        "elapsed time": 1347.6682676870041
+        "train time": 219.710289814946,
+        "eval time": 30.645228224006132,
+        "mem allocated avg": 9714067712.0,
+        "mem reserved avg": 11540585512.96,
+        "elapsed time": 1247.120746592991
       },
       {
         "step": 600,
-        "valid dino_similarity": 0.7108818292617798,
-        "train loss": 0.6446861624717712,
+        "valid dino_similarity": 0.6899121999740601,
+        "train loss": 0.6396423578262329,
         "train samples": 1200,
-        "train time": 227.82180542298738,
-        "eval time": 37.25759751300211,
-        "mem allocated avg": 9690944071.68,
-        "mem reserved avg": 11267871866.88,
-        "elapsed time": 1612.9048466910026
+        "train time": 218.47135473701928,
+        "eval time": 30.551358094002353,
+        "mem allocated avg": 9714118912.0,
+        "mem reserved avg": 11540627456.0,
+        "elapsed time": 1496.1694261340017
       },
       {
         "step": 700,
-        "valid dino_similarity": 0.6809412240982056,
-        "train loss": 0.6387181878089905,
+        "valid dino_similarity": 0.7158979773521423,
+        "train loss": 0.6354348659515381,
         "train samples": 1400,
-        "train time": 228.2885742610015,
-        "eval time": 39.02297116599948,
-        "mem allocated avg": 9690806528.0,
-        "mem reserved avg": 11456720404.48,
-        "elapsed time": 1880.3739446149993
+        "train time": 215.88490557785553,
+        "eval time": 30.204984716998297,
+        "mem allocated avg": 9714170112.0,
+        "mem reserved avg": 11540585512.96,
+        "elapsed time": 1742.2861609050015
       },
       {
         "step": 750,
-        "test dino_similarity": 0.6052322387695312,
-        "drift": 0.4385121874511242,
-        "train loss": 0.6244163513183594,
+        "test dino_similarity": 0.5769726037979126,
+        "drift": 0.4168194606900215,
+        "train loss": 0.6183443069458008,
         "train samples": 1500
       }
     ]
@@ -229,25 +230,25 @@
       "created_at": "2026-03-09T15:31:26+00:00"
     },
     "package_info": {
-      "transformers-version": "5.10.2",
+      "transformers-version": "5.23.0",
       "transformers-commit-hash": null,
-      "peft-version": "0.19.2.dev0",
-      "peft-commit-hash": "b2d61f5f80a7ac540fb572c077d8265a95986db8",
+      "peft-version": "0.21.4.dev0",
+      "peft-commit-hash": "c1e3b768911406766bb7960e063a2d317f09802c",
       "datasets-version": "4.2.0",
       "datasets-commit-hash": null,
       "diffusers-version": "0.38.0",
       "diffusers-commit-hash": null,
-      "torch-version": "2.12.0+cu130",
+      "torch-version": "2.13.0+cu130",
       "torch-commit-hash": null
     },
     "system_info": {
       "system": "Linux",
-      "release": "6.17.0-1009-aws",
-      "version": "#9~24.04.2-Ubuntu SMP Fri Mar  6 23:50:29 UTC 2026",
+      "release": "7.0.0-1012-aws",
+      "version": "#12~24.04.1-Ubuntu SMP PREEMPT Wed Aug 12 14:00:57 UTC 2026",
       "machine": "x86_64",
       "processor": "x86_64",
       "accelerator": "NVIDIA L40S"
     },
-    "pytorch_info": "PyTorch built with:\n  - GCC 13.3\n  - C++ Version: 202002\n  - Intel(R) oneAPI Math Kernel Library Version 2024.2-Product Build 20240605 for Intel(R) 64 architecture applications\n  - Intel(R) MKL-DNN v3.11.2 (Git Hash 03c022d3ffdcee958cfacbe720048e725fdf644c)\n  - OpenMP 201511 (a.k.a. OpenMP 4.5)\n  - LAPACK is enabled (usually provided by MKL)\n  - NNPACK is enabled\n  - CPU capability usage: AVX2\n  - CUDA Runtime 13.0\n  - NVCC architecture flags: -gencode;arch=compute_75,code=sm_75;-gencode;arch=compute_80,code=sm_80;-gencode;arch=compute_86,code=sm_86;-gencode;arch=compute_90,code=sm_90;-gencode;arch=compute_100,code=sm_100;-gencode;arch=compute_120,code=sm_120\n  - CuDNN 90.7.1  (built against CUDA 12.8)\n    - Built with CuDNN 92.0\n  - Magma 2.6.1\n  - Build settings: BLAS_INFO=mkl, BUILD_TYPE=Release, COMMIT_SHA=7661cd9c6b841b62b7f411aa52ec51f05457263b, CUDA_FLAGS= -DLIBCUDACXX_ENABLE_SIMPLIFIED_COMPLEX_OPERATIONS -Xfatbin -compress-all -DONNX_NAMESPACE=onnx_torch -gencode arch=compute_75,code=sm_75 -gencode arch=compute_80,code=sm_80 -gencode arch=compute_86,code=sm_86 -gencode arch=compute_90,code=sm_90 -gencode arch=compute_100,code=sm_100 -gencode arch=compute_120,code=sm_120 -Xcudafe --diag_suppress=cc_clobber_ignored,--diag_suppress=field_without_dll_interface,--diag_suppress=base_class_has_different_dll_interface,--diag_suppress=dll_interface_conflict_none_assumed,--diag_suppress=dll_interface_conflict_dllexport_assumed,--diag_suppress=bad_friend_decl --expt-relaxed-constexpr --expt-extended-lambda -Xfatbin -compress-all --threads 2 -compress-mode=size -Wno-deprecated-gpu-targets --expt-extended-lambda -DCUB_WRAPPED_NAMESPACE=at_cuda_detail -DDISABLE_CUSPARSE_DEPRECATED -DCUDA_HAS_FP16=1 -D__CUDA_NO_HALF_OPERATORS__ -D__CUDA_NO_HALF_CONVERSIONS__ -D__CUDA_NO_HALF2_OPERATORS__ -D__CUDA_NO_BFLOAT16_CONVERSIONS__ -DC10_NODEPRECATED, CUDA_VERSION=13.0, CUDNN_VERSION=9.20.0, CXX_COMPILER=/opt/rh/gcc-toolset-13/root/usr/bin/c++, CXX_FLAGS= -fvisibility-inlines-hidden -DUSE_PTHREADPOOL -DNDEBUG -DUSE_KINETO -DLIBKINETO_NOROCTRACER -DLIBKINETO_NOXPUPTI=ON -DUSE_FBGEMM -DUSE_MSLK -DUSE_PYTORCH_QNNPACK -DUSE_XNNPACK -DSYMBOLICATE_MOBILE_DEBUG_HANDLE -O2 -fPIC -DC10_NODEPRECATED -Wall -Wextra -Werror=return-type -Werror=non-virtual-dtor -Werror=range-loop-construct -Werror=bool-operation -Wnarrowing -Wno-missing-field-initializers -Wno-unknown-pragmas -Wno-unused-parameter -Wno-strict-overflow -Wno-strict-aliasing -Wno-stringop-overflow -Wsuggest-override -Wno-psabi -Wno-error=old-style-cast -faligned-new -Wno-maybe-uninitialized -fno-math-errno -fno-trapping-math -Werror=format -Wno-dangling-reference -Wno-error=dangling-reference -Wno-stringop-overflow, LAPACK_INFO=mkl, PERF_WITH_AVX=1, PERF_WITH_AVX2=1, TORCH_VERSION=2.12.0, USE_CUDA=ON, USE_CUDNN=ON, USE_CUSPARSELT=1, USE_GFLAGS=OFF, USE_GLOG=OFF, USE_GLOO=ON, USE_MKL=ON, USE_MKLDNN=ON, USE_MPI=OFF, USE_NCCL=1, USE_NNPACK=ON, USE_OPENMP=ON, USE_ROCM=OFF, USE_ROCM_KERNEL_ASSERT=OFF, USE_XCCL=OFF, USE_XPU=OFF, \n"
+    "pytorch_info": "PyTorch built with:\n  - GCC 13.3\n  - C++ Version: 202002\n  - Intel(R) oneAPI Math Kernel Library Version 2024.2-Product Build 20240605 for Intel(R) 64 architecture applications\n  - Intel(R) MKL-DNN v3.12.0 (Git Hash 80afa71049cd69a3df32adcccb623b12cd7baa22)\n  - OpenMP 201511 (a.k.a. OpenMP 4.5)\n  - LAPACK is enabled (usually provided by MKL)\n  - NNPACK is enabled\n  - CPU capability usage: AVX2\n  - CUDA Runtime 13.0\n  - NVCC architecture flags: -gencode;arch=compute_75,code=sm_75;-gencode;arch=compute_80,code=sm_80;-gencode;arch=compute_86,code=sm_86;-gencode;arch=compute_90,code=sm_90;-gencode;arch=compute_100,code=sm_100;-gencode;arch=compute_120,code=sm_120\n  - CuDNN 90.7.1  (built against CUDA 12.8)\n    - Built with CuDNN 92.0\n  - Magma 2.6.1\n  - Build settings: BLAS_INFO=mkl, BUILD_TYPE=Release, COMMIT_SHA=cf30153c4c131c8164ee7798e5022d810682e2cb, CUDA_FLAGS= -DLIBCUDACXX_ENABLE_SIMPLIFIED_COMPLEX_OPERATIONS -Xfatbin -compress-all -DONNX_NAMESPACE=onnx_torch -gencode arch=compute_75,code=sm_75 -gencode arch=compute_80,code=sm_80 -gencode arch=compute_86,code=sm_86 -gencode arch=compute_90,code=sm_90 -gencode arch=compute_100,code=sm_100 -gencode arch=compute_120,code=sm_120 -Xcudafe --diag_suppress=cc_clobber_ignored,--diag_suppress=field_without_dll_interface,--diag_suppress=base_class_has_different_dll_interface,--diag_suppress=dll_interface_conflict_none_assumed,--diag_suppress=dll_interface_conflict_dllexport_assumed,--diag_suppress=bad_friend_decl --expt-relaxed-constexpr --expt-extended-lambda -Xfatbin -compress-all --threads 2 -compress-mode=size -Wno-deprecated-gpu-targets --expt-extended-lambda -DCUB_WRAPPED_NAMESPACE=at_cuda_detail -DDISABLE_CUSPARSE_DEPRECATED -DCUDA_HAS_FP16=1 -D__CUDA_NO_HALF_OPERATORS__ -D__CUDA_NO_HALF_CONVERSIONS__ -D__CUDA_NO_HALF2_OPERATORS__ -D__CUDA_NO_BFLOAT16_CONVERSIONS__ -DC10_NODEPRECATED, CUDA_VERSION=13.0, CUDNN_VERSION=9.20.0, CXX_COMPILER=/opt/rh/gcc-toolset-13/root/usr/bin/c++, CXX_FLAGS= -fvisibility-inlines-hidden -DUSE_PTHREADPOOL -DNDEBUG -DUSE_KINETO -DHAS_CUPTI -DUSE_FBGEMM -DUSE_MSLK -DUSE_PYTORCH_QNNPACK -DSYMBOLICATE_MOBILE_DEBUG_HANDLE -O2 -fPIC -DC10_NODEPRECATED -Wall -Wextra -Werror=return-type -Werror=non-virtual-dtor -Werror=range-loop-construct -Werror=bool-operation -Wnarrowing -Wno-missing-field-initializers -Wno-unknown-pragmas -Wno-unused-parameter -Wno-strict-overflow -Wno-strict-aliasing -Wno-stringop-overflow -Wsuggest-override -Wno-psabi -Wno-error=old-style-cast -faligned-new -Wno-maybe-uninitialized -fno-math-errno -fno-trapping-math -Werror=format -Wno-dangling-reference -Wno-error=dangling-reference -Wno-stringop-overflow, LAPACK_INFO=mkl, PERF_WITH_AVX=1, PERF_WITH_AVX2=1, TORCH_VERSION=2.13.0, USE_CUDA=1, USE_CUDNN=ON, USE_CUSPARSELT=1, USE_GFLAGS=OFF, USE_GLOG=OFF, USE_GLOO=ON, USE_MKL=ON, USE_MKLDNN=ON, USE_MPI=OFF, USE_NCCL=ON, USE_NNPACK=ON, USE_OPENMP=ON, USE_ROCM=OFF, USE_ROCM_KERNEL_ASSERT=OFF, USE_XCCL=OFF, USE_XPU=OFF, \n"
   }
 }

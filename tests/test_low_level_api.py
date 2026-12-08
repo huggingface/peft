@@ -19,6 +19,7 @@ import pytest
 import torch
 from diffusers import StableDiffusionPipeline
 from torch import nn
+from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import apply_activation_checkpointing
 from transformers import (
     AutoModel,
     AutoModelForCausalLM,
@@ -26,14 +27,23 @@ from transformers import (
     AutoModelForSequenceClassification,
     CLIPTextModel,
     CLIPTextModelWithProjection,
+    LlamaConfig,
 )
 
 from peft import (
     AdaLoraConfig,
+    FrodConfig,
     IA3Config,
     LoKrConfig,
     LoraConfig,
+    PeftModel,
+    PeftWarning,
+    PveraConfig,
     RandLoraConfig,
+    TinyLoraConfig,
+    UniLoraConfig,
+    VBLoRAConfig,
+    VeraConfig,
     get_base_model_state_dict,
     get_peft_model,
     get_peft_model_state_dict,
@@ -87,6 +97,27 @@ class TestLowLevelFunctional:
                 assert hasattr(module, "lora_A")
                 assert hasattr(module, "lora_B")
 
+    @pytest.mark.parametrize(
+        "config_cls, config_kwargs",
+        [
+            pytest.param(TinyLoraConfig, {"r": 2, "u": 4}, id="TinyLoRA"),
+            pytest.param(UniLoraConfig, {"r": 2, "theta_d_length": 16}, id="UniLoRA"),
+            pytest.param(VeraConfig, {"r": 2}, id="VeRA"),
+            pytest.param(PveraConfig, {"r": 2}, id="PVeRA"),
+            pytest.param(VBLoRAConfig, {"r": 2, "num_vectors": 8, "vector_length": 2}, id="VBLoRA"),
+            pytest.param(FrodConfig, {"progressbar": False}, id="FRoD"),
+        ],
+    )
+    def test_inject_adapter_in_model_rejects_shared_state_tuners(self, config_cls, config_kwargs):
+        config = config_cls(target_modules=["linear"], **config_kwargs)
+        model = DummyModel()
+        original_module_names = [name for name, _ in model.named_modules()]
+
+        with pytest.raises(ValueError, match="shared state.*get_peft_model"):
+            inject_adapter_in_model(config, model)
+
+        assert [name for name, _ in model.named_modules()] == original_module_names
+
     def test_get_peft_model_state_dict(self, model):
         peft_state_dict = get_peft_model_state_dict(model)
 
@@ -132,7 +163,7 @@ class TestInjectAdapterFromStateDict:
     @pytest.mark.parametrize(
         "model_cls_and_id",
         [
-            (AutoModelForCausalLM, "trl-internal-testing/tiny-random-LlamaForCausalLM"),
+            (AutoModelForCausalLM, "peft-internal-testing/tiny-random-LlamaForCausalLM"),
             (AutoModel, "peft-internal-testing/tiny-random-BertModel"),
             (AutoModelForSeq2SeqLM, "peft-internal-testing/tiny-random-BartForConditionalGeneration"),
             (AutoModelForSequenceClassification, "peft-internal-testing/tiny-random-RobertaForSequenceClassification"),
@@ -333,6 +364,76 @@ class TestInjectAdapterFromStateDict:
             # all PEFT parameters should be on meta device
             assert {p.device.type for p in get_peft_model_state_dict(model).values()} == {"meta"}
 
+    _DTYPE_PAIRS = ((torch.float32, torch.bfloat16), (torch.bfloat16, torch.float32))
+
+    @pytest.mark.parametrize("save_dtype, load_dtype", _DTYPE_PAIRS)
+    def test_load_low_cpu_mem_usage_keeps_modules_to_save_dtype(self, save_dtype, load_dtype, tmp_path):
+        # Make sure that in-place loading of weights doesn't change the dtype of the weights
+        # to the dtype from the checkpoint.
+        #
+        # See #3509: `low_cpu_mem_usage` uses `load_state_dict(..., assign=True)` under the
+        # hood which swaps the checkpoint tensor object into the module, so the loaded
+        # weight takes the checkpoint's dtype rather than the model's. That is what makes
+        # the fast path fast for freshly injected adapter weights, which sit on meta until
+        # they are replaced, but e.g. `modules_to_save` weights already exist as real tensors on
+        # the model.
+        config = LoraConfig(r=4, target_modules=["linear"], modules_to_save=["lm_head"])
+        inputs = torch.randint(0, 9, (2, 4))
+        tmp_dir = tmp_path / f"{save_dtype}_{load_dtype}"
+
+        model = get_peft_model(DummyModel().to(save_dtype), config)
+        model.save_pretrained(tmp_dir)
+        del model
+
+        loaded = PeftModel.from_pretrained(
+            DummyModel().to(load_dtype), tmp_dir, low_cpu_mem_usage=True, torch_device="cpu"
+        )
+        dtypes = {p.dtype for name, p in loaded.named_parameters() if "modules_to_save" in name}
+        assert dtypes == {load_dtype}
+
+        # and it runs, which is what the dtype mismatch used to break
+        loaded.eval()
+        with torch.no_grad():
+            loaded(inputs)
+
+    @pytest.mark.parametrize("save_dtype, load_dtype", _DTYPE_PAIRS)
+    def test_load_low_cpu_mem_usage_keeps_base_embedding_dtype(self, save_dtype, load_dtype, tmp_path):
+        # When the adapter targets an embedding,
+        # save_embedding_layers writes the BASE embedding weight into the checkpoint, so
+        # `assign=True` replaced the base model's own embedding with the checkpoint tensor.
+        # In the checkpoint-lower-precision direction there is no error at all, and the
+        # whole embedding table quietly changes dtype.
+        #
+        # This test cannot use DummyModel: save_embedding_layers auto-detection bails out on
+        # a plain nn.Module ("Could not identify embedding layer(s) because the model is not
+        # a transformers model"), so no base embedding reaches the checkpoint and the test
+        # would assert nothing. It is built in process rather than pulled from the hub so the
+        # test needs no network.
+        config = LlamaConfig(
+            vocab_size=64,
+            hidden_size=16,
+            intermediate_size=32,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=4,
+            max_position_embeddings=64,
+        )
+
+        def build(dtype):
+            torch.manual_seed(0)
+            return AutoModelForCausalLM.from_config(config).to(dtype)
+
+        lora_config = LoraConfig(r=4, target_modules=["embed_tokens"])
+        tmp_dir = tmp_path / f"{save_dtype}_{load_dtype}"
+
+        model = get_peft_model(build(save_dtype), lora_config)
+        model.save_pretrained(tmp_dir)
+        del model
+
+        loaded = PeftModel.from_pretrained(build(load_dtype), tmp_dir, low_cpu_mem_usage=True, torch_device="cpu")
+        dtypes = {p.dtype for name, p in loaded.named_parameters() if name.endswith("embed_tokens.base_layer.weight")}
+        assert dtypes == {load_dtype}
+
     def test_inject_from_state_dict_missing_keys_warning(self):
         # check that if the PEFT config specifies **more** target modules than the state_dict, we get a warning for that
         model_id = "peft-internal-testing/opt-125m"
@@ -405,7 +506,7 @@ class TestInjectAdapterFromStateDict:
     def test_inject_from_state_dict_compiled_model(self, compile_initial_model):
         # If we directly inject the adapter into the model from a `state_dict`, if the model is compiled, the
         # keys would not match because they contain the `'_orig_mod.'` prefix from the compilation. See #2957.
-        model_id = "trl-internal-testing/tiny-random-LlamaForCausalLM"
+        model_id = "peft-internal-testing/tiny-random-LlamaForCausalLM"
         config = LoraConfig()
 
         with hub_online_once(model_id):
@@ -858,3 +959,44 @@ class TestGetBaseModelStateDict:
         peft_model.add_adapter("adapter2", LoraConfig(r=8, lora_alpha=4, target_modules=["k_proj", "out_proj"]))
 
         assert set(get_base_model_state_dict(peft_model).keys()) == base_model_keys
+
+    def test_activation_checkpointing_wrapper(self):
+        # a checkpoint_wrapper below the root adds a level to the module names that is not part of the state dict keys
+        class Block(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.lin = nn.Linear(8, 8)
+
+            def forward(self, x):
+                return self.lin(x)
+
+        peft_model = get_peft_model(nn.Sequential(Block(), nn.Linear(8, 4)), LoraConfig(r=2, target_modules=["lin"]))
+        keys_before = sorted(get_base_model_state_dict(peft_model))
+        assert keys_before == ["0.lin.bias", "0.lin.weight", "1.bias", "1.weight"]
+
+        apply_activation_checkpointing(peft_model, check_fn=lambda module: isinstance(module, Block))
+        assert any("_checkpoint_wrapped_module" in name for name, _ in peft_model.named_modules())  # sanity check
+
+        state_dict = get_base_model_state_dict(peft_model)
+        assert sorted(state_dict) == keys_before
+        set_base_model_state_dict(peft_model, state_dict, strict=True)
+
+
+class TestStateDictFsdpShapeValidation:
+    # Mitigation for a potential error in DeepSpeed ZeRO-3 / FSDP settings where the
+    # gather context was forgot when retrieving the state dict. See #3251
+    # for details.
+
+    def test_save_pretrained_warns_for_unsharded_state_dict(self, tmp_path):
+        peft_model = get_peft_model(DummyModel(), LoraConfig(target_modules=["linear"], r=4))
+        # Emulate the ungathered ZeRO-3 / FSDP shard: lora_A is left as a flat (1-D) tensor instead of (r, in_dim).
+        peft_model.base_model.model.linear.lora_A["default"].weight.data = torch.zeros(32)
+        with pytest.warns(PeftWarning, match=r"DeepSpeed ZeRO-3 / FSDP shards"):
+            peft_model.save_pretrained(tmp_path / "broken-adapter")
+        # Warning must not block the write — existing callers may intentionally skip gathering.
+        assert (tmp_path / "broken-adapter" / "adapter_config.json").exists()
+
+    def test_save_pretrained_succeeds_for_normal_lora(self, tmp_path):
+        peft_model = get_peft_model(DummyModel(), LoraConfig(target_modules=["linear"], r=4))
+        peft_model.save_pretrained(tmp_path / "ok-adapter")
+        assert (tmp_path / "ok-adapter" / "adapter_config.json").exists()

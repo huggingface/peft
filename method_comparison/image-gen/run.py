@@ -66,6 +66,7 @@ from utils import (
 from data import get_train_valid_test_datasets
 from peft import PeftConfig, PeftModel
 from peft.utils import CONFIG_NAME, infer_device
+from peft.utils.healthcheck import format_healthcheck
 
 
 os.environ["TORCHINDUCTOR_FORCE_DISABLE_CACHES"] = "1"
@@ -281,6 +282,7 @@ def train(
     train_config: TrainConfig,
     accelerator_memory_init: int,
     is_adalora: bool,
+    is_adamss: bool,
     print_verbose: Callable[..., None],
     device_type: str,
 ) -> tuple[TrainResult, dict[str, torch.Tensor]]:
@@ -325,15 +327,19 @@ def train(
         **train_config.optimizer_kwargs,
     )
 
-    if hasattr(transformer, "get_nb_trainable_parameters"):
-        num_trainable_params, num_params = transformer.get_nb_trainable_parameters()
+    # print this after getting the optimizer, in case it modifies requires_grad
+    if hasattr(transformer, "healthcheck"):
+        healthcheck = transformer.healthcheck()
+        print_verbose(format_healthcheck(healthcheck))
+        num_trainable_params = healthcheck["summary"]["trainable_params"]
+        num_params = healthcheck["summary"]["total_params"]
     else:
         num_params = sum(param.numel() for param in transformer.parameters())
         num_trainable_params = sum(param.numel() for param in transformer.parameters() if param.requires_grad)
-    print_verbose(
-        f"trainable params: {num_trainable_params:,d} || all params: {num_params:,d} || "
-        f"trainable: {100 * num_trainable_params / num_params:.4f}%"
-    )
+        print_verbose(
+            f"trainable params: {num_trainable_params:,d} || all params: {num_params:,d} || "
+            f"trainable: {100 * num_trainable_params / num_params:.4f}%"
+        )
 
     status = TrainStatus.FAILED
     tic_train = time.perf_counter()
@@ -442,7 +448,7 @@ def train(
             grad_scaler.update()
             lr_scheduler.step()
 
-            if is_adalora:
+            if is_adalora or is_adamss:
                 transformer.base_model.update_and_allocate(step)
 
             loss = loss.detach()
@@ -661,6 +667,7 @@ def main(*, path_experiment: str, experiment_name: str, clean: bool, bucket_name
         train_config=train_config,
         accelerator_memory_init=accelerator_memory_init,
         is_adalora=peft_config is not None and peft_config.peft_type == "ADALORA",
+        is_adamss=peft_config is not None and peft_config.peft_type == "ADAMSS",
         print_verbose=print_verbose,
         device_type=device_type,
     )

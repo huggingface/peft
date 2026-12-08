@@ -141,7 +141,7 @@ class MontecloraSampler(nn.Module):
         # Cholesky decomposition is numerically unstable in low precision (fp16/bf16) and can produce NaNs or
         # negative-definite errors when autocast downcasts the inputs. We force the decomposition to run in fp32
         # and cast back to the original dtype afterwards.
-        with torch.amp.autocast("cuda", enabled=False):
+        with torch.amp.autocast(cov_matrix.device.type, enabled=False):
             L = torch.linalg.cholesky(cov_matrix.float())
         L = L.to(cov_matrix.dtype)
 
@@ -162,7 +162,7 @@ class MontecloraSampler(nn.Module):
 
         # As above, force Cholesky to run in fp32 to avoid NaNs / "matrix is not positive-definite" errors caused
         # by autocast downcasting `sigma` to fp16/bf16.
-        with torch.amp.autocast("cuda", enabled=False):
+        with torch.amp.autocast(sigma.device.type, enabled=False):
             try:
                 L = torch.linalg.cholesky(sigma.float())
             except torch.linalg.LinAlgError:

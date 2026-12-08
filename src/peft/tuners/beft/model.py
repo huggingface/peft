@@ -31,7 +31,7 @@ class BeftModel(BaseTuner):
 
     Args:
         model ([`~transformers.PreTrainedModel`]): The model to be adapted.
-        config ([`BeftConfig`]): The configuration of the (BEFT) model.
+        peft_config ([`BeftConfig`]): The configuration of the (BEFT) model.
         adapter_name (`str`): The name of the adapter, defaults to `"default"`.
         low_cpu_mem_usage (`bool`, `optional`, defaults to `False`):
             Create empty adapter weights on meta device. Useful to speed up the loading process.
@@ -43,16 +43,15 @@ class BeftModel(BaseTuner):
 
         ```py
         >>> from transformers import AutoModelForSeq2SeqLM
-        >>> from peft import BeftModel, BeftConfig
+        >>> from peft import BeftConfig, get_peft_model
 
         >>> config = BeftConfig(
-        ...     peft_type="Beft",
         ...     task_type="SEQ_2_SEQ_LM",
         ...     target_modules=["v"],
         ... )
 
         >>> model = AutoModelForSeq2SeqLM.from_pretrained("t5-base")
-        >>> beft_model = BeftModel(model, config, adapter_name="default")
+        >>> beft_model = get_peft_model(model, config)
         ```
 
     **Attributes**:

@@ -27,9 +27,9 @@ from .config import UniLoraConfig
 
 
 class UniLoraLayer(BaseTunerLayer):
+    adapter_layer_names = ("unilora_theta_d",)
     other_param_names = (
         "r",
-        "unilora_theta_d",
         "unilora_indices_A",
         "unilora_indices_B",
         "unilora_scales_A",
@@ -166,6 +166,9 @@ class Linear(nn.Linear, UniLoraLayer):
 
     def supports_lora_conversion(self, adapter_name: str = "default") -> bool:
         return True
+
+    def _get_additive_delta(self, adapter_name: str = "default") -> torch.Tensor:
+        return self.get_delta_weight(adapter_name)
 
     def merge(self, safe_merge: bool = False, adapter_names: Optional[list[str]] = None) -> None:
         adapter_names = check_adapters_to_merge(self, adapter_names)

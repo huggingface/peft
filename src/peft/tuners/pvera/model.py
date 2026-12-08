@@ -38,7 +38,7 @@ class PveraModel(BaseTuner):
 
     Args:
         model ([`~transformers.PreTrainedModel`]): The model to be adapted.
-        config ([`PveraConfig`]): The configuration of the PVeRA model.
+        peft_config ([`PveraConfig`]): The configuration of the PVeRA model.
         adapter_name (`str`): The name of the adapter, defaults to `"default"`.
         low_cpu_mem_usage (`bool`, `optional`, defaults to `False`):
             Create empty adapter weights on meta device. Useful to speed up the loading process.
@@ -62,6 +62,7 @@ class PveraModel(BaseTuner):
         - **peft_config** ([`PveraConfig`]): The configuration of the PVeRA model.
     """
 
+    uses_shared_state: bool = True
     prefix: str = "pvera_lambda_"
     tuner_layer_cls = PveraLayer
     target_module_mapping = TRANSFORMERS_MODELS_TO_PVERA_TARGET_MODULES_MAPPING
