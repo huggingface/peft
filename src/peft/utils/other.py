@@ -938,7 +938,10 @@ class TrainableTokensWrapper(AuxiliaryTrainingWrapper):
         return "trainable_token_indices"
 
     def _hasattr_wrapped(self, name, modules):
-        return name == "weight"
+        # During __init__, token_adapter is not registered yet, so original_module falls back to _modules. Private
+        # attributes such as accelerate's _hf_hook belong to the wrapped module; forwarding them would let a hook added
+        # to this wrapper replace its forward with the wrapped module's.
+        return "token_adapter" in modules and not name.startswith("_")
 
     def _getattr_wrapped(self, name, modules):
         # some models query self.wte.weight.dtype, some may query the weights directly. for the first case it is not
@@ -947,10 +950,7 @@ class TrainableTokensWrapper(AuxiliaryTrainingWrapper):
         if name == "weight":
             return modules["token_adapter"].get_merged_weights(self.token_adapter.active_adapters)
 
-        raise RuntimeError(
-            f"This code should've never been reached, probably a bad check in `_hasattr_wrapped` for {name}. "
-            "Please file an issue under https://github.com/huggingface/peft/issues."
-        )
+        return getattr(modules["token_adapter"].base_layer, name)
 
     def _forward_wrapped(self, x, *args, **kwargs):
         if not self.active_adapters:
