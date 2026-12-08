@@ -440,8 +440,8 @@ class LoraLayer(BaseTunerLayer):
 
         1. Broadcast each parameter's local value from rank 0 of each replica group so that independently initialized
            replicas start with the same weights.
-        2. Register a hook on each parameter to average its accumulated gradient across replicas when gradient
-           synchronization is enabled.
+        2. Register a hook on each parameter to average its accumulated gradient across replicas during backward.
+           Inside `no_sync_adapter_gradients()`, the hook skips this reduction so gradients accumulate locally.
         """
         groups = getattr(self, "_lora_fsdp_replica_groups", ())
         if not groups:
@@ -467,6 +467,7 @@ class LoraLayer(BaseTunerLayer):
             adapters = getattr(self, name)
             if adapter_name not in adapters:
                 continue
+
             factor = adapters[adapter_name]
             parameters = factor.parameters() if isinstance(factor, nn.Module) else (factor,)
             for param in parameters:
@@ -476,11 +477,14 @@ class LoraLayer(BaseTunerLayer):
                     or getattr(param, "_peft_fsdp_replicated", False)
                 ):
                     continue
+
                 with torch.no_grad():
                     weight = local(param.detach())
                     for group in groups:
                         dist.broadcast(weight, src=dist.get_global_rank(group, 0), group=group)
-                # Inactive adapters can become trainable later.
+
+                # `register_post_accumulate_grad_hook` operates on tensors that require gradients
+                # so we temporarily set requires_grad to True to register the hook.
                 requires_grad = param.requires_grad
                 param.requires_grad_(True)
                 param.register_post_accumulate_grad_hook(average_gradient)
