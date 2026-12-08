@@ -484,13 +484,16 @@ class LoraModel(BaseTuner):
 
         config = self.model.config.distributed_config
         # Expert weights can use a separate mesh.
-        if config.dp_size <= 1 or config.ep_size > 1:
+        if config.ep_size > 1:
             return ()
 
-        if config.dp_replicate_size > 1:
+        # Transformers versions before 5.23 support FSDP but do not have an HSDP replica dimension.
+        if getattr(config, "dp_replicate_size", 1) > 1:
             mesh = self.model._mesh_manager.get_mesh(("dp_replicate", "fsdp"))
-        else:
+        elif config.fsdp_size > 1:
             mesh = self.model._device_mesh["fsdp"]
+        else:
+            return ()
         return tuple(group for group in mesh.get_all_groups() if group.size() > 1)
 
     def _replace_module(self, parent, child_name, new_module, child):

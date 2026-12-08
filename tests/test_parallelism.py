@@ -403,8 +403,8 @@ class TestShardedBaseLayerShapes:
         self._spawn(tmp_path, self.fsdp2_lora_shapes_injected_after_sharding, cases)
 
     @pytest.mark.skipif(
-        packaging.version.parse(transformers.__version__) < packaging.version.parse("5.23.0"),
-        reason="Requires DistributedConfig.dp_size and dp_replicate_size from Transformers 5.23",
+        packaging.version.parse(transformers.__version__) < packaging.version.parse("5.19.0"),
+        reason="Requires Transformers' is_distributed_loading_by_transformers flag",
     )
     @pytest.mark.skipif(
         packaging.version.parse(torch.__version__) < packaging.version.parse("2.8") or infer_device() != "cpu",
