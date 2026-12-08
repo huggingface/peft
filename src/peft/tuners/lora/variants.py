@@ -610,15 +610,18 @@ class ALoraLinearVariant(LoraVariant):
         T = result.shape[1] if result.ndim == 3 else 1
         offsets = _alora_offsets_as_list(kwargs.get("alora_offsets"), T)
 
-        if offsets is None:
-            # invocation sequence not found in any row -> base model only
-            return result
-
         scaling = module.scaling[active_adapter]
         lora_A = module.lora_A[active_adapter]
         lora_B = module.lora_B[active_adapter]
 
         x = module._cast_input_dtype(x, module.lora_A[active_adapter].weight.dtype)
+
+        if offsets is None:
+            # invocation sequence not found in any row -> base model only.
+            # during training, make sure that there's always a gradient.
+            if module.training:
+                return result + lora_B(lora_A(x)) * 0
+            return result
 
         if min(offsets) == max(offsets):
             # All rows activate at the same index, so we don't need a mask. This also covers whole-sequence
