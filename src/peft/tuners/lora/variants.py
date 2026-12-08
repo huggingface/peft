@@ -661,7 +661,7 @@ def _alora_mask(offsets: list[int], T: int, device: torch.device) -> torch.Tenso
 
 def calculate_alora_offsets(
     peft_config: PeftConfig, active_adapter: str, input_ids: torch.Tensor, adapter_names: Optional[list[str]] = None
-) -> list[int]:
+) -> list[int | None]:
     """
     This is a helper function for Activated LoRA (aLoRA) that searches each input token sequence for the last
     occurrence of the appropriate "alora_invocation_tokens" invocation sequence. The calculated alora_offset is the
@@ -730,7 +730,7 @@ def calculate_alora_offsets(
     return alora_offsets
 
 
-def is_alora_relevant_in_batch(model: nn.Module, adapter_names: Optional[list[str]] = None):
+def is_alora_relevant_in_batch(model: nn.Module, adapter_names: Optional[list[str]] = None) -> bool:
     """
     Helper function to determine if the current batch has any aLoRA adapters.
     """
@@ -750,8 +750,8 @@ def is_alora_relevant_in_batch(model: nn.Module, adapter_names: Optional[list[st
 
 
 def get_alora_offsets_for_forward(
-    model: nn.Module, input_ids: torch.Tensor = None, inputs_embeds: torch.Tensor = None, **kwargs
-):
+    model: nn.Module, input_ids: Optional[torch.Tensor] = None, inputs_embeds: Optional[torch.Tensor] = None, **kwargs
+) -> dict[str, Any]:
     """
     Wrapper around calculate_alora_offsets, for the .forward of the model. It only calculates alora_offsets if the
     batch contains aLoRA adapters.
@@ -779,7 +779,7 @@ def get_alora_offsets_for_forward(
     return kwargs
 
 
-def get_alora_offsets_for_generate(model: nn.Module, *args, **kwargs):
+def get_alora_offsets_for_generate(model: nn.Module, *args, **kwargs) -> dict[str, Any]:
     """
     Wrapper around calculate_alora_offsets, for the .generate of the model. It only calculates alora_offsets if the
     batch contains aLoRA adapters.
