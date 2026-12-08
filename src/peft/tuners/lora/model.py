@@ -869,9 +869,15 @@ class LoraModel(BaseTuner):
             config.exclude_modules or (config.layers_to_transform, config.layers_pattern) != layer_selection
             for config in source_configs
         ):
-            # Each source's filters have already been applied to its injected layers. Use full paths so a
-            # target cannot also match a different layer by suffix when the combined adapter is reloaded.
-            targets = self._get_weighted_adapter_layers(adapters)
+            # Source filters have already been applied: include only layers holding a source adapter, not every
+            # layer in the union of target_modules. No missing source adapter is initialized on another layer.
+            # Below, both combined factors are explicitly zeroed before adding source weights, so this does not
+            # depend on init_lora_weights (which may be False). Full paths also preserve layer selectors on reload.
+            targets = {
+                key: module
+                for key, module in self.model.named_modules()
+                if isinstance(module, LoraLayer) and not module._get_available_adapters().isdisjoint(adapters)
+            }
             targeting.update(
                 target_modules="|".join(re.escape(key) for key in targets),
                 exclude_modules=None,

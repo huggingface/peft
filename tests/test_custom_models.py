@@ -4676,6 +4676,7 @@ class TestPeftCustomModel(PeftCommonTester):
     @pytest.mark.parametrize("regex", [False, True], ids=["module-list", "regex"])
     @pytest.mark.parametrize("reverse", [False, True], ids=["forward-order", "reverse-order"])
     def test_add_weighted_adapter_respects_source_exclusions(self, method, regex, reverse, tmp_path):
+        # Two sources adapt disjoint layers; combining them must not inherit either source's exclusions (#4133).
         torch.manual_seed(12)
         base_model = nn.Sequential(nn.Linear(8, 6), nn.Linear(6, 4), nn.Linear(4, 2)).to(self.torch_device)
         pristine_model = copy.deepcopy(base_model)
@@ -4683,8 +4684,8 @@ class TestPeftCustomModel(PeftCommonTester):
         for source_index in (0, 1):
             excluded = [str(i) for i in range(3) if i != source_index]
             targets = {
-                "target_modules": "[0-2]" if regex else ["0", "1", "2"],
-                "exclude_modules": "|".join(excluded) if regex else excluded,
+                "target_modules": r"(?:.*\.)?[0-2]" if regex else ["0", "1", "2"],
+                "exclude_modules": rf"(?:.*\.)?(?:{'|'.join(excluded)})" if regex else excluded,
             }
             if method == "lora":
                 configs.append(LoraConfig(r=2, init_lora_weights=False, **targets))
@@ -4697,6 +4698,7 @@ class TestPeftCustomModel(PeftCommonTester):
         model.add_adapter("right", configs[1])
         model.eval()
         model.base_model.set_adapter(["left", "right"])
+        # Both source adapters are active, so their joint output is the reference for the combined adapter.
         inputs = torch.randn(4, 8, device=self.torch_device)
         with torch.no_grad():
             expected = model(inputs)
@@ -4711,10 +4713,27 @@ class TestPeftCustomModel(PeftCommonTester):
             torch.testing.assert_close(model(inputs), expected)
 
         model.save_pretrained(tmp_path, selected_adapters=["combined"], save_embedding_layers=False)
+        if method == "ia3":
+            # A shared component can live under another prefix without changing its relative target names.
+            portable_model = nn.Sequential()
+            portable_model.add_module("shared", copy.deepcopy(pristine_model))
+        # Reload must preserve the same layers and, for IA3, their input/output scaling direction.
         reloaded = PeftModel.from_pretrained(pristine_model, tmp_path / "combined")
         assert not isinstance(pristine_model[2], BaseTunerLayer)
         with torch.no_grad():
             torch.testing.assert_close(reloaded(inputs), expected)
+
+        if method == "ia3":
+            # Remap checkpoint tensor names for the new prefix; the saved targeting rules must work unchanged.
+            portable = PeftModel.from_pretrained(
+                portable_model,
+                tmp_path / "combined",
+                key_mapping={"^": "shared."},
+                strict_adapter_check="error",
+            )
+            assert not isinstance(portable_model.shared[2], BaseTunerLayer)
+            with torch.no_grad():
+                torch.testing.assert_close(portable(inputs), expected)
 
     @pytest.mark.parametrize(
         ("left_selector", "right_selector", "expected_targets"),
@@ -4737,6 +4756,7 @@ class TestPeftCustomModel(PeftCommonTester):
     def test_add_weighted_adapter_respects_lora_layer_selection(
         self, left_selector, right_selector, expected_targets, adapters, tmp_path
     ):
+        # Different layer indices or container names must contribute in either source order, even without exclusions.
         torch.manual_seed(12)
         base_model = nn.Sequential()
         base_model.add_module("layers", nn.Sequential(*(Block() for _ in range(5))))
@@ -4762,6 +4782,7 @@ class TestPeftCustomModel(PeftCommonTester):
         model.add_adapter("right", right)
         model.eval()
         model.base_model.set_adapter(["left", "right"])
+        # Establish the output of both sources before replacing them with one concatenated adapter.
         inputs = torch.randn(4, 10, device=self.torch_device)
         with torch.no_grad():
             expected = model(inputs)
@@ -4778,6 +4799,7 @@ class TestPeftCustomModel(PeftCommonTester):
             torch.testing.assert_close(model(inputs), expected)
 
         model.save_pretrained(tmp_path, selected_adapters=["combined"], save_embedding_layers=False)
+        # Resetting inherited selectors must survive serialization, not just work on the already-injected model.
         reloaded = PeftModel.from_pretrained(pristine_model, tmp_path / "combined")
         with torch.no_grad():
             torch.testing.assert_close(reloaded(inputs), expected)

@@ -296,12 +296,28 @@ class IA3Model(BaseTuner):
 
         exclude_modules = self.peft_config[adapters[0]].exclude_modules
         if any(self.peft_config[adapter].exclude_modules for adapter in adapters):
-            targets = self._get_weighted_adapter_layers(adapters)
-            new_target_modules = "|".join(re.escape(key) for key in targets)
-            # Record the scaling direction used by each actual layer so reloading allocates the same vector shape.
-            new_feedforward_modules = "|".join(
-                re.escape(key) for key, layer in targets.items() if layer.is_feedforward
-            )
+            # Preserve each source's matching rules instead of serializing this model's concrete module paths.
+            # A shared component may have a different prefix in another compatible model.
+            target_patterns, feedforward_patterns = [], []
+            for adapter in adapters:
+                config = self.peft_config[adapter]
+                patterns = {}
+                for field in ("target_modules", "exclude_modules", "feedforward_modules"):
+                    modules = getattr(config, field)
+                    if isinstance(modules, str):
+                        patterns[field] = modules
+                    elif modules:
+                        # Feedforward lists use endswith; target/exclusion lists match whole dotted suffixes.
+                        prefix = ".*" if field == "feedforward_modules" else r"(?:.*\.)?"
+                        patterns[field] = prefix + "(?:" + "|".join(re.escape(name) for name in sorted(modules)) + ")"
+                    else:
+                        patterns[field] = r"(?!)"
+                target = f"(?!(?:{patterns['exclude_modules']})$)(?:{patterns['target_modules']})"
+                target_patterns.append(f"(?:{target})")
+                # Excluded feedforward modules must not change the scaling direction of another source's targets.
+                feedforward_patterns.append(f"(?={target}$)(?:{patterns['feedforward_modules']})")
+            new_target_modules = "|".join(target_patterns)
+            new_feedforward_modules = "|".join(feedforward_patterns)
             exclude_modules = None
 
         self.peft_config[adapter_name] = replace(
