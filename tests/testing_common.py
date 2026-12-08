@@ -1632,7 +1632,9 @@ class PeftCommonTester:
             # TODO: no gradients on the "dense" layer, other layers work, not sure why
             pytest.skip("AdaLora with RoBERTa does not work correctly")
 
-        with hub_online_once(model_id):
+        # Use a distinct cache key: moving the model to the accelerator and calling train() may download custom
+        # kernels from the hub, which has to happen while we are still online.
+        with hub_online_once(f"{model_id}_train"):
             model = self.transformers_class.from_pretrained(model_id)
 
             if not getattr(model, "supports_gradient_checkpointing", False):
