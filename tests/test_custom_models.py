@@ -51,6 +51,7 @@ from peft import (
     C3AConfig,
     DeftConfig,
     DeloraConfig,
+    EvaConfig,
     FourierFTConfig,
     FrodConfig,
     GloraConfig,
@@ -61,9 +62,11 @@ from peft import (
     KasaConfig,
     LilyConfig,
     LNTuningConfig,
+    LoftQConfig,
     LoHaConfig,
     LoKrConfig,
     LoraConfig,
+    LoraGAConfig,
     MissConfig,
     MontecloraConfig,
     OFTConfig,
@@ -90,11 +93,14 @@ from peft import (
     get_peft_model,
     get_peft_model_state_dict,
     inject_adapter_in_model,
+    preprocess_loraga,
     set_base_model_state_dict,
     set_peft_model_state_dict,
 )
 from peft.tuners import lora
-from peft.tuners.lora.config import BdLoraConfig
+from peft.tuners.lora.astra import preprocess_astra
+from peft.tuners.lora.config import AstraConfig, BdLoraConfig, CordaConfig
+from peft.tuners.lora.corda import preprocess_corda
 from peft.tuners.lora.monteclora import MontecloraSampler
 from peft.tuners.tuners_utils import BaseTunerLayer
 from peft.utils import AuxiliaryTrainingWrapper, infer_device
@@ -4898,6 +4904,99 @@ class TestPeftCustomModel(PeftCommonTester):
                 dw_adapter1 = module.get_delta_weight("adapter1")
                 dw_negative = module.get_delta_weight("merged_negative")
                 assert torch.allclose(dw_adapter1, -dw_negative, atol=1e-6)
+
+    @pytest.mark.parametrize("init_lora_weights", ["pissa", "pissa_niter_2", "olora", "mica", "nora", "orthogonal"])
+    @torch.no_grad()
+    def test_add_weighted_adapter_preserves_base_with_custom_init(self, init_lora_weights):
+        torch.manual_seed(42)
+        config = LoraConfig(r=2, target_modules=["0"], init_lora_weights=init_lora_weights)
+        model = get_peft_model(nn.Sequential(nn.Linear(10, 8)), config)
+        model.add_adapter("other", LoraConfig(r=1, target_modules=["0"], init_lora_weights=False))
+        layer = model.base_model.model[0]
+        base_layer = layer.get_base_layer()
+
+        # Give adapters that initialize with zero delta a nonzero contribution to the merge.
+        if init_lora_weights == "mica":
+            nn.init.normal_(layer.lora_A["default"].weight)
+        elif init_lora_weights in ("nora", "orthogonal"):
+            nn.init.normal_(layer.lora_B["default"].weight)
+
+        base_weight = base_layer.weight.clone()
+        inputs = torch.randn(4, 10)
+        adapters = ["default", "other"]
+        weights = [0.5, -0.25]
+        source_outputs = []
+        for adapter in adapters:
+            model.set_adapter(adapter)
+            source_outputs.append(model(inputs))
+        expected_delta = sum(weight * layer.get_delta_weight(adapter) for adapter, weight in zip(adapters, weights))
+
+        # The source can require an even rank, but concatenation produces rank 3.
+        model.add_weighted_adapter(adapters, weights, "merged", combination_type="cat")
+
+        assert torch.equal(base_layer.weight.view(torch.uint8), base_weight.view(torch.uint8))
+        for adapter, output in zip(adapters, source_outputs):
+            model.set_adapter(adapter)
+            torch.testing.assert_close(model(inputs), output, atol=0, rtol=0)
+        assert model.peft_config["merged"].r == 3
+        assert model.peft_config["merged"].init_lora_weights is True
+        assert model.peft_config["default"].init_lora_weights == init_lora_weights
+        torch.testing.assert_close(layer.get_delta_weight("merged"), expected_delta)
+        model.set_adapter("merged")
+        expected_output = nn.functional.linear(inputs, base_weight + expected_delta, base_layer.bias)
+        torch.testing.assert_close(model(inputs), expected_output)
+
+    def test_add_weighted_adapter_with_string_init_and_lora_bias(self):
+        torch.manual_seed(42)
+        config = LoraConfig(r=2, target_modules=["0"], init_lora_weights="pissa")
+        model = get_peft_model(nn.Sequential(nn.Linear(10, 8)), config)
+        model.add_adapter("biased", LoraConfig(r=2, target_modules=["0"], init_lora_weights=False, lora_bias=True))
+        layer = model.base_model.model[0]
+        expected_delta = 0.5 * layer.get_delta_weight("default") - 0.25 * layer.get_delta_weight("biased")
+        expected_bias = -0.25 * layer.scaling["biased"] * layer.lora_B["biased"].bias
+
+        model.add_weighted_adapter(["default", "biased"], [0.5, -0.25], "merged", combination_type="cat")
+
+        assert model.peft_config["merged"].lora_bias
+        torch.testing.assert_close(layer.get_delta_weight("merged"), expected_delta)
+        torch.testing.assert_close(layer.lora_B["merged"].bias, expected_bias)
+
+    @pytest.mark.parametrize(
+        "init_lora_weights, config_name, init_config, preprocess",
+        [
+            ("eva", "eva_config", EvaConfig(), None),
+            ("corda", "corda_config", CordaConfig(corda_method="ipm"), preprocess_corda),
+            ("astra", "astra_config", AstraConfig(), preprocess_astra),
+            ("lora_ga", "lora_ga_config", LoraGAConfig(scale="unit"), preprocess_loraga),
+            ("loftq", "loftq_config", LoftQConfig(), None),
+        ],
+    )
+    def test_add_weighted_adapter_clears_init_config(
+        self, init_lora_weights, config_name, init_config, preprocess, recwarn
+    ):
+        torch.manual_seed(42)
+        # Embedding falls back to standard initialization for LoftQ, so it needs no bitsandbytes backend.
+        base_layer = nn.Embedding(10, 8) if init_lora_weights == "loftq" else nn.Linear(10, 8)
+        base_model = nn.Sequential(base_layer)
+        config = LoraConfig(
+            r=2, target_modules=["0"], init_lora_weights=init_lora_weights, **{config_name: init_config}
+        )
+        if preprocess is not None:
+            inputs = torch.randn(32, 10)
+            if preprocess is preprocess_loraga:
+                preprocess(base_model, config, train_step=lambda: base_model(inputs).square().mean().backward())
+            else:
+                preprocess(base_model, config, run_model=lambda: base_model(inputs))
+        model = get_peft_model(base_model, config)
+        source_init_config = getattr(config, config_name)
+        recwarn.clear()
+
+        model.add_weighted_adapter(["default"], [1.0], "merged")
+
+        assert not any(issubclass(warning.category, UserWarning) for warning in recwarn)
+        assert getattr(model.peft_config["merged"], config_name) == ({} if init_lora_weights == "loftq" else None)
+        assert model.peft_config["merged"].init_lora_weights is True
+        assert getattr(model.peft_config["default"], config_name) is source_init_config
 
     @pytest.mark.parametrize("combination_type", ["linear", "cat"])
     def test_add_weighted_adapter_with_rslora_identity_two_adapters(self, combination_type):

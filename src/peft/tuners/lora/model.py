@@ -879,6 +879,8 @@ class LoraModel(BaseTuner):
         # The scaling of each source adapter is already folded into the combined lora_A/lora_B weights below, so the
         # new adapter must have a scaling of exactly 1. With lora_alpha == r this only holds when use_rslora=False
         # (otherwise scaling would be r / sqrt(r) = sqrt(r)), so don't inherit use_rslora from adapters[0].
+        # The merged weights replace the initial weights below. Use standard initialization to avoid rerunning a
+        # source initializer that can modify the base weights or require calibration data.
         self.peft_config[adapter_name] = replace(
             self.peft_config[adapters[0]],
             r=new_rank,
@@ -888,6 +890,12 @@ class LoraModel(BaseTuner):
             target_modules=new_target_modules,
             alpha_pattern={},
             rank_pattern={},
+            init_lora_weights=True,
+            loftq_config={},
+            eva_config=None,
+            corda_config=None,
+            astra_config=None,
+            lora_ga_config=None,
         )
         self.inject_adapter(self.model, adapter_name)
 
