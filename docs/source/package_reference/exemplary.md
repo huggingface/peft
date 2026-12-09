@@ -43,7 +43,7 @@ model = get_peft_model(base_model, config)
 ## Benchmark overview
 
 <iframe
-    src="https://peft-internal-testing-peft-method-comparison-embed.hf.space/?highlight[type]=DUMMY"
+    src="https://peft-internal-testing-peft-method-comparison-embed.hf.space/?highlight[type]=EXEMPLARY"
 	frameborder="0"
 	width="850"
 	height="1000"
