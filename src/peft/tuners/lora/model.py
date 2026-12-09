@@ -926,18 +926,42 @@ class LoraModel(BaseTuner):
                 f"svd_lowrank_q ({svd_lowrank_q}) must be at least the rank of the merged adapter ({new_rank})."
             )
 
+        first_config = self.peft_config[adapters[0]]
+        layer_selection = (first_config.layers_to_transform, first_config.layers_pattern)
+        source_configs = (self.peft_config[adapter] for adapter in adapters)
+        targeting = {"target_modules": new_target_modules}
+        if any(
+            config.exclude_modules or (config.layers_to_transform, config.layers_pattern) != layer_selection
+            for config in source_configs
+        ):
+            # Source filters have already been applied: include only layers holding a source adapter, not every
+            # layer in the union of target_modules. No missing source adapter is initialized on another layer.
+            # Below, both combined factors are explicitly zeroed before adding source weights, so this does not
+            # depend on init_lora_weights (which may be False). Full paths also preserve layer selectors on reload.
+            targets = {
+                key: module
+                for key, module in self.model.named_modules()
+                if isinstance(module, LoraLayer) and not module._get_available_adapters().isdisjoint(adapters)
+            }
+            targeting.update(
+                target_modules="|".join(re.escape(key) for key in targets),
+                exclude_modules=None,
+                layers_to_transform=None,
+                layers_pattern=None,
+            )
+
         # The scaling of each source adapter is already folded into the combined lora_A/lora_B weights below, so the
         # new adapter must have a scaling of exactly 1. With lora_alpha == r this only holds when use_rslora=False
         # (otherwise scaling would be r / sqrt(r) = sqrt(r)), so don't inherit use_rslora from adapters[0].
         self.peft_config[adapter_name] = replace(
-            self.peft_config[adapters[0]],
+            first_config,
             r=new_rank,
             lora_alpha=new_rank,
             use_rslora=False,
             lora_bias=any(self.peft_config[adapter].lora_bias for adapter in adapters),
-            target_modules=new_target_modules,
             alpha_pattern={},
             rank_pattern={},
+            **targeting,
         )
         self.inject_adapter(self.model, adapter_name)
 
