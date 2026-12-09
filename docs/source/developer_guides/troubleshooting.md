@@ -93,7 +93,7 @@ Note that for most use cases, overall runtime and memory cost will be determined
 
 ### LoRA weight tying with float16 or bfloat16 models
 
-When targeting tied layers like `embed_tokens` and `lm_head` with `ensure_weight_tying=True` (see the [weight tying section](../package_reference/lora#weight-tying)), the LoRA weights of `lm_head` are views of the LoRA weights of `embed_tokens`. With PEFT <= v0.21, upcasting the adapter weights of a float16 or bfloat16 model to float32 (the default, see above) silently untied these weights, so both layers were trained separately. Since PEFT v0.22, the weights stay tied.
+When targeting tied layers like `embed_tokens` and `lm_head` with `ensure_weight_tying=True` (see the [weight tying section](../package_reference/lora#weight-tying)), the LoRA weights of `lm_head` are views of the LoRA weights of `embed_tokens`. With PEFT <= v0.22, upcasting the adapter weights of a float16 or bfloat16 model to float32 (the default, see above) silently untied these weights, so both layers were trained separately. Since PEFT v1.0, the weights stay tied.
 
 If you load an adapter that was trained this way, PEFT warns that the LoRA weights of `lm_head` "have diverged" from those of `embed_tokens`. To reproduce the outputs of the trained adapter, these weights are then loaded untied. If you need them to be tied, train the adapter again with a recent PEFT version.
 

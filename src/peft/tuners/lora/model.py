@@ -253,7 +253,7 @@ def _prepare_tied_lora_state_dict_for_load(
         warnings.warn(
             f"The LoRA weights of '{name}' in adapter '{adapter_name}' have diverged from the LoRA weights of the "
             f"input embedding '{embedding_name}' they should be tied to with `ensure_weight_tying=True`. This can "
-            "happen for adapters trained on a float16 or bfloat16 model with PEFT <= v0.21, which accidentally "
+            "happen for adapters trained on a float16 or bfloat16 model with PEFT <= v0.22, which accidentally "
             "untied the weights when upcasting them. To reproduce the outputs of the trained adapter, the weights are "
             "loaded untied."
         )
