@@ -29,6 +29,7 @@ from transformers import (
 
 from peft import LoraConfig, get_peft_model
 from peft.tuners.lora import LoraGAConfig, preprocess_loraga
+from peft.utils import infer_device
 
 
 def parse_args():
@@ -172,8 +173,8 @@ def main():
         collate_fn=default_data_collator,
     )
 
-    # Move model to GPU if available
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    # Move model to accelerator if available
+    device = torch.device(infer_device())
     model = model.to(device)
     model.train()
 

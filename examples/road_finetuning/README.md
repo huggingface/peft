@@ -61,7 +61,6 @@ python road_finetuning.py \
     --quantize \
     --eval_step 10 \
     --save_step 100 \
-    --device "cuda:0" \
     --variant 1 \
     --road_target_modules "q_proj,k_proj,v_proj,o_proj" \
     --hub_model_id "YOUR_HF_REPO" \

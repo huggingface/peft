@@ -32,7 +32,7 @@ python evaluate-lora-conversion.py --path /path/to/peft/checkpoint --rank 0.5
 python evaluate-lora-conversion.py --path /path/to/peft/checkpoint
 ```
 
-The script will report the evaluation accuracy, maximum CUDA memory reserved, and evaluation time for the converted LoRA
+The script will report the evaluation accuracy, maximum accelerator memory reserved, and evaluation time for the converted LoRA
 model.
 
 """
@@ -47,9 +47,12 @@ import torch
 from transformers import AutoModelForCausalLM
 
 from peft import PeftModel, convert_to_lora, get_peft_model, set_peft_model_state_dict
+from peft.utils import infer_device
 
 
 root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+device = infer_device()
+device_module = getattr(torch, device, torch.cuda)
 
 spec = importlib.util.spec_from_file_location("data", os.path.join(root, "method_comparison", "MetaMathQA", "data.py"))
 mm_data = importlib.util.module_from_spec(spec)
@@ -73,8 +76,8 @@ def noop(*args, **kwargs):
 
 
 def evaluate_model(model, tokenizer, ds_test):
-    torch.cuda.empty_cache()
-    torch.cuda.reset_peak_memory_stats()
+    device_module.empty_cache()
+    device_module.reset_peak_memory_stats()
     tic = time.perf_counter()
     predictions, responses = mm_run.evaluate(
         model=model,
@@ -86,9 +89,9 @@ def evaluate_model(model, tokenizer, ds_test):
     )
     toc = time.perf_counter()
     accuracy_peft = mm_utils.get_accuracy(predictions=predictions, responses=responses)
-    cuda_mem_reserved_max = torch.cuda.memory_reserved(0)
+    accelerator_mem_reserved_max = device_module.memory_reserved()
     print(f"Evaluation Accuracy: {100 * accuracy_peft:.2f}%")
-    print(f"Max CUDA Memory Reserved: {cuda_mem_reserved_max / (1024**3):.2f} GB")
+    print(f"Max Accelerator Memory Reserved: {accelerator_mem_reserved_max / (1024**3):.2f} GB")
     print(f"Evaluation Time: {toc - tic:.0f} seconds".format(toc - tic))
 
 
@@ -99,7 +102,7 @@ def main(path_peft_model: str, rank: float | None) -> None:
         tokenizer=tokenizer, query_template="Question: {query} Think step by step.\nAnswer:", print_fn=noop
     )
 
-    model = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.bfloat16).to(0)
+    model = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.bfloat16).to(device)
     model = PeftModel.from_pretrained(model, path_peft_model)
     if rank is None:
         print("Evaluating the original PEFT model without LoRA conversion...")
@@ -116,8 +119,8 @@ def main(path_peft_model: str, rank: float | None) -> None:
     print(f"Conversion completed in {toc - tic:.0f} seconds.".format(toc - tic))
 
     del model
-    torch.cuda.empty_cache()
-    model = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.bfloat16).to(0)
+    device_module.empty_cache()
+    model = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.bfloat16).to(device)
 
     model = get_peft_model(model, lora_config)
     model.print_trainable_parameters()

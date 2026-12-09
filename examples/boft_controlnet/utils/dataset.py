@@ -76,7 +76,8 @@ def log_validation(val_dataset, text_encoder, unet, controlnet, args, accelerato
         tracker.log({"validation": formatted_images})
 
     del pipeline
-    torch.cuda.empty_cache()
+    if accelerator.device.type != "cpu":
+        getattr(torch, accelerator.device.type).empty_cache()
 
 
 def make_dataset(args, tokenizer, accelerator, split="train"):

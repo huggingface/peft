@@ -26,6 +26,7 @@ from transformers import (
 )
 
 from peft import RoadConfig, get_peft_model, prepare_model_for_kbit_training
+from peft.utils import infer_device
 
 
 def train_model(
@@ -52,6 +53,8 @@ def train_model(
     # Setup device
     device = torch.device(device)
     print(f"Using device: {device}")
+    device_module = getattr(torch, device.type, torch.cuda)
+    bf16_supported = device.type != "cpu" and device_module.is_bf16_supported()
 
     # load tokenizer
     tokenizer = AutoTokenizer.from_pretrained(base_model, token=hf_token)
@@ -63,9 +66,7 @@ def train_model(
             token=hf_token,
             quantization_config=BitsAndBytesConfig(
                 load_in_4bit=True,
-                bnb_4bit_compute_dtype=(
-                    torch.bfloat16 if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else torch.float16
-                ),
+                bnb_4bit_compute_dtype=torch.bfloat16 if bf16_supported else torch.float16,
                 bnb_4bit_use_double_quant=True,
                 bnb_4bit_quant_type="nf4",
             ),
@@ -87,7 +88,7 @@ def train_model(
     # get the peft model with RoAd config
     model = get_peft_model(model, road_config)
 
-    model.to(device)  # MODEL TO GPU/CUDA
+    model.to(device)  # MODEL TO ACCELERATOR
     tokenizer.pad_token = tokenizer.eos_token
 
     # Load the dataset
@@ -124,8 +125,9 @@ def train_model(
         hub_token=hf_token,
     )
 
-    # Clear CUDA cache to free memory
-    torch.cuda.empty_cache()
+    # Clear accelerator cache to free memory
+    if device.type != "cpu":
+        device_module.empty_cache()
 
     # Initialize the Trainer
     trainer = Trainer(
@@ -168,7 +170,7 @@ if __name__ == "__main__":
     parser.add_argument("--quantize", action="store_true", help="Use quantization")
     parser.add_argument("--eval_step", type=int, default=10, help="Evaluation step interval")
     parser.add_argument("--save_step", type=int, default=100, help="Save step interval")
-    parser.add_argument("--device", type=str, default="cuda:0", help="Device to use for training")
+    parser.add_argument("--device", type=str, default=infer_device(), help="Device to use for training")
     parser.add_argument(
         "--variant", type=str, default="road_1", choices=["road_1", "road_2", "road_4"], help="RoAD variant"
     )
