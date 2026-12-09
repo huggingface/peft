@@ -102,7 +102,7 @@ def main(path_peft_model: str, rank: float | None) -> None:
         tokenizer=tokenizer, query_template="Question: {query} Think step by step.\nAnswer:", print_fn=noop
     )
 
-    model = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.bfloat16).to(device)
+    model = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.bfloat16).to(0)
     model = PeftModel.from_pretrained(model, path_peft_model)
     if rank is None:
         print("Evaluating the original PEFT model without LoRA conversion...")
@@ -120,7 +120,7 @@ def main(path_peft_model: str, rank: float | None) -> None:
 
     del model
     device_module.empty_cache()
-    model = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.bfloat16).to(device)
+    model = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.bfloat16).to(0)
 
     model = get_peft_model(model, lora_config)
     model.print_trainable_parameters()

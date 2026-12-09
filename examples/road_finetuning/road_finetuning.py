@@ -26,7 +26,6 @@ from transformers import (
 )
 
 from peft import RoadConfig, get_peft_model, prepare_model_for_kbit_training
-from peft.utils import infer_device
 
 
 def train_model(
@@ -170,7 +169,7 @@ if __name__ == "__main__":
     parser.add_argument("--quantize", action="store_true", help="Use quantization")
     parser.add_argument("--eval_step", type=int, default=10, help="Evaluation step interval")
     parser.add_argument("--save_step", type=int, default=100, help="Save step interval")
-    parser.add_argument("--device", type=str, default=infer_device(), help="Device to use for training")
+    parser.add_argument("--device", type=str, default="cuda:0", help="Device to use for training")
     parser.add_argument(
         "--variant", type=str, default="road_1", choices=["road_1", "road_2", "road_4"], help="RoAD variant"
     )
