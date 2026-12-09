@@ -99,7 +99,7 @@ ALL_CONFIGS = [
     ###########
     # target down_proj
     (
-        "trl-internal-testing/tiny-GptOssForCausalLM",
+        "peft-internal-testing/tiny-GptOssForCausalLM",
         LoraConfig,
         {
             "task_type": TaskType.CAUSAL_LM,
@@ -112,7 +112,7 @@ ALL_CONFIGS = [
     ),
     # target gate_up_proj and down_proj, but not on the same module
     (
-        "trl-internal-testing/tiny-GptOssForCausalLM",
+        "peft-internal-testing/tiny-GptOssForCausalLM",
         LoraConfig,
         {
             "task_type": TaskType.CAUSAL_LM,
@@ -126,7 +126,7 @@ ALL_CONFIGS = [
     ),
     # target down_proj and gate_up_proj on the same module
     (
-        "trl-internal-testing/tiny-GptOssForCausalLM",
+        "peft-internal-testing/tiny-GptOssForCausalLM",
         LoraConfig,
         {
             "task_type": "CAUSAL_LM",
@@ -143,7 +143,7 @@ ALL_CONFIGS = [
     ),
     # target q_proj, v_proj as modules, and down_proj as parameter
     (
-        "trl-internal-testing/tiny-GptOssForCausalLM",
+        "peft-internal-testing/tiny-GptOssForCausalLM",
         LoraConfig,
         {
             "task_type": TaskType.CAUSAL_LM,
@@ -163,7 +163,7 @@ class MyAutoModelForCausalLM(AutoModelForCausalLM):
         torch.manual_seed(0)
         model = AutoModelForCausalLM.from_pretrained(*args, **kwargs)
 
-        if args[0] == "trl-internal-testing/tiny-GptOssForCausalLM":
+        if args[0] == "peft-internal-testing/tiny-GptOssForCausalLM":
             # model is bf16, which trips up some tests that require tight tolerances
             with torch.no_grad():
                 model.float()
@@ -575,12 +575,100 @@ class TestTargetParameters:
         output_unloaded = unloaded(x)
         assert torch.all(output_unloaded == output_parametrized)
 
+    def test_merge_raises_only_if_targeted_parameter_is_parametrized(self):
+        # Merging into a parametrized parameter would be silently lost, so it must raise, but a parametrization on
+        # another parameter of the same module must not prevent merging, see #4148
+        class MyLinear(nn.Linear):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.other_weight = nn.Parameter(torch.ones(self.weight.shape))
+
+        class MyModule(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.lin = MyLinear(2, 2, bias=False)
+
+            def forward(self, x):
+                return self.lin(x)
+
+        class MyParametrization(nn.Module):
+            def forward(self, x):
+                return x * 1.0
+
+        # the targeted parameter is parametrized: merging must raise
+        config = LoraConfig(target_parameters=["lin.other_weight"], init_lora_weights=False)
+        model = get_peft_model(MyModule(), config)
+        lin = model.base_model.model.lin.get_base_layer()
+        nn.utils.parametrize.register_parametrization(lin, "other_weight", MyParametrization())
+        with pytest.raises(ValueError, match=r"`lin\.base_layer\.other_weight`"):
+            model.merge_adapter()
+        assert torch.all(lin.other_weight == 1)
+
+        # another parameter is parametrized: merging must work
+        config = LoraConfig(target_parameters=["lin.other_weight"], init_lora_weights=False)
+        model = get_peft_model(MyModule(), config)
+        lin = model.base_model.model.lin.get_base_layer()
+        nn.utils.parametrize.register_parametrization(lin, "weight", MyParametrization())
+        model.merge_adapter()
+        assert not torch.all(lin.other_weight == 1)
+
+    def test_target_parameters_3d_expert_works_with_existing_parametrization(self, qwen_model, recwarn):
+        # Regression test for #4162: on 3-D expert weights, a single active LoRA adapter uses `_LoraFactorsProxy`.
+        # When the targeted weight already has a parametrization, the LoRA proxy must still be removed after each
+        # forward pass so repeated calls do not stack the LoRA update or break disabling/unloading.
+        qwen_model.eval()
+        x = torch.arange(10).view(2, 5)
+        with torch.no_grad():
+            output_base = qwen_model(x).logits
+
+        experts = qwen_model.model.layers[1].mlp.experts
+        nn.utils.parametrizations.orthogonal(experts, name="down_proj")
+        with torch.no_grad():
+            output_parametrized = qwen_model(x).logits
+
+        # Sanity check: the pre-existing parametrization changes the model output
+        assert not torch.allclose(output_base, output_parametrized, atol=1e-4, rtol=1e-4)
+
+        config = LoraConfig(
+            r=2,
+            lora_alpha=4,
+            target_modules=[],
+            target_parameters=["model.layers.1.mlp.experts.down_proj"],
+            init_lora_weights=False,
+        )
+        model = get_peft_model(qwen_model, config)
+        wrapper = model.base_model.model.model.layers[1].mlp.experts
+        assert isinstance(wrapper, ParamWrapper)
+        assert wrapper.num_experts > 1
+
+        recwarn.clear()
+        with torch.no_grad():
+            output_lora_1 = model(x).logits
+            output_lora_2 = model(x).logits
+
+        # LoRA should change the output relative to the parametrized base model
+        assert not torch.allclose(output_lora_1, output_parametrized, atol=1e-4, rtol=1e-4)
+        # Repeated forward passes must be identical (no stacked LoRA delta drift)
+        assert torch.allclose(output_lora_1, output_lora_2, atol=1e-5, rtol=1e-5)
+        assert not any("Could not find any LoRA parametrization" in str(w.message) for w in recwarn.list)
+
+        # Disabling the adapter should recover the parametrized base output (and preserve the existing parametrization)
+        with torch.no_grad(), model.disable_adapter():
+            output_disabled = model(x).logits
+        assert torch.allclose(output_disabled, output_parametrized, atol=1e-5, rtol=1e-5)
+
+        # After unloading, the output should match the parametrized base model before LoRA was applied
+        unloaded = model.unload()
+        with torch.no_grad():
+            output_unloaded = unloaded(x).logits
+        assert torch.allclose(output_unloaded, output_parametrized, atol=1e-5, rtol=1e-5)
+
     def test_target_parameter_result_caching_works(self, monkeypatch):
         # See 2912
         # There was an issue with the caching of _LoraParameterProxy not working correctly. This test checks that the
         # results returned from the forward call are all identical to ensure they're not recomputed each time.
         torch.manual_seed(0)
-        model_id = "trl-internal-testing/tiny-GptOssForCausalLM"
+        model_id = "peft-internal-testing/tiny-GptOssForCausalLM"
 
         tensor_storage = []
 
@@ -621,7 +709,7 @@ class TestTargetParameters:
         # For target parameters, the layer type is not known. This is fine, as the in_features and out_features are
         # derived from the targeted parameter shape. But we need to ensure that there is no warning about the unknown
         # layer type.
-        model_id = "trl-internal-testing/tiny-GptOssForCausalLM"
+        model_id = "peft-internal-testing/tiny-GptOssForCausalLM"
         with hub_online_once(model_id):
             model0 = AutoModelForCausalLM.from_pretrained(model_id)
             config = LoraConfig(

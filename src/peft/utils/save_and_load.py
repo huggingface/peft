@@ -24,15 +24,14 @@ import huggingface_hub
 import torch
 from huggingface_hub import file_exists, hf_hub_download
 from huggingface_hub.errors import EntryNotFoundError, LocalEntryNotFoundError
-from packaging.version import parse
 from safetensors.torch import load_file as safe_load_file
 from transformers.utils import http_user_agent
 
-from peft.import_utils import is_transformers_dtensor_tp, is_transformers_ge_v5
+from peft.import_utils import is_transformers_dtensor_tp
 from peft.mapping import PEFT_TYPE_TO_TUNER_MAPPING
 
 from .constants import INCLUDE_LINEAR_LAYERS_SHORTHAND
-from .integrations import TpInfo, dtensor_from_local_like
+from .integrations import TpInfo, dtensor_from_local_like, remove_torch_wrapper_names
 from .other import (
     EMBEDDING_LAYER_NAMES,
     SAFETENSORS_WEIGHTS_NAME,
@@ -50,7 +49,7 @@ def _validate_lora_adapter_state_dict(
     state_dict: dict[str, torch.Tensor],
     adapter_name: str = "default",
 ) -> None:
-    """Refuse to save a LoRA adapter state dict whose ``lora_A`` / ``lora_B`` tensors look unsharded.
+    """Warn during saving a LoRA adapter state dict whose ``lora_A`` / ``lora_B`` tensors look unsharded.
 
     A correctly-saved LoRA adapter has ``lora_A`` of shape ``(rank, in_dim)`` and ``lora_B`` of shape ``(out_dim,
     rank)`` - both 2-D and non-empty. If any such tensor is 1-D or has a zero-sized dimension, it typically indicates a
@@ -73,7 +72,11 @@ def _validate_lora_adapter_state_dict(
     for name, tensor in state_dict.items():
         if not isinstance(tensor, torch.Tensor):
             continue
-        if ".lora_A" not in name and ".lora_B" not in name:
+        if not (
+            ".lora_A." in name or ".lora_B." in name or ".lora_embedding_A." in name or ".lora_embedding_B." in name
+        ):
+            continue
+        if ".weight" not in name:
             continue
         shape = tuple(tensor.shape)
         if len(shape) < 2 or any(d == 0 for d in shape):
@@ -297,10 +300,7 @@ def get_peft_model_state_dict(
     # ADDITIONAL TRAINING MODULES / MODULES_TO_SAVE
     for name, module in model.named_modules():
         if isinstance(module, AuxiliaryTrainingWrapper):
-            if name.startswith("_fsdp_wrapped_module."):
-                # If FSDP is used, the state_dict is from the unwrapped model, which will result in a key mismatch if we
-                # don't remove the FSDP-specific prefix
-                name = name.removeprefix("_fsdp_wrapped_module.")
+            name = remove_torch_wrapper_names(name)
             # Compute the module-relative state dict to make it easier for the adapter to fetch the appropriate
             # keys that the module thinks need to be saved. We cannot rely on `.state_dict()` internally of the
             # module since accelerators like DeepSpeed require special handling which is done for the model
@@ -331,7 +331,7 @@ def get_peft_model_state_dict(
             # not needed.
             _model = model.get_base_model() if hasattr(model, "get_base_model") else model
             embedding_is_targeted = any(
-                match_target_against_key(config.target_modules, k)
+                match_target_against_key(config.target_modules, remove_torch_wrapper_names(k))
                 for k, _ in _model.named_modules()
                 if any(re.match(rf"(.*\.)?{e}$", k) for e in EMBEDDING_LAYER_NAMES)
             )
@@ -388,12 +388,12 @@ def get_peft_model_state_dict(
             if not embedding_is_targeted or has_valid_embedding_base_layer(layer):
                 embedding_module_name = get_embedding_layer_name(model, layer, embedding_is_targeted)
                 if embedding_module_name:
-                    embedding_prefix = f"{embedding_module_name}."
+                    embedding_prefix = f"{remove_torch_wrapper_names(embedding_module_name)}."
                     to_return.update({k: v for k, v in state_dict.items() if k.startswith(embedding_prefix)})
     elif save_embedding_layers:
         warnings.warn("Could not identify embedding layer(s) because the model is not a 🤗 transformers model.")
 
-    if torch.distributed.is_available() and parse(torch.__version__) >= parse("2.5"):
+    if torch.distributed.is_available():
         # FSDP2 has no TP metadata. Gather only selected entries using each tensor's mesh and placements, so
         # unselected base model weights remain sharded.
         to_return = _gather_state_dict_for_save(to_return)
@@ -641,7 +641,7 @@ def set_peft_model_state_dict(
         raise ValueError(f"Unknown PEFT type passed: {config.peft_type}")
 
     is_like_transformers_model = hasattr(getattr(model, "config", None), "model_type")
-    if is_transformers_ge_v5 and is_like_transformers_model:
+    if is_like_transformers_model:
         # apply transformers v5 weight conversion to the state_dict, if necessary
         from peft.utils.transformers_weight_conversion import convert_peft_adapter_state_dict_for_transformers
 
@@ -661,10 +661,7 @@ def set_peft_model_state_dict(
             # `modules_to_save.{adapter_name}.` prefix. This prefix must be restored when loading the model from the
             # saved state dict which is why we fetch a load key map from the wrapper.
             key_map = module.adapter_state_dict_load_map(adapter_name)
-            if name.startswith("_fsdp_wrapped_module."):
-                # If FSDP is used, the state_dict is from the unwrapped model, which will result in a key mismatch if we
-                # don't remove the FSDP-specific prefix
-                name = name.removeprefix("_fsdp_wrapped_module.")
+            name = remove_torch_wrapper_names(name)
             for k in key_map:
                 lookup_key = f"{name}.{k}"
                 store_key = f"{name}.{key_map[k]}"
@@ -685,7 +682,7 @@ def set_peft_model_state_dict(
     # can introduce the base model prefix, but when loading the state_dict directly into the model (i.e. no PeftModel,
     # e.g. when using set_peft_model_state_dict), there is no prefix.
     prefix = "base_model.model."
-    requires_prefix = any(n.startswith(prefix) for n, _ in model.named_parameters())
+    requires_prefix = any(remove_torch_wrapper_names(n).startswith(prefix) for n, _ in model.named_parameters())
     if not requires_prefix:
         peft_model_state_dict = {k.removeprefix(prefix): v for k, v in peft_model_state_dict.items()}
 
@@ -744,16 +741,6 @@ def set_peft_model_state_dict(
     return load_result
 
 
-# TODO: remove this function, use vanilla torch.load as soon as torch < 2.6.0 is no longer supported
-def torch_load(*args, weights_only=True, **kwargs):
-    """Call torch.load and handle weights_only.
-
-    Defaults to weights_only=True to anticipate upcoming switch on the PyTorch side.
-
-    """
-    return torch.load(*args, weights_only=weights_only, **kwargs)
-
-
 def load_peft_weights(
     model_id: str, device: Optional[str] = None, key_mapping: Optional[dict[str, str]] = None, **hf_hub_download_kwargs
 ) -> dict:
@@ -782,12 +769,8 @@ def load_peft_weights(
         device = infer_device()
 
     def get_hub_filename(use_safetensors=True):
-        weights_name = SAFETENSORS_WEIGHTS_NAME if use_safetensors else WEIGHTS_NAME
-        return (
-            os.path.join(hf_hub_download_kwargs["subfolder"], weights_name)
-            if hf_hub_download_kwargs.get("subfolder", None) is not None
-            else weights_name
-        )
+        # the subfolder is not prepended, as hf_hub_download receives it via hf_hub_download_kwargs
+        return SAFETENSORS_WEIGHTS_NAME if use_safetensors else WEIGHTS_NAME
 
     if "user_agent" not in hf_hub_download_kwargs:
         hf_hub_download_kwargs["user_agent"] = http_user_agent()
@@ -817,6 +800,10 @@ def load_peft_weights(
             token = hf_hub_download_kwargs.get("use_auth_token", None)
 
         hub_filename = get_hub_filename(use_safetensors=True)
+        subfolder = hf_hub_download_kwargs.get("subfolder", None)
+        if subfolder:
+            # file_exists has no subfolder argument; like hf_hub_download, join with "/" since this is a Hub path
+            hub_filename = f"{subfolder}/{hub_filename}"
         has_remote_safetensors_file = file_exists(
             repo_id=model_id,
             filename=hub_filename,
@@ -848,7 +835,7 @@ def load_peft_weights(
         else:
             adapters_weights = safe_load_file(filename, device=device)
     else:
-        adapters_weights = torch_load(filename, map_location=torch.device(device))
+        adapters_weights = torch.load(filename, map_location=torch.device(device), weights_only=True)
 
     if not key_mapping:
         remapped_adapters_weights = adapters_weights
@@ -892,6 +879,7 @@ def _get_adapter_state_dict_key_prefixes(model) -> set[str]:
 
     adapter_key_prefixes: set[str] = set()
     for module_name, module in model.base_model.model.named_modules():
+        module_name = remove_torch_wrapper_names(module_name)
         if isinstance(module, AuxiliaryTrainingWrapper):
             # Use adapter_state_dict_load_map to get the actual state dict keys owned by
             # each adapter
