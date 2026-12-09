@@ -462,7 +462,7 @@ class BaseTuner(nn.Module, ABC):
         A helper method to check if the passed module's key name matches any of the tied modules
 
         Args:
-            config (`PeftConfig`):
+            peft_config (`PeftConfig`):
                 A config to match target modules from.
             key (`str`):
                 A key to search any matches in config.
@@ -483,7 +483,7 @@ class BaseTuner(nn.Module, ABC):
         adapter_config.
 
         Args:
-            config (`PeftConfig`):
+            peft_config (`PeftConfig`):
                 A config to match target modules from.
             key (`str`):
                 A key to search any matches in config.
@@ -694,10 +694,14 @@ class BaseTuner(nn.Module, ABC):
         """
         cast_adapter_dtype(self.model, adapter_name=adapter_name, autocast_adapter_dtype=autocast_adapter_dtype)
 
-    def _check_merge_allowed(self):
+    def _check_merge_allowed(self, adapter_names: Optional[list[str]] = None):
         """Helper method to check whether the adapter can be merged.
 
         Raise a ValueError if it is not possible to merge the adapter with the given configuration.
+
+        Args:
+            adapter_names (`list[str]`, *optional*):
+                The names of the adapters that will be merged. If `None`, the active adapters will be merged.
         """
         example_code = textwrap.dedent(
             """
@@ -730,6 +734,37 @@ class BaseTuner(nn.Module, ABC):
                 + example_code
             )
 
+        # A parametrized tensor is recomputed on every access, so merging into it would be silently lost. Check all
+        # layers before merging, so that the model is not left half-merged when one of them is parametrized.
+        parametrized_targets = {}
+        named_modules = list(self.model.named_modules())
+        module_names = {id(module): name for name, module in named_modules}
+        for module_name, module in named_modules:
+            if not isinstance(module, BaseTunerLayer):
+                continue
+            available_adapters = module._all_available_adapter_names()
+            adapters_to_merge = module.active_adapters if adapter_names is None else adapter_names
+            adapters_to_merge = [
+                name for name in adapters_to_merge if name in available_adapters and name not in module.merged_adapters
+            ]
+            if not adapters_to_merge:
+                continue
+
+            base_layer = module.get_base_layer()
+            for target in module.get_merge_targets(adapters_to_merge):
+                if nn.utils.parametrize.is_parametrized(base_layer, target):
+                    # nested tuner layers share a base layer, so only report each tensor once
+                    base_layer_name = module_names.get(id(base_layer), module_name)
+                    parametrized_targets.setdefault((id(base_layer), target), f"`{base_layer_name}.{target}`")
+
+        if parametrized_targets:
+            raise ValueError(
+                "Cannot merge the adapters because the following tensors that they would be merged into are "
+                f"parametrized: {', '.join(parametrized_targets.values())}. A parametrized tensor is recomputed on "
+                "every access, so the merge would be silently lost. Remove the parametrizations first, e.g. with "
+                "`torch.nn.utils.parametrize.remove_parametrizations(module, tensor_name, leave_parametrized=True)`."
+            )
+
     def _unload_and_optionally_merge(
         self,
         merge: bool = True,
@@ -738,7 +773,7 @@ class BaseTuner(nn.Module, ABC):
         adapter_names: Optional[list[str]] = None,
     ) -> None:
         if merge:
-            self._check_merge_allowed()
+            self._check_merge_allowed(adapter_names=adapter_names)
             if adapter_names:
                 # Reject ambiguous saved-module selections before merging or unloading any layers.
                 for module in self.model.modules():
@@ -1426,7 +1461,7 @@ class BaseTuner(nn.Module, ABC):
         #   safe_merge, adapter_names
         # This is not so nice but this method here started with only adapter_names, thus putting safe_merge first would
         # be a backwards incompatible change.
-        self._check_merge_allowed()
+        self._check_merge_allowed(adapter_names=adapter_names)
         for module in self.model.modules():
             if isinstance(module, BaseTunerLayer):
                 with onload_layer(module):
@@ -1464,8 +1499,6 @@ class BaseTuner(nn.Module, ABC):
         Args:
             model (`nn.Module`):
                 Model to get the config from.
-            default (`dict|None`, *optional*)::
-                What to return if model does not have a config attribute.
         """
         model_config = getattr(model, "config", DUMMY_MODEL_CONFIG)
         if hasattr(model_config, "to_dict"):
@@ -1934,9 +1967,7 @@ class BaseTunerLayer(ABC):
     r"""
     A tuner layer mixin that provides the common methods and attributes for all tuners.
 
-    Args:
-        is_pluggable (`bool`, *optional*):
-            Whether the adapter layer can be plugged to any pytorch module
+    Attributes:
         active_adapters (Union[List[`str`], `str`], *optional*):
             The name of the active adapter.
     """
@@ -2054,6 +2085,19 @@ class BaseTunerLayer(ABC):
 
     def unmerge(self) -> None:
         raise NotImplementedError
+
+    def get_merge_targets(self, adapter_names: list[str]) -> list[str]:
+        """
+        Return the names of the base layer parameters that merging the given adapters writes into.
+
+        Args:
+            adapter_names (`list[str]`):
+                The names of the adapters to merge.
+
+        Returns:
+            `list[str]`: The names of the base layer parameters, e.g. `["weight"]`.
+        """
+        return ["weight"]
 
     @property
     def merged(self) -> bool:
@@ -2493,6 +2537,36 @@ class _ExcludedModule:
         return False
 
 
+def _match_layer_index(key: str, layers_pattern: Optional[Union[list[str], str]]) -> re.Match[str] | None:
+    """Match the layer index in a module name, i.e. its first numbered segment.
+
+    Args:
+        key (`str`):
+            The module name, e.g. `"model.layers.3.mlp.down_proj"`.
+        layers_pattern (`Optional[Union[List[str], str]]`):
+            The name(s) of the `nn.ModuleList` that holds the layers. If empty, any name is accepted.
+
+    Returns:
+        `re.Match[str]` | `None`:
+            A match whose group `idx` is the layer index and which ends with the dot after it (`"model.layers.3."` in
+            the example), or `None` if no layer index was found.
+    """
+    # TODO: It's still unclear how empty layers_pattern (None, [], or "") should behave
+    # For now, empty layers_pattern means any layer pattern is ok
+    if layers_pattern is None or len(layers_pattern) == 0:
+        # Lazy .*? matches the first numbered segment (the layer index), not the last one; a greedy .* would
+        # wrongly pick up nested indices such as the expert index in MoE models ("...layers.1.experts.0...").
+        return re.match(r".*?\.[^.]*\.(?P<idx>\d+)\.", key)
+
+    layers_pattern = [layers_pattern] if isinstance(layers_pattern, str) else layers_pattern
+    for pattern in layers_pattern:
+        # Again, ensure to match the first index, not the last
+        match = re.match(rf"(?:^|.*?\.){pattern}\.(?P<idx>\d+)\.", key)
+        if match is not None:
+            return match
+    return None
+
+
 def check_target_module_exists(config, key: str) -> bool | re.Match[str] | None:
     """A helper method to check if the passed module's key name matches any of the target modules in the adapter_config.
 
@@ -2542,20 +2616,7 @@ def check_target_module_exists(config, key: str) -> bool | re.Match[str] | None:
         )
         if is_using_layer_indexes and target_module_found:
             layer_index = None
-            # TODO: It's still unclear how empty layers_pattern (None, [], or "") should behave
-            # For now, empty layers_pattern means any layer pattern is ok
-            if layers_pattern is None or len(layers_pattern) == 0:
-                # Lazy .*? matches the first numbered segment (the layer index), not the last one; a greedy .* would
-                # wrongly pick up nested indices such as the expert index in MoE models ("...layers.1.experts.0...").
-                match = re.match(r".*?\.[^.]*\.(?P<idx>\d+)\.", key)
-            else:
-                layers_pattern = [layers_pattern] if isinstance(layers_pattern, str) else layers_pattern
-                for pattern in layers_pattern:
-                    # Again, ensure to match the first index, not the last
-                    match = re.match(rf"(?:^|.*?\.){pattern}\.(?P<idx>\d+)\.", key)
-                    if match is not None:
-                        break
-
+            match = _match_layer_index(key, layers_pattern)
             if match:
                 layer_index = match.groupdict().get("idx")
 
@@ -2927,6 +2988,9 @@ def cast_adapter_dtype(model: nn.Module, adapter_name: str, autocast_adapter_dty
                             param_name,
                             nn.Parameter(param.data.to(torch.float32), requires_grad=param.requires_grad),
                         )
+
+        if hasattr(module, "_sync_fsdp_lora_weights"):
+            module._sync_fsdp_lora_weights(adapter_name)
 
 
 def set_requires_grad(model, adapter_names: str | Sequence[str], requires_grad: bool = True) -> None:

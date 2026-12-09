@@ -434,6 +434,63 @@ class LoraLayer(BaseTunerLayer):
             if self.lora_B[adapter_name].bias is not None:
                 dist.broadcast(self.lora_B[adapter_name].bias.data, src=src, group=pg)
 
+    def _sync_fsdp_lora_weights(self, adapter_name):
+        """
+        Synchronize LoRA parameters added after FSDP2 sharded the base model.
+
+        1. Broadcast each parameter's local value from rank 0 of each replica group so that independently initialized
+           replicas start with the same weights.
+        2. Register a hook on each parameter to average its accumulated gradient across replicas during backward.
+           Inside `no_sync_adapter_gradients()`, the hook skips this reduction so gradients accumulate locally.
+        """
+        groups = getattr(self, "_lora_fsdp_replica_groups", ())
+        if not groups:
+            return
+
+        from torch.distributed.tensor import DTensor
+
+        def local(tensor):
+            return tensor.to_local() if isinstance(tensor, DTensor) else tensor
+
+        sync_state = self._adapter_gradient_sync
+
+        def average_gradient(param):
+            if not sync_state.enabled:
+                return
+            grad = local(param.grad)
+            for group in groups:
+                dist.all_reduce(grad, op=dist.ReduceOp.AVG, group=group)
+
+        # These factors were added after fully_shard. A TP-sharded factor still
+        # has a replica of its local shard on each FSDP data rank.
+        for name in self.adapter_layer_names:
+            adapters = getattr(self, name)
+            if adapter_name not in adapters:
+                continue
+
+            factor = adapters[adapter_name]
+            parameters = factor.parameters() if isinstance(factor, nn.Module) else (factor,)
+            for param in parameters:
+                if (
+                    param.is_meta
+                    or not (param.is_floating_point() or param.is_complex())
+                    or getattr(param, "_peft_fsdp_replicated", False)
+                ):
+                    continue
+
+                with torch.no_grad():
+                    weight = local(param.detach())
+                    for group in groups:
+                        dist.broadcast(weight, src=dist.get_global_rank(group, 0), group=group)
+
+                # `register_post_accumulate_grad_hook` operates on tensors that require gradients
+                # so we temporarily set requires_grad to True to register the hook.
+                requires_grad = param.requires_grad
+                param.requires_grad_(True)
+                param.register_post_accumulate_grad_hook(average_gradient)
+                param.requires_grad_(requires_grad)
+                param._peft_fsdp_replicated = True
+
     def olora_init(self, adapter_name):
         base_layer = self.get_base_layer()
         orig_weight = base_layer.weight
@@ -924,6 +981,13 @@ class LoraLayer(BaseTunerLayer):
                     self.scaling[active_adapter] = self.lora_alpha[active_adapter] / self.r[active_adapter]
             else:
                 self.scaling[active_adapter] = self.scaling[active_adapter] / scale
+
+    def get_merge_targets(self, adapter_names: list[str]) -> list[str]:
+        # with lora_bias, the bias of lora_B is merged into the bias of the base layer
+        has_bias = getattr(self.get_base_layer(), "bias", None) is not None
+        if has_bias and any(self.lora_bias.get(adapter_name, False) for adapter_name in adapter_names):
+            return ["weight", "bias"]
+        return ["weight"]
 
     def _check_forward_args(self, x, *args, **kwargs):
         """Check if the arguments are compatible with the configs and state of the model"""
@@ -2168,6 +2232,10 @@ class MultiheadAttention(nn.Module, LoraLayer):
         # Note: LoRA is applied to both in_proj and out_proj. There is currently no way to only specify one of them.
         self.base_layer.out_proj.update_layer(*args, config=config, **kwargs)
 
+    def get_merge_targets(self, adapter_names: list[str]) -> list[str]:
+        # out_proj is a LoRA layer of its own, which checks its own merge targets
+        return ["in_proj_weight"]
+
     def merge(self, safe_merge: bool = False, adapter_names: Optional[list[str]] = None) -> None:
         """
         Merge the active adapter weights into the base weights
@@ -2434,7 +2502,11 @@ class MultiheadAttention(nn.Module, LoraLayer):
         return "lora." + rep
 
 
-class _LoraParameterProxy(nn.Module):
+class _LoraProxyBase(nn.Module):
+    """Base class for LoRA parametrization proxies used by `ParamWrapper`."""
+
+
+class _LoraParameterProxy(_LoraProxyBase):
     """This proxies an `nn.Parameter` that is targeted with LoRA.
     Intended to be used in conjunction with `nn.utils.parametrize`, see `ParamWrapper`.
     """
@@ -2468,7 +2540,7 @@ class _LoraParameterProxy(nn.Module):
         return W + self.delta_weight
 
 
-class _LoraFactorsProxy(nn.Module):
+class _LoraFactorsProxy(_LoraProxyBase):
     """This proxies an `nn.Parameter` that is targeted with a single LoRA adapter, keeping the low-rank factors.
 
     Folding `W + scaling * lhs @ rhs` into one `baddbmm` avoids materialising a delta the size of the full parameter
@@ -2795,12 +2867,11 @@ class ParamWrapper(nn.Module, LoraLayer):
 
         # If there are multiple parametrizations for the same parameter_name, we only want to remove the LoRA proxy.
         # Unfortunately, PyTorch does not support this directly, so we need to take care of it manually. To achieve
-        # this, we check the ParameterList from the back until we find the _LoraParameterProxy instance and then remove
-        # it.
+        # this, we check the ParameterList from the back until we find the LoRA proxy instance and then remove it.
         reversed_indices = reversed(range(len(param_list)))
         for i in reversed_indices:
             module = param_list[i]
-            if isinstance(module, _LoraParameterProxy):
+            if isinstance(module, _LoraProxyBase):
                 del param_list[i]
                 break
         else:  # no break encountered
@@ -2809,6 +2880,9 @@ class ParamWrapper(nn.Module, LoraLayer):
                 f"Could not find any LoRA parametrization on {self}, please open an issue on "
                 "https://github.com/huggingface/peft/issues and report this warning."
             )
+
+    def get_merge_targets(self, adapter_names: list[str]) -> list[str]:
+        return [self.parameter_name]
 
     def merge(self, safe_merge: bool = False, adapter_names: Optional[list[str]] = None) -> None:
         # same as lora.Linear.merge but not hard-coding base_layer.weight and without special cases like variants removed
