@@ -33,6 +33,7 @@ from scipy import stats
 from torch import nn
 from transformers import (
     AutoModelForCausalLM,
+    AutoModelForSeq2SeqLM,
     DistilBertConfig,
     DistilBertForSequenceClassification,
     LlamaConfig,
@@ -41,6 +42,7 @@ from transformers import (
 from transformers.pytorch_utils import Conv1D
 
 from peft import (
+    ActivationSteeringConfig,
     AdaLoraConfig,
     AdamssConfig,
     BeftConfig,
@@ -887,6 +889,37 @@ class TestLoraInitialization:
         assert torch.allclose(
             model.linear.weight, model_converted.base_model.model.linear.base_layer.weight, atol=tol, rtol=tol
         )
+
+    @pytest.mark.parametrize("init_lora_weights", ["pissa", "olora"])
+    @pytest.mark.parametrize(
+        "extra_config", [{"modules_to_save": ["embed"]}, {"trainable_token_indices": {"embed": [1, 2]}}]
+    )
+    def test_lora_init_conversion_keeps_non_lora_weights(self, init_lora_weights, extra_config, data, tmp_path):
+        # Converting PiSSA/OLoRA to LoRA used to drop all weights that are not lora_A/lora_B, e.g. a trained
+        # modules_to_save classifier, so that the converted checkpoint could not be loaded. See #4184.
+        model = self.get_model()
+
+        config = LoraConfig(init_lora_weights=init_lora_weights, target_modules=["linear"], r=8, **extra_config)
+        peft_model = get_peft_model(deepcopy(model), config)
+        peft_model.save_pretrained(tmp_path / "init-model")
+
+        # modify the weights, or else the adapter performs an identity transformation
+        peft_model.base_model.linear.lora_B["default"].weight.data *= 2.0
+        if "modules_to_save" in extra_config:
+            peft_model.base_model.model.embed.modules_to_save["default"].weight.data *= 2.0
+        else:
+            peft_model.base_model.model.embed.token_adapter.trainable_tokens_delta["default"].data *= 2.0
+        output_trained = peft_model(data)
+
+        peft_model.save_pretrained(
+            tmp_path / "converted-model", path_initial_model_for_weight_conversion=tmp_path / "init-model"
+        )
+        model_converted = PeftModel.from_pretrained(deepcopy(model), tmp_path / "converted-model")
+        output_converted = model_converted(data)
+
+        tol = MUTATED_BASE_TOL
+        for output_expected, output in zip(output_trained, output_converted):
+            assert torch.allclose(output_expected, output, atol=tol, rtol=tol)
 
     def test_lora_pissa_conversion_same_output_after_loading_with_alpha_pattern(self, data, tmp_path):
         # same as above, but using alpha_pattern
@@ -3652,6 +3685,18 @@ class TestHraInitialization:
             output_merged = model(x)
 
         assert torch.allclose(output, output_merged, atol=1e-5, rtol=1e-5)
+
+
+class TestOftInitialization:
+    """Test class to check the initialization of OFT adapters."""
+
+    def test_error_raised_for_conv2d_groups_greater_than_one(self):
+        # OFT's rotation acts on in_channels * kernel_height * kernel_width inputs, which does not match the weight of a
+        # grouped conv (in_channels // groups), so constructing the adapter must fail immediately and clearly.
+        base_model = nn.Sequential(nn.Conv2d(4, 8, kernel_size=3, groups=2))
+        config = OFTConfig(target_modules=["0"], r=0, oft_block_size=2)
+        with pytest.raises(NotImplementedError, match="OFT does not support Conv2d layers with groups > 1"):
+            get_peft_model(base_model, config)
 
 
 class TestPacaInitialization:
@@ -8049,3 +8094,74 @@ class TestAdapterNameCollisionFiltering:
             module_name = key.rpartition(".")[0]
             weight = model.get_submodule(module_name)["lora_A"].weight
             assert torch.equal(lora_a_state_dict[key], weight)
+
+
+class TestActivationSteeringInitialization:
+    @pytest.fixture
+    def model(self):
+        block = nn.Sequential()
+        block.add_module("down_proj", nn.Linear(3, 2, bias=False))
+        model = nn.Sequential()
+        model.add_module("block", block)
+        return model
+
+    def get_config(self, **kwargs):
+        spec = {"indices": [0], "init_val": -1.0}
+        spec.update(kwargs)
+        return ActivationSteeringConfig(steering_pattern={"block.down_proj": spec})
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"indices": []},
+            {"indices": [0, 0]},
+            {"indices": [-1]},
+            {"init_val": float("nan")},
+            {"indices": [0, 1], "init_val": [1.0]},
+            {"dose": 1.0},
+        ],
+    )
+    def test_invalid_steering_configuration_raises(self, kwargs):
+        with pytest.raises(ValueError):
+            self.get_config(**kwargs)
+
+    def test_missing_targets_raise(self):
+        with pytest.raises(ValueError, match="Specify `target_modules`"):
+            ActivationSteeringConfig()
+
+    def test_invalid_dose_unit_raises(self):
+        with pytest.raises(ValueError, match="dose_unit"):
+            ActivationSteeringConfig(target_modules=["down_proj"], dose_unit="residual")
+
+    def test_steering_pattern_is_the_only_target(self, model):
+        config = self.get_config()
+        assert config.target_modules is None
+        model = get_peft_model(model, config)
+        assert model.base_model.targeted_module_names == ["block.down_proj"]
+        # target_modules stays unset, so the saved config has the steering pattern as its only targets.
+        assert model.peft_config["default"].target_modules is None
+
+    @pytest.mark.parametrize(
+        "kwargs", [{"target_modules": ["down_proj"]}, {"layers_to_transform": [0]}, {"exclude_modules": ["up_proj"]}]
+    )
+    def test_target_filters_with_steering_pattern_raise(self, kwargs):
+        pattern = {"block.down_proj": {"indices": [0], "init_val": 1.0}}
+        with pytest.raises(ValueError, match="cannot be combined with `steering_pattern`"):
+            ActivationSteeringConfig(steering_pattern=pattern, **kwargs)
+
+    @pytest.mark.parametrize(
+        "target,indices",
+        [("missing.down_proj", [0]), ("block.missing", [0]), ("block.down_proj", [3])],
+    )
+    def test_unknown_target_or_neuron_raises(self, model, target, indices):
+        config = ActivationSteeringConfig(steering_pattern={target: {"indices": indices, "init_val": 1.0}})
+        with pytest.raises(ValueError):
+            get_peft_model(model, config)
+
+    def test_encoder_decoder_model_raises(self):
+        model_id = "peft-internal-testing/tiny-random-BartForConditionalGeneration"
+        with hub_online_once(model_id):
+            model = AutoModelForSeq2SeqLM.from_pretrained(model_id)
+        config = ActivationSteeringConfig(target_modules=["fc2"])
+        with pytest.raises(ValueError, match="encoder-decoder"):
+            get_peft_model(model, config)
