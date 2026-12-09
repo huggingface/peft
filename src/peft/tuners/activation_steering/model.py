@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from typing import Optional
+
 from torch import Tensor, nn
 from transformers.pytorch_utils import Conv1D
 
@@ -143,7 +145,7 @@ class ActivationSteeringModel(BaseTuner):
             if isinstance(module, ActivationSteeringLayer):
                 module.set_scale(adapter_name, scale)
 
-    def _check_merge_allowed(self):
+    def _check_merge_allowed(self, adapter_names: Optional[list[str]] = None) -> None:
         raise ValueError("Activation steering does not support merging.")
 
     def _unload_and_optionally_merge(self, merge=True, **kwargs):
