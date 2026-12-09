@@ -58,7 +58,6 @@ from transformers import AutoModelForCausalLM, AutoModelForSeq2SeqLM, AutoTokeni
 
 import peft.tuners.lora.bnb
 from peft import LoftQConfig, LoraConfig, PeftModel, TaskType, get_peft_model
-from peft.utils import infer_device
 
 
 torch.backends.cudnn.deterministic = True
@@ -160,7 +159,7 @@ parser.add_argument(
     help="What model to test.",
 )
 parser.add_argument("--rank", type=int, default=64)
-parser.add_argument("--device", type=str, default=infer_device())
+parser.add_argument("--device", type=str, default="cuda")
 parser.add_argument(
     "--int8-threshold", type=float, default=0.0, help="To demonstrate that int8 threshold > 0 doesn't work"
 )
