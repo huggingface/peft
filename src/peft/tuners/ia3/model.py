@@ -294,12 +294,26 @@ class IA3Model(BaseTuner):
             adapters=adapters,
         )
 
+        modules_to_save = [name for adapter in adapters for name in self.peft_config[adapter].modules_to_save or []]
         self.peft_config[adapter_name] = replace(
             self.peft_config[adapters[0]],
             target_modules=new_target_modules,
             feedforward_modules=new_feedforward_modules,
+            modules_to_save=list(dict.fromkeys(modules_to_save)) or None,
         )
         self.inject_adapter(self.model, adapter_name)
+
+        # Give the new adapter the trained modules_to_save of the source adapter that has them
+        for module in self.model.modules():
+            if isinstance(module, ModulesToSaveWrapper):
+                source = next((adapter for adapter in adapters if adapter in module._adapters), None)
+                if source is not None:
+                    # the load map is empty if the new adapter has no copy in this wrapper
+                    load_map = module.adapter_state_dict_load_map(adapter_name)
+                    state_dict = module.adapter_state_dict(source, module.state_dict())
+                    module.load_state_dict(
+                        {load_map[k]: v for k, v in state_dict.items() if k in load_map}, strict=False
+                    )
 
         # Do we really need that?
         _freeze_adapter(self.model, adapter_name)

@@ -782,6 +782,19 @@ class LoraModel(BaseTuner):
                 f"{len(problematic_wrappers)} such instance(s)."
             )
 
+        trainable_token_configs = [
+            self.peft_config[adapter].trainable_token_indices
+            for adapter in adapters
+            if self.peft_config[adapter].trainable_token_indices is not None
+        ]
+        if len(trainable_token_configs) > 1:
+            # Note that this is overly conservative, technically it is possible to have trainable token layers that
+            # target different layers and it is also technically possible to have trainable token layers that target
+            # the same layer but different indices but this is simply not yet implemented.
+            raise ValueError(
+                "Cannot add weighted adapters when more than one source adapter has trainable_token_indices"
+            )
+
         # if there is only one adapter, we can only use linear merging
         combination_type = "linear" if len(adapters) == 1 else combination_type
 
@@ -926,6 +939,12 @@ class LoraModel(BaseTuner):
                 f"svd_lowrank_q ({svd_lowrank_q}) must be at least the rank of the merged adapter ({new_rank})."
             )
 
+        trainable_token_configs = [
+            self.peft_config[adapter].trainable_token_indices
+            for adapter in adapters
+            if self.peft_config[adapter].trainable_token_indices is not None
+        ]
+        modules_to_save = [name for adapter in adapters for name in self.peft_config[adapter].modules_to_save or []]
         # The scaling of each source adapter is already folded into the combined lora_A/lora_B weights below, so the
         # new adapter must have a scaling of exactly 1. With lora_alpha == r this only holds when use_rslora=False
         # (otherwise scaling would be r / sqrt(r) = sqrt(r)), so don't inherit use_rslora from adapters[0].
@@ -936,10 +955,24 @@ class LoraModel(BaseTuner):
             use_rslora=False,
             lora_bias=any(self.peft_config[adapter].lora_bias for adapter in adapters),
             target_modules=new_target_modules,
+            modules_to_save=list(dict.fromkeys(modules_to_save)) or None,
+            trainable_token_indices=trainable_token_configs[0] if trainable_token_configs else None,
             alpha_pattern={},
             rank_pattern={},
         )
         self.inject_adapter(self.model, adapter_name)
+
+        # Give the new adapter the trained modules_to_save / trainable tokens of the source adapter that has them
+        for module in self.model.modules():
+            if isinstance(module, AuxiliaryTrainingWrapper):
+                source = next((adapter for adapter in adapters if adapter in module._adapters), None)
+                if source is not None:
+                    # the load map is empty if the new adapter has no copy in this wrapper
+                    load_map = module.adapter_state_dict_load_map(adapter_name)
+                    state_dict = module.adapter_state_dict(source, module.state_dict())
+                    module.load_state_dict(
+                        {load_map[k]: v for k, v in state_dict.items() if k in load_map}, strict=False
+                    )
 
         # Do we really need that?
         _freeze_adapter(self.model, adapter_name)
