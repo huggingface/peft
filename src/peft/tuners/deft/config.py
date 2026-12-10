@@ -196,6 +196,10 @@ class DeftConfig(PeftConfig):
                 f"Unknown decomposition_method '{self.decomposition_method}', must be one of {sorted(valid_methods)}."
             )
 
+        valid_bias_values = ["none", "all", "deft_only"]
+        if self.bias not in valid_bias_values:
+            raise ValueError(f"Argument bias must be one of {valid_bias_values}, got {self.bias!r} instead.")
+
         # if target_modules is a regex expression, then layers_pattern should be None
         if isinstance(self.target_modules, str) and self.layers_pattern is not None:
             raise ValueError("`layers_pattern` cannot be used when `target_modules` is a str.")
@@ -203,3 +207,9 @@ class DeftConfig(PeftConfig):
         # check for layers_to_transform and layers_pattern
         if self.layers_pattern and self.layers_to_transform is None:
             raise ValueError("When `layers_pattern` is specified, `layers_to_transform` must also be specified. ")
+
+        if self.para:
+            if self.deft_dropout > 0.0:
+                raise ValueError("When using PaRa, dropout has no effect.")
+            if self.alpha is not None:
+                raise ValueError("When using PaRa, alpha has no effect.")
