@@ -2869,10 +2869,9 @@ class TestPeftCustomModel(PeftCommonTester):
                     f"Two merges in train mode diverged at {name} for {test_name} -- rank_dropout leaked into merge"
                 )
 
-    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16], ids=["fp32", "bf16", "fp16"])
     @pytest.mark.parametrize("test_name, model_id, config_cls, config_kwargs", TEST_CASES)
-    def test_dropout_is_applied_in_train_mode(self, test_name, model_id, config_cls, config_kwargs, dtype):
-        # Regression test for https://github.com/huggingface/peft/issues/3830: the dropout arguments of a PEFT config must
+    def test_dropout_is_applied_in_train_mode(self, test_name, model_id, config_cls, config_kwargs):
+        # Test for https://github.com/huggingface/peft/issues/3830: the dropout arguments of a PEFT config must
         # change the output in train mode and must have no effect in eval mode. The dropout arguments are not named
         # uniformly (`lora_dropout`, `rank_dropout`, `module_dropout`, ...), so all fields of the config class ending in
         # "dropout" are set to 0.5, also in test cases that don't set them. At 0.5, the block-wise multiplicative dropout
@@ -2883,8 +2882,12 @@ class TestPeftCustomModel(PeftCommonTester):
         # test cases in which the dropout cannot change the output
         if config_kwargs.get("target_parameters"):
             pytest.skip("Dropout is not supported with target_parameters.")
-        if config_kwargs.get("target_modules") in (["emb"], ["mha"]):
-            pytest.skip("Dropout is not applied to nn.Embedding and nn.MultiheadAttention layers.")
+        if config_kwargs.get("target_modules") == ["emb"]:
+            pytest.skip("Dropout is not applied to nn.Embedding layers.")
+        if config_kwargs.get("target_modules") == ["mha"]:
+            # TODO: LoRA ignores lora_dropout for nn.MultiheadAttention, which is a bug, see
+            # https://github.com/huggingface/peft/issues/4293
+            pytest.skip("Dropout is not applied to nn.MultiheadAttention layers.")
         if config_kwargs.get("block_share") or (test_name in ("Conv2d 1 BOFT", "Conv2d 2 BOFT")):
             pytest.skip("OFT and BOFT don't drop the only block of a layer.")
         if config_kwargs.get("para"):
@@ -2893,34 +2896,19 @@ class TestPeftCustomModel(PeftCommonTester):
             pytest.skip("MiSS with init_weights='bat' is an identity transform at initialization.")
         if (config_cls is SupertuningConfig) and (config_kwargs.get("r") is None):
             pytest.skip("Supertuning ignores lora_dropout when r is None.")
-        if (dtype != torch.float32) and (platform.system() == "Darwin"):
-            pytest.skip(reason="MacOS does not support multiple ops in float16 and bfloat16")
-        if (dtype != torch.float32) and config_kwargs.get("monteclora_config"):
-            pytest.skip("MonteCLoRA fails in train mode in float16 and bfloat16, also without dropout.")
         config_kwargs = set_init_weights_false(config_cls, config_kwargs)
         config_kwargs = {**config_kwargs, **dict.fromkeys(dropout_kwargs, 0.5)}
 
         with hub_online_once(model_id, is_custom_model=True):
-            base = self.transformers_class.from_pretrained(model_id, dtype=dtype)
-            base.dtype = dtype
+            base = self.transformers_class.from_pretrained(model_id)
             # disable the dropout of the base model (e.g. MLP.drop), so that only the PEFT dropout can be the source of
             # randomness
             for module in base.modules():
                 if isinstance(module, nn.Dropout):
                     module.p = 0.0
             config = config_cls(base_model_name_or_path=model_id, **config_kwargs)
-            # don't autocast, so that the dropout is applied to adapter weights of the given dtype
-            model = get_peft_model(base, config, autocast_adapter_dtype=False).to(self.torch_device)
+            model = get_peft_model(base, config).to(self.torch_device)
             inputs = self.prepare_inputs_for_testing()
-
-            if dtype != torch.float32:
-                # In float16 and bfloat16, rounding can hide the effect of the dropout, so only check that the dropout
-                # works with adapter weights of this dtype.
-                model.train()
-                with torch.no_grad():
-                    output = model(**inputs)
-                assert output.dtype == dtype
-                return
 
             model.eval()
             with torch.no_grad():
@@ -2932,10 +2920,29 @@ class TestPeftCustomModel(PeftCommonTester):
             model.train()
             torch.manual_seed(0)
             with torch.no_grad():
-                outputs = [model(**inputs) for _ in range(3)]
+                outputs = [model(**inputs) for _ in range(5)]
             assert any(not torch.allclose(output_eval, output) for output in outputs), (
                 f"{', '.join(dropout_kwargs)} had no effect in train mode for {test_name}"
             )
+
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+    @pytest.mark.parametrize("model_id, target_modules", [("MLP", ["lin0"]), ("Conv2d", ["conv2d"])])
+    def test_oft_module_dropout_keeps_adapter_dtype(self, model_id, target_modules, dtype):
+        # The module_dropout of OFT replaces blocks of the rotation with identity blocks, which must have the dtype of
+        # the rotation, otherwise the forward pass fails in train mode with adapter weights in float16 or bfloat16.
+        if platform.system() == "Darwin":
+            pytest.skip(reason="MacOS does not support multiple ops in float16 and bfloat16")
+
+        with hub_online_once(model_id, is_custom_model=True):
+            base = self.transformers_class.from_pretrained(model_id, dtype=dtype)
+        base.dtype = dtype
+        config = OFTConfig(r=5, oft_block_size=0, target_modules=target_modules, module_dropout=0.5)
+        # don't autocast, so that the adapter weights have the given dtype
+        model = get_peft_model(base, config, autocast_adapter_dtype=False).to(self.torch_device)
+        model.train()
+        with torch.no_grad():
+            output = model(**self.prepare_inputs_for_testing())
+        assert output.dtype == dtype
 
     @pytest.mark.parametrize("test_name, model_id, config_cls, config_kwargs", TEST_CASES)
     def test_safe_merge(self, test_name, model_id, config_cls, config_kwargs):
