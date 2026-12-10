@@ -61,7 +61,7 @@ If the change adds a new field to the method's config class, remember that check
 
 ### Run a PEFT benchmark and ensure that the results are reasonably similar
 
-This is to ensure that over a longer training run, changes that affect the output don't accumulate and lead to different results. The recommended benchmark to run is the [MetaMathQA benchmark](https://github.com/huggingface/peft/tree/main/method_comparison/MetaMathQA) (note that this requires a CUDA or XPU accelerator). Run the benchmark twice on the same machine, once on the `main` branch and once on your branch, and compare the two runs. The published results (found [in the results directory](https://github.com/huggingface/peft/tree/main/method_comparison/MetaMathQA/results) and browsable in the [method comparison app](https://huggingface.co/spaces/peft-internal-testing/PEFT-method-comparison)) can serve as an additional sanity check, but since they were created on different hardware and with different library versions, larger deviations are expected there. Notably, it is expected that the `train_loss` stays within close proximity of the run on `main`, say, within 1e-4 tolerance.
+This is to ensure that over a longer training run, changes that affect the output don't accumulate and lead to different results. The recommended benchmark to run is the [MetaMathQA benchmark](https://github.com/huggingface/peft/tree/main/method_comparison/MetaMathQA) (note that this requires a CUDA, XPU, or other accelerator). Run the benchmark twice on the same machine, once on the `main` branch and once on your branch, and compare the two runs. The published results (found [in the results directory](https://github.com/huggingface/peft/tree/main/method_comparison/MetaMathQA/results) and browsable in the [method comparison app](https://huggingface.co/spaces/peft-internal-testing/PEFT-method-comparison)) can serve as an additional sanity check, but since they were created on different hardware and with different library versions, larger deviations are expected there. Notably, it is expected that the `train_loss` stays within close proximity of the run on `main`, say, within 1e-4 tolerance.
 
 Some metrics like test accuracy have a higher variance, say +/- 1 percentage point. Variations here are expected, but if they are larger than that, take note.
 
@@ -91,7 +91,7 @@ MODEL_ID = ...  # typically a transformers or diffusers model
 SEED = 0
 ATOL = 1e-4
 DTYPES = [torch.float32, torch.float16, torch.bfloat16]
-DEVICES = ["cpu", infer_device()]  # from peft.utils import infer_device
+DEVICES = ["cpu", "cuda:0"]  # CUDA is mandatory; other accelerators (e.g. "xpu:0") can be added as well
 TEST_CASES = {
     "default parameters": MyPeftConfig(),
     "with foobar turned on": MyPeftConfig(foobar=True),
