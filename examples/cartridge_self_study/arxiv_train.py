@@ -43,10 +43,12 @@ def main():
 
     if args.device == "mps" and not (hasattr(torch.backends, "mps") and torch.backends.mps.is_available()):
         raise ValueError("Requested device 'mps' but MPS is not available.")
+    if args.device == "xpu" and not torch.xpu.is_available():
+        raise ValueError("Requested device 'xpu' but XPU is not available.")
     if args.device == "cuda" and not torch.cuda.is_available():
         raise ValueError("Requested device 'cuda' but CUDA is not available.")
 
-    model_dtype = torch.float16 if args.device in {"cuda", "mps"} else None
+    model_dtype = torch.float16 if args.device in {"cuda", "mps", "xpu"} else None
     device_map = args.device if args.device != "cpu" else None
 
     tokenizer = AutoTokenizer.from_pretrained(args.model)

@@ -47,6 +47,7 @@ from transformers import (
 
 from peft import AdamssConfig, get_peft_model
 from peft.tuners.adamss.asa_callback import AdamssAsaCallback
+from peft.utils import infer_device
 
 
 # Hyperparameters from Table 18 in the paper
@@ -413,13 +414,15 @@ def main():
         callbacks=callbacks,
     )
 
-    # GPU memory monitoring
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
-        torch.cuda.reset_peak_memory_stats()
-        print("\n[GPU Memory - Before Training]")
-        print(f"Allocated: {torch.cuda.memory_allocated() / 1024**3:.2f} GB")
-        print(f"Reserved: {torch.cuda.memory_reserved() / 1024**3:.2f} GB")
+    # Accelerator memory monitoring
+    device_type = infer_device()
+    device_module = getattr(torch, device_type, torch.cuda)
+    if device_type != "cpu":
+        device_module.empty_cache()
+        device_module.reset_peak_memory_stats()
+        print("\n[Accelerator Memory - Before Training]")
+        print(f"Allocated: {device_module.memory_allocated() / 1024**3:.2f} GB")
+        print(f"Reserved: {device_module.memory_reserved() / 1024**3:.2f} GB")
 
     # Train
     print("\n" + "=" * 80)
@@ -428,11 +431,11 @@ def main():
 
     train_result = trainer.train()
 
-    # GPU memory stats
-    if torch.cuda.is_available():
-        print("\n[GPU Memory - Peak During Training]")
-        print(f"Peak Allocated: {torch.cuda.max_memory_allocated() / 1024**3:.2f} GB")
-        print(f"Peak Reserved: {torch.cuda.max_memory_reserved() / 1024**3:.2f} GB")
+    # Accelerator memory stats
+    if device_type != "cpu":
+        print("\n[Accelerator Memory - Peak During Training]")
+        print(f"Peak Allocated: {device_module.max_memory_allocated() / 1024**3:.2f} GB")
+        print(f"Peak Reserved: {device_module.max_memory_reserved() / 1024**3:.2f} GB")
 
     # Print best metric
     if trainer.state.best_metric is not None:

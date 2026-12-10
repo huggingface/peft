@@ -14,6 +14,7 @@ from transformers import (
 
 from peft import LoraConfig, TaskType, get_peft_model, prepare_model_for_kbit_training
 from peft.helpers import find_kappa_target_modules
+from peft.utils import infer_device
 
 
 # ==========================================
@@ -139,7 +140,9 @@ def run_experiment(method_name):
 
     del model
     gc.collect()
-    torch.cuda.empty_cache()
+    device_type = infer_device()
+    if device_type != "cpu":
+        getattr(torch, device_type).empty_cache()
     return t_ppl_test, t_ppl_train, f_ppl
 
 
