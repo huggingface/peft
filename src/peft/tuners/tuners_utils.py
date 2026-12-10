@@ -2200,9 +2200,11 @@ class BaseTunerLayer(ABC):
     def _all_available_adapter_names(self) -> list[str]:
         """Return a sorted list of all available adapter names"""
         adapter_names = set()
-        # Shared dictionaries in `other_param_names`, such as VeRA's projections, can have contain keys for other
-        # layers' adapters, so only search through `adapter_layer_names`.
+        # Shared dictionaries in `other_param_names`, such as VeRA's projections, can contain keys for another layers'
+        # adapters, so only search through `adapter_layer_names`.
         for name in self.adapter_layer_names:
+            # we check each possible attribute and if it's a dict or ModuleDict, we assume that the keys are the adapter
+            # names
             attr = getattr(self, name)
             if hasattr(attr, "keys"):
                 adapter_names.update(attr.keys())
@@ -2877,11 +2879,11 @@ def delete_adapter(
             The class of the adapter layer. Defaults to `BaseTunerLayer`.
 
     Returns:
-        new_adapter (list[str] | None):
+        new_adapters (list[str] | None):
             The name of remaining adapter(s) after deletion, or `None` if there are no active adapters left. Use this
             to set the new active adapter of the model if necessary.
     """
-    new_adapter = None
+    new_adapters: list[str] | None = None
     layers_switching_adapters = []
 
     for key, target in model.named_modules():
@@ -2891,17 +2893,18 @@ def delete_adapter(
             if adapter_name in target.active_adapters:
                 layers_switching_adapters.append(target)
             target.delete_adapter(adapter_name)
-            if not new_adapter:
-                new_adapter = target.active_adapters[:]
+            if not new_adapters:
+                new_adapters = target.active_adapters[:]
 
-    # A layer can lose its last local adapter while other layers still have the replacement active adapter.
-    if new_adapter:
+    # A layer can lose its last local adapter while other layers still have the active adapters. We still need to call
+    # set_adapter on it or else we can end up in an inconsistent state between adapters.
+    if new_adapters:
         for layer in layers_switching_adapters:
-            if layer.active_adapters != new_adapter:
-                layer.set_adapter(new_adapter)
+            if layer.active_adapters != new_adapters:
+                layer.set_adapter(new_adapters)
 
-    _delete_auxiliary_adapter(model, adapter_name=adapter_name, new_active_adapters=new_adapter)
-    return new_adapter
+    _delete_auxiliary_adapter(model, adapter_name=adapter_name, new_active_adapters=new_adapters)
+    return new_adapters
 
 
 def cast_adapter_dtype(model: nn.Module, adapter_name: str, autocast_adapter_dtype: bool = True) -> None:
