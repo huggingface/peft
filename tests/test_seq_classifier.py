@@ -275,6 +275,15 @@ ALL_CONFIGS = [
         },
     ),
     (
+        PacaConfig,
+        {
+            "r": 2,
+            "task_type": "SEQ_CLS",
+            "target_modules": None,
+            "use_rapa": True,
+        },
+    ),
+    (
         ShiraConfig,
         {
             "r": 1,

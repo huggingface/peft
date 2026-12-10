@@ -206,6 +206,10 @@ TEST_CASES = [
         {"r": 8, "random_seed": 42},
     ),
     (
+        PacaConfig,
+        {"r": 8, "random_seed": 42, "use_rapa": True},
+    ),
+    (
         ShiraConfig,
         {"r": 8, "random_seed": 42},
     ),
