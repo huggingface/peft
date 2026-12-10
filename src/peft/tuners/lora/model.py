@@ -19,8 +19,8 @@ import os
 import re
 import warnings
 from contextlib import contextmanager
-from dataclasses import replace
-from functools import partial, reduce
+from dataclasses import dataclass, replace
+from functools import cached_property, partial, reduce
 from typing import Literal, Optional, Union
 
 import packaging.version
@@ -263,6 +263,11 @@ def _prepare_tied_lora_state_dict_for_load(
             lora_module.weight = nn.Parameter(weight.detach().clone(), requires_grad=weight.requires_grad)
 
 
+@dataclass
+class _AdapterGradientSync:
+    enabled: bool = True
+
+
 class LoraModel(BaseTuner):
     """
     Creates Low Rank Adapter (LoRA) model from a pretrained transformers model.
@@ -339,6 +344,27 @@ class LoraModel(BaseTuner):
     prefix: str = "lora_"
     tuner_layer_cls = LoraLayer
     target_module_mapping = TRANSFORMERS_MODELS_TO_LORA_TARGET_MODULES_MAPPING
+
+    @cached_property
+    def _adapter_gradient_sync(self):
+        return _AdapterGradientSync()
+
+    @contextmanager
+    def no_sync_adapter_gradients(self):
+        """
+        Accumulate LoRA gradients locally across microbatches when using FSDP2.
+
+        By default, each backward pass averages adapter gradients across replicas. To communicate once per optimizer
+        step, wrap all but the final backward pass in this context on every rank. Run the final backward outside the
+        context so it averages the accumulated gradients before gradient clipping or the optimizer step.
+        """
+        state = self._adapter_gradient_sync
+        previous = state.enabled
+        state.enabled = False
+        try:
+            yield
+        finally:
+            state.enabled = previous
 
     def _prepare_model(self, peft_config: LoraConfig, model: nn.Module):
         r"""
@@ -567,6 +593,30 @@ class LoraModel(BaseTuner):
                         device_mesh=device_mesh,
                         tp_size=self.model._tp_size,
                     )
+
+        groups = self._get_fsdp_replica_groups()
+        if groups:
+            lora_module._lora_fsdp_replica_groups = groups
+            lora_module._adapter_gradient_sync = self._adapter_gradient_sync
+            lora_module._sync_fsdp_lora_weights(adapter_name)
+
+    def _get_fsdp_replica_groups(self):
+        if not getattr(self.model, "is_distributed_loading_by_transformers", False):
+            return ()
+
+        config = self.model.config.distributed_config
+        # Expert weights can use a separate mesh.
+        if config.ep_size > 1:
+            return ()
+
+        # Transformers versions before 5.23 support FSDP but do not have an HSDP replica dimension.
+        if getattr(config, "dp_replicate_size", 1) > 1:
+            mesh = self.model._mesh_manager.get_mesh(("dp_replicate", "fsdp"))
+        elif config.fsdp_size > 1:
+            mesh = self.model._device_mesh["fsdp"]
+        else:
+            return ()
+        return tuple(group for group in mesh.get_all_groups() if group.size() > 1)
 
     def _replace_module(self, parent, child_name, new_module, child):
         # override in LoraModel to handle quantized weights properly
