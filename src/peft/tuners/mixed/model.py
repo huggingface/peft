@@ -101,6 +101,10 @@ class MixedModel(BaseTuner):
 
         super()._check_new_adapter_config(config)
 
+    def _get_fsdp_replica_groups(self, *args, **kwargs):
+        # MixedModel does not support FSDP2
+        return ()
+
     def _create_and_replace(
         self,
         config: Configs,
@@ -258,6 +262,7 @@ class MixedModel(BaseTuner):
         adapter_names: Optional[list[str]] = None,
     ):
         if merge:
+            self._check_merge_allowed(adapter_names=adapter_names)
             if getattr(self.model, "quantization_method", None) == "gptq":
                 raise ValueError("Cannot merge layers when the model is gptq quantized")
 

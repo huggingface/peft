@@ -15,8 +15,10 @@
 import copy
 import os
 import platform
+from contextlib import nullcontext
 from datetime import timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 import packaging.version
 import pytest
@@ -151,10 +153,62 @@ class TestShardedBaseLayerShapes:
         expected_shapes = {name: param.shape for name, param in reference.named_parameters() if "lora_" in name}
         assert shapes == expected_shapes
 
-        # Check that the forward pass matches the reference model.
         input_ids = torch.tensor([[1, 2, 3, 4, 5]])
         with torch.no_grad():
             torch.testing.assert_close(model(input_ids=input_ids).logits, reference(input_ids=input_ids).logits)
+
+    @staticmethod
+    def fsdp2_lora_adapters_gradient_match(model_id, sync_after_gradient_accumulation):
+        from transformers.distributed import DistributedConfig
+
+        reference = AutoModelForCausalLM.from_pretrained(model_id)
+        model = AutoModelForCausalLM.from_pretrained(model_id, distributed_config=DistributedConfig(fsdp_size=2))
+
+        target_modules = ["embed_tokens", "q_proj"]
+
+        # We use a different seed for every rank to test that broadcasting of the LoRA weights is working.
+        torch.manual_seed(dist.get_rank())
+        model = get_peft_model(model, LoraConfig(target_modules=target_modules, init_lora_weights=False))
+
+        torch.manual_seed(0)
+        reference = get_peft_model(reference, LoraConfig(target_modules=target_modules, init_lora_weights=False))
+
+        adapters = {name: param for name, param in model.named_parameters() if "lora_" in name}
+
+        batch = torch.tensor([[1, 2, 3, 4, 5], [5, 4, 3, 2, 1]])
+        batches = [batch, batch + 1, batch + 2]
+        num_batches = len(batches)
+
+        for index, b in enumerate(batches):
+            local_input = b[dist.get_rank() : dist.get_rank() + 1]
+            output = model(input_ids=local_input, labels=local_input)
+            expected = reference(input_ids=b, labels=b)
+
+            # Check that the logits match the reference model for the local rank's input.
+            torch.testing.assert_close(output.logits, expected.logits[dist.get_rank() : dist.get_rank() + 1])
+
+            # Test that the no_sync context manager works correctly.
+            if index < num_batches - 1 and sync_after_gradient_accumulation:
+                no_sync_ctx = model.no_sync_adapter_gradients()
+                grads_were_synced = False
+            else:
+                no_sync_ctx = nullcontext()
+                grads_were_synced = True
+
+            with patch.object(dist, "all_reduce", wraps=dist.all_reduce) as reduce:
+                with no_sync_ctx:
+                    output.loss.backward()
+            if not grads_were_synced:
+                reduce.assert_not_called()
+            expected.loss.backward()
+
+            for name, param in adapters.items():
+                assert param.grad is not None, "Sharded model gradient is None for parameter: " + name
+                assert reference.get_parameter(name).grad is not None, (
+                    "Reference model gradient is None for parameter: " + name
+                )
+                if grads_were_synced:
+                    torch.testing.assert_close(param.grad, reference.get_parameter(name).grad)
 
     @staticmethod
     def pytorch_tp_lora_adapter_shapes(model_config, mesh_dim_name, register_mesh_dim, embedding_style):
@@ -348,6 +402,20 @@ class TestShardedBaseLayerShapes:
         ]
         self._spawn(tmp_path, self.fsdp2_lora_shapes_injected_after_sharding, cases)
 
+    @pytest.mark.skipif(
+        packaging.version.parse(transformers.__version__) < packaging.version.parse("5.19.0"),
+        reason="Requires Transformers' is_distributed_loading_by_transformers flag",
+    )
+    @pytest.mark.skipif(
+        packaging.version.parse(torch.__version__) < packaging.version.parse("2.8") or infer_device() != "cpu",
+        reason="The Transformers distributed loader requires torch >= 2.8 and uses the detected device",
+    )
+    @pytest.mark.parametrize("sync_after_gradient_accumulation", [False, True])
+    def test_fsdp2_lora_adapters_match(self, tmp_path, model_checkpoint, sync_after_gradient_accumulation):
+        self._spawn(
+            tmp_path, self.fsdp2_lora_adapters_gradient_match, [(model_checkpoint, sync_after_gradient_accumulation)]
+        )
+
     def test_pytorch_tp_lora_adapter_shapes(self, tmp_path, model_config):
         # Run all unregistered-name checks before registration, which stays local to the spawned workers.
         cases = [
@@ -402,6 +470,7 @@ class TestShardedBaseLayerShapes:
         fully_shard(model, mesh=mesh)
         sharded_params = dict(model.named_parameters())
         assert all(isinstance(param, DTensor) for param in sharded_params.values())
+        assert not any(getattr(param, "_peft_fsdp_replicated", False) for param in sharded_params.values())
 
         model.state_dict()
         params_after = dict(model.named_parameters())
