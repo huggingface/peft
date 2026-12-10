@@ -4806,24 +4806,38 @@ class TestPeftCustomModel(PeftCommonTester):
         model.set_adapter("other")
         model(**inputs)
 
-    def test_multiple_adapters_mixed_modules_to_save_merging_adapters(self):
+    @pytest.mark.parametrize("config_cls", [IA3Config, LoraConfig])
+    @pytest.mark.parametrize("source_first", [True, False])
+    def test_multiple_adapters_mixed_modules_to_save_merging_adapters(self, config_cls, source_first):
         # See issue 1574
         # This test is similar to test_multiple_adapters_mixed_modules_to_save, but it also checks that merging adapter
         # weights works when one adapter has a modules_to_save and the other hasn't
-        config0 = LoraConfig(target_modules=["lin0"], modules_to_save=["lin1"])
-        config1 = LoraConfig(target_modules=["lin0"])
+        if config_cls == IA3Config:
+            # IA³ scales the input of feedforward modules and the output of the others; which of the two is used
+            # doesn't matter for modules_to_save, so only the feedforward case is tested
+            config_cls = partial(config_cls, feedforward_modules=["lin0"])
+        config0 = config_cls(target_modules=["lin0"], modules_to_save=["lin1"])
+        config1 = config_cls(target_modules=["lin0"])
         model = MLP()
         model = get_peft_model(model, config0).to(self.torch_device)
         model.add_adapter("other", config1)
+        lin1 = model.base_model.model.lin1
+        # simulate training of the modules_to_save copy
+        with torch.no_grad():
+            lin1.modules_to_save["default"].weight.add_(1.0)
 
         # check that this does not raise
-        model.add_weighted_adapter(["default", "other"], weights=[1.0, 1.0], adapter_name="merged")
+        adapters = ["default", "other"] if source_first else ["other", "default"]
+        model.add_weighted_adapter(adapters, weights=[1.0, 1.0], adapter_name="merged")
 
         # since one of the adapters that was merged has a modules_to_save, that one should be used for the merged
         # adapter
-        assert "default" in model.base_model.model.lin1.modules_to_save
-        assert "other" not in model.base_model.model.lin1.modules_to_save
-        assert "merged" in model.base_model.model.lin1.modules_to_save
+        assert "default" in lin1.modules_to_save
+        assert "other" not in lin1.modules_to_save
+        assert "merged" in lin1.modules_to_save
+        assert torch.equal(lin1.modules_to_save["merged"].weight, lin1.modules_to_save["default"].weight)
+        assert lin1.modules_to_save["merged"].weight is not lin1.modules_to_save["default"].weight
+        assert model.peft_config["merged"].modules_to_save == ["lin1"]
 
         # check that using the merged adapter does not raise
         model.set_adapter("merged")
@@ -4845,6 +4859,41 @@ class TestPeftCustomModel(PeftCommonTester):
             "Cannot add weighted adapters if they target the same module with modules_to_save, but found 1 such "
             "instance(s)."
         )
+        with pytest.raises(ValueError, match=msg):
+            model.add_weighted_adapter(["default", "other"], weights=[1.0, 1.0], adapter_name="merged")
+
+    @pytest.mark.parametrize("source_first", [True, False])
+    def test_add_weighted_adapter_copies_trainable_token_indices(self, source_first):
+        model = ModelEmbConv1D()
+        config0 = LoraConfig(target_modules=["lin0"], trainable_token_indices={"emb": [0, 1]})
+        config1 = LoraConfig(target_modules=["lin0"])
+        model = get_peft_model(model, config0, adapter_name="source")
+        model.add_adapter("other", config1)
+
+        trainable_tokens = model.base_model.model.emb.token_adapter
+        with torch.no_grad():
+            trainable_tokens.trainable_tokens_delta["source"].add_(1.0)
+
+        adapters = ["source", "other"] if source_first else ["other", "source"]
+        model.add_weighted_adapter(adapters, weights=[1.0, 1.0], adapter_name="merged", combination_type="cat")
+
+        assert model.peft_config["merged"].trainable_token_indices == {"emb": [0, 1]}
+        assert trainable_tokens.token_indices["merged"] == trainable_tokens.token_indices["source"]
+        assert torch.equal(
+            trainable_tokens.trainable_tokens_delta["merged"], trainable_tokens.trainable_tokens_delta["source"]
+        )
+        assert (
+            trainable_tokens.trainable_tokens_delta["merged"] is not trainable_tokens.trainable_tokens_delta["source"]
+        )
+
+    def test_add_weighted_adapter_with_multiple_trainable_token_indices_raises(self):
+        model = ModelEmbConv1D()
+        config0 = LoraConfig(target_modules=["lin0"], trainable_token_indices={"emb": [0]})
+        config1 = LoraConfig(target_modules=["lin0"], trainable_token_indices={"emb": [1]})
+        model = get_peft_model(model, config0, adapter_name="default")
+        model.add_adapter("other", config1)
+
+        msg = "Cannot add weighted adapters when more than one source adapter has trainable_token_indices"
         with pytest.raises(ValueError, match=msg):
             model.add_weighted_adapter(["default", "other"], weights=[1.0, 1.0], adapter_name="merged")
 
