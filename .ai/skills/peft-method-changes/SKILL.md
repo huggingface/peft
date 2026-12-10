@@ -91,7 +91,7 @@ MODEL_ID = ...  # typically a transformers or diffusers model
 SEED = 0
 ATOL = 1e-4
 DTYPES = [torch.float32, torch.float16, torch.bfloat16]
-DEVICES = ["cpu", "cuda:0"]  # CUDA is mandatory; other accelerators (e.g. "xpu:0") can be added as well
+DEVICES = ["cpu", "cuda:0"]  # Or other accelerators (e.g. "xpu:0")
 TEST_CASES = {
     "default parameters": MyPeftConfig(),
     "with foobar turned on": MyPeftConfig(foobar=True),
