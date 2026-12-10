@@ -29,6 +29,7 @@ import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from peft import PeftModel, ShadowConfig, get_peft_model
+from peft.utils import infer_device
 
 
 def parse_args():
@@ -56,7 +57,7 @@ def parse_args():
 
 def main():
     args = parse_args()
-    device = "cuda" if torch.cuda.is_available() else "cpu"
+    device = infer_device()
 
     tokenizer = AutoTokenizer.from_pretrained(args.base_model_name_or_path)
     if tokenizer.pad_token is None:
