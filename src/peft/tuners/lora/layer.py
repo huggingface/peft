@@ -19,15 +19,15 @@ import math
 import warnings
 from collections.abc import Callable
 from contextlib import contextmanager
-from typing import Any, Optional, Union
+from typing import Any, Optional, Self, Union
 
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
-from torch import nn, svd_lowrank
+from torch import nn
 from transformers.pytorch_utils import Conv1D
 
-from peft.import_utils import is_transformers_dtensor_tp, is_transformers_ge_v5_4_0
+from peft.import_utils import is_transformers_dtensor_tp
 from peft.tuners._buffer_dict import BufferDict
 from peft.tuners.tuners_utils import (
     BaseTunerLayer,
@@ -41,7 +41,7 @@ from peft.utils.integrations import (
     get_bnb_param_type,
     skip_init_on_device,
 )
-from peft.utils.loftq_utils import loftq_init
+from peft.utils.loftq_utils import _pissa_decomposition, loftq_init
 from peft.utils.other import transpose
 from peft.utils.warning import PeftWarning
 
@@ -49,6 +49,10 @@ from .config import LoraConfig
 
 
 VARIANT_KWARG_KEYS = ["alora_offsets"]
+
+_EMBEDDING_SUPPORTED_TP_PLANS = ["embedding_rowwise", "embedding_colwise"]
+_LINEAR_SUPPORTED_TP_PLANS = ["colwise", "rowwise", "colwise_gather_output"]
+_SUPPORTED_TP_PLANS = _LINEAR_SUPPORTED_TP_PLANS + _EMBEDDING_SUPPORTED_TP_PLANS
 
 
 class LoraVariant:
@@ -400,11 +404,11 @@ class LoraLayer(BaseTunerLayer):
         if device_mesh is None:
             return
 
-        if tp_plan not in ["colwise", "rowwise", "embedding_rowwise", "colwise_gather_output"]:
+        if tp_plan not in _SUPPORTED_TP_PLANS:
             warnings.warn(
                 f'tp_plan "{tp_plan}" found on the base layer is not supported for LoRA weight '
-                'synchronization. Expected one of "colwise", "rowwise", "embedding_rowwise", '
-                '"colwise_gather_output". LoRA weights may not be synchronized across ranks.'
+                f"synchronization. Expected one of: {', '.join(_SUPPORTED_TP_PLANS)}. "
+                "LoRA weights may not be synchronized across ranks."
             )
             return
 
@@ -423,6 +427,9 @@ class LoraLayer(BaseTunerLayer):
         elif tp_plan == "embedding_rowwise" and adapter_name in self.lora_embedding_B:
             self._move_adapter_to_device_of_base_layer(adapter_name)
             dist.broadcast(self.lora_embedding_B[adapter_name].data, src=src, group=pg)
+        elif tp_plan == "embedding_colwise" and adapter_name in self.lora_embedding_A:
+            self._move_adapter_to_device_of_base_layer(adapter_name)
+            dist.broadcast(self.lora_embedding_A[adapter_name].data, src=src, group=pg)
         elif tp_plan == "colwise_gather_output" and adapter_name in self.lora_A:
             # No TP hooks are added to the LoRA layers of such a base layer (e.g. lm_head), so both are
             # replicated
@@ -431,6 +438,63 @@ class LoraLayer(BaseTunerLayer):
             dist.broadcast(self.lora_B[adapter_name].weight.data, src=src, group=pg)
             if self.lora_B[adapter_name].bias is not None:
                 dist.broadcast(self.lora_B[adapter_name].bias.data, src=src, group=pg)
+
+    def _sync_fsdp_lora_weights(self, adapter_name):
+        """
+        Synchronize LoRA parameters added after FSDP2 sharded the base model.
+
+        1. Broadcast each parameter's local value from rank 0 of each replica group so that independently initialized
+           replicas start with the same weights.
+        2. Register a hook on each parameter to average its accumulated gradient across replicas during backward.
+           Inside `no_sync_adapter_gradients()`, the hook skips this reduction so gradients accumulate locally.
+        """
+        groups = getattr(self, "_lora_fsdp_replica_groups", ())
+        if not groups:
+            return
+
+        from torch.distributed.tensor import DTensor
+
+        def local(tensor):
+            return tensor.to_local() if isinstance(tensor, DTensor) else tensor
+
+        sync_state = self._adapter_gradient_sync
+
+        def average_gradient(param):
+            if not sync_state.enabled:
+                return
+            grad = local(param.grad)
+            for group in groups:
+                dist.all_reduce(grad, op=dist.ReduceOp.AVG, group=group)
+
+        # These factors were added after fully_shard. A TP-sharded factor still
+        # has a replica of its local shard on each FSDP data rank.
+        for name in self.adapter_layer_names:
+            adapters = getattr(self, name)
+            if adapter_name not in adapters:
+                continue
+
+            factor = adapters[adapter_name]
+            parameters = factor.parameters() if isinstance(factor, nn.Module) else (factor,)
+            for param in parameters:
+                if (
+                    param.is_meta
+                    or not (param.is_floating_point() or param.is_complex())
+                    or getattr(param, "_peft_fsdp_replicated", False)
+                ):
+                    continue
+
+                with torch.no_grad():
+                    weight = local(param.detach())
+                    for group in groups:
+                        dist.broadcast(weight, src=dist.get_global_rank(group, 0), group=group)
+
+                # `register_post_accumulate_grad_hook` operates on tensors that require gradients
+                # so we temporarily set requires_grad to True to register the hook.
+                requires_grad = param.requires_grad
+                param.requires_grad_(True)
+                param.register_post_accumulate_grad_hook(average_gradient)
+                param.requires_grad_(requires_grad)
+                param._peft_fsdp_replicated = True
 
     def olora_init(self, adapter_name):
         base_layer = self.get_base_layer()
@@ -488,29 +552,11 @@ class LoraLayer(BaseTunerLayer):
                 "Subsequently, re-quantize the residual model to help minimize quantization errors."
             )
         weight = transpose(weight.to(torch.float32), self.fan_in_fan_out)
-        if init_lora_weights == "pissa":
-            # USV^T = W <-> VSU^T = W^T, where W^T = weight.data in R^{out_channel, in_channel},
-            V, S, Uh = torch.linalg.svd(weight.data, full_matrices=False)
-            Vr = V[:, : self.r[adapter_name]]
-            Sr = S[: self.r[adapter_name]]
-            Sr /= self.scaling[adapter_name]
-            Uhr = Uh[: self.r[adapter_name]]
-        elif len(init_lora_weights.split("_niter_")) == 2:
-            Vr, Sr, Ur = svd_lowrank(
-                weight.data, self.r[adapter_name], niter=int(init_lora_weights.split("_niter_")[-1])
-            )
-            Sr /= self.scaling[adapter_name]
-            Uhr = Ur.t()
-        else:
-            raise ValueError(
-                f"init_lora_weights should be 'pissa' or 'pissa_niter_[number of iters]', got {init_lora_weights} instead."
-            )
-
-        lora_A = torch.diag(torch.sqrt(Sr)) @ Uhr
-        lora_B = Vr @ torch.diag(torch.sqrt(Sr))
+        lora_A, lora_B, weight = _pissa_decomposition(
+            weight.data, self.r[adapter_name], self.scaling[adapter_name], init_lora_weights
+        )
         self.lora_A[adapter_name].weight.data = lora_A
         self.lora_B[adapter_name].weight.data = lora_B
-        weight = weight.data - self.scaling[adapter_name] * lora_B @ lora_A
         weight = transpose(weight.to(dtype), self.fan_in_fan_out)
         self.get_base_layer().weight.data = weight
 
@@ -941,6 +987,13 @@ class LoraLayer(BaseTunerLayer):
             else:
                 self.scaling[active_adapter] = self.scaling[active_adapter] / scale
 
+    def get_merge_targets(self, adapter_names: list[str]) -> list[str]:
+        # with lora_bias, the bias of lora_B is merged into the bias of the base layer
+        has_bias = getattr(self.get_base_layer(), "bias", None) is not None
+        if has_bias and any(self.lora_bias.get(adapter_name, False) for adapter_name in adapter_names):
+            return ["weight", "bias"]
+        return ["weight"]
+
     def _check_forward_args(self, x, *args, **kwargs):
         """Check if the arguments are compatible with the configs and state of the model"""
         adapter_names = kwargs.get("adapter_names", None)
@@ -1157,9 +1210,9 @@ class Linear(nn.Module, LoraLayer):
                                 f"NaNs detected in the merged weights. The adapter {active_adapter} seems to be broken"
                             )
 
-                    base_layer.weight.data = orig_weight
+                    base_layer.weight.data.copy_(orig_weight)
                     if new_bias is not None:
-                        base_layer.bias.data = new_bias.to(orig_dtype)
+                        base_layer.bias.data.copy_(new_bias.to(orig_dtype))
 
                 else:
                     if active_adapter not in self.lora_variant:  # vanilla LoRA
@@ -1210,7 +1263,7 @@ class Linear(nn.Module, LoraLayer):
                     weight.data -= delta_weight.to(orig_dtype)
                 else:
                     unmerged = self.lora_variant[active_adapter].unmerge(self, active_adapter, weight)
-                    weight.data = unmerged
+                    weight.data.copy_(unmerged)
 
                 if self.lora_bias[active_adapter]:
                     self.get_base_layer().bias.data -= self.lora_B[active_adapter].bias * self.scaling[active_adapter]
@@ -1238,7 +1291,8 @@ class Linear(nn.Module, LoraLayer):
             weight_A = weight_A.float()
             weight_B = weight_B.float()
 
-        output_tensor = transpose(weight_B @ weight_A, self.fan_in_fan_out) * self.scaling[adapter]
+        output_tensor = transpose(weight_B @ weight_A, self.fan_in_fan_out)
+        output_tensor.mul_(self.scaling[adapter])
 
         if cast_to_fp32:
             output_tensor = output_tensor.to(dtype=dtype)
@@ -1294,6 +1348,9 @@ class Linear(nn.Module, LoraLayer):
             return variant.supports_lora_conversion()
         return True
 
+    def _get_additive_delta(self, adapter_name: str = "default") -> torch.Tensor:
+        return self.get_delta_weight(adapter_name)
+
     def __repr__(self) -> str:
         rep = super().__repr__()
         return "lora." + rep
@@ -1347,13 +1404,10 @@ class Embedding(nn.Module, LoraLayer):
         self.output_fns = {}
 
         if tp_plan is not None:
-            if not is_transformers_ge_v5_4_0:
-                raise RuntimeError("Tensor Parallel with LoRA is only supported for transformers v5.4.0 and above. ")
-
-            if tp_plan != "embedding_rowwise":
+            if tp_plan not in _EMBEDDING_SUPPORTED_TP_PLANS:
                 raise ValueError(
-                    f'Unsupported tensor parallel plan {tp_plan} for embedding layers. Only "embedding_rowwise" is '
-                    "supported."
+                    f"Unsupported tensor parallel plan {tp_plan} for embedding layers. "
+                    f"Supported plans: {', '.join(_EMBEDDING_SUPPORTED_TP_PLANS)}."
                 )
 
             from transformers.integrations.tensor_parallel import ALL_PARALLEL_STYLES
@@ -1445,32 +1499,42 @@ class Embedding(nn.Module, LoraLayer):
 
         self.set_adapter(self.active_adapters, inference_mode=inference_mode)
 
-        # If there is tensor parallelism, we register the hooks for `self._embed`.
         if self.tp_layer is not None:
-            holder = LoraEmbeddingATPHolder(self.lora_embedding_A[adapter_name])
+            tp_plan = self.get_base_layer()._hf_tp_plan
+            # Vocabulary TP shards A and hooks the lookup, hidden-dimension TP shards B instead.
+            if tp_plan == "embedding_colwise":
+                from torch.distributed.tensor import Shard, distribute_tensor
 
-            if is_transformers_dtensor_tp:
-                self.tp_layer.shard_param(holder, "weight", self.device_mesh)
-                sharded_weight = nn.Parameter(holder.weight.T, requires_grad=holder.weight.requires_grad)
+                weight = self.lora_embedding_B[adapter_name]
+                self.lora_embedding_B[adapter_name] = nn.Parameter(
+                    distribute_tensor(weight, self.device_mesh, [Shard(0)], src_data_rank=None),
+                    requires_grad=weight.requires_grad,
+                )
+            elif tp_plan == "embedding_rowwise":
+                holder = LoraEmbeddingATPHolder(self.lora_embedding_A[adapter_name])
 
-                def input_fn(inputs):
-                    (x,), _ = self.tp_layer.transform_inputs_pre_forward(holder, inputs, {}, self.device_mesh)
-                    return x
+                if is_transformers_dtensor_tp:
+                    self.tp_layer.shard_param(holder, "weight", self.device_mesh)
+                    sharded_weight = nn.Parameter(holder.weight.T, requires_grad=holder.weight.requires_grad)
 
-                def output_fn(outputs):
-                    return self.tp_layer.transform_output_post_forward(holder, outputs, self.device_mesh)
+                    def input_fn(inputs):
+                        (x,), _ = self.tp_layer.transform_inputs_pre_forward(holder, inputs, {}, self.device_mesh)
+                        return x
 
-                self.lora_embedding_A[adapter_name] = sharded_weight
-            else:
+                    def output_fn(outputs):
+                        return self.tp_layer.transform_output_post_forward(holder, outputs, self.device_mesh)
 
-                def input_fn(inputs):
-                    return self.tp_layer._prepare_input_fn(holder, inputs, self.device_mesh)
+                    self.lora_embedding_A[adapter_name] = sharded_weight
+                else:
 
-                def output_fn(outputs):
-                    return self.tp_layer._prepare_output_fn(holder, outputs, self.device_mesh)
+                    def input_fn(inputs):
+                        return self.tp_layer._prepare_input_fn(holder, inputs, self.device_mesh)
 
-            self.input_fns[adapter_name] = input_fn
-            self.output_fns[adapter_name] = output_fn
+                    def output_fn(outputs):
+                        return self.tp_layer._prepare_output_fn(holder, outputs, self.device_mesh)
+
+                self.input_fns[adapter_name] = input_fn
+                self.output_fns[adapter_name] = output_fn
 
     def mica_init(self, adapter_name):
         """Minor Component Adaptation (MiCA) initialization for embedding layers.
@@ -1538,7 +1602,7 @@ class Embedding(nn.Module, LoraLayer):
                             f"NaNs detected in the merged weights. The adapter {active_adapter} seems to be broken"
                         )
 
-                    base_layer.weight.data = orig_weight
+                    base_layer.weight.data.copy_(orig_weight)
                 else:
                     if active_adapter not in self.lora_variant:  # vanilla LoRA
                         base_layer.weight.data += self.get_delta_weight(active_adapter).to(orig_dtype)
@@ -1562,7 +1626,7 @@ class Embedding(nn.Module, LoraLayer):
                     weight.data -= self.get_delta_weight(active_adapter).to(orig_dtype)
                 else:
                     unmerged = self.lora_variant[active_adapter].unmerge(self, active_adapter, weight)
-                    weight.data = unmerged
+                    weight.data.copy_(unmerged)
 
     def get_delta_weight(self, adapter) -> torch.Tensor:
         """
@@ -1587,7 +1651,8 @@ class Embedding(nn.Module, LoraLayer):
             weight_A = weight_A.float()
             weight_B = weight_B.float()
 
-        output_tensor = transpose(weight_B @ weight_A, True) * self.scaling[adapter]
+        output_tensor = transpose(weight_B @ weight_A, True)
+        output_tensor.mul_(self.scaling[adapter])
 
         if cast_to_fp32:
             output_tensor = output_tensor.to(dtype=dtype)
@@ -1616,15 +1681,12 @@ class Embedding(nn.Module, LoraLayer):
             if active_adapter not in self.lora_embedding_A.keys():
                 continue
 
-            embedding_A = self.lora_embedding_A[active_adapter].T
-            embedding_B = self.lora_embedding_B[active_adapter].T
             scaling = self.scaling[active_adapter]
 
             # getting the sub-batch, passing it to LoRA layers and updating the corresponding indices of the linear
             # layer output
             sub_batch = x[sub_batch_indices_list[i]]
-            after_A = self._embed(sub_batch, embedding_A)
-            adapter_output = (after_A @ embedding_B) * scaling
+            adapter_output = self._embedding_forward(sub_batch, active_adapter) * scaling
 
             # Apply embed_scale to match the base layer's scaling
             if embed_scale is not None:
@@ -1633,6 +1695,29 @@ class Embedding(nn.Module, LoraLayer):
             result[sub_batch_indices_list[i]] += adapter_output
 
         return result
+
+    def _embedding_forward(self, x: torch.Tensor, adapter_name: str) -> torch.Tensor:
+        embedding_A = self.lora_embedding_A[adapter_name].T
+        embedding_B = self.lora_embedding_B[adapter_name].T
+        if getattr(self.get_base_layer(), "_hf_tp_plan", None) == "embedding_colwise":
+            # In the case of column-wise, embedding_A is replicated and embedding_B is sharded.
+            # To be able to compute the output:
+            #   1. Convert the local embedding_A to a DTensor with Replicate placement.
+            #      It does not involve any communication.
+            #   2. Perform the matrix multiplication with embedding_B, which is sharded across devices.
+            #   3. Gather the output slices to get the full output.
+            from torch.distributed.tensor import DTensor, Replicate
+
+            after_A = self._embed(x, embedding_A)
+            after_A = DTensor.from_local(after_A, self.device_mesh, [Replicate()], run_check=False)
+            output = after_A @ embedding_B
+            # Gather output slices after the projection, keeping B sharded throughout the forward.
+            return output.redistribute(placements=[Replicate()]).to_local()
+
+        after_A = self._embed(
+            x, embedding_A, input_fn=self.input_fns.get(adapter_name), output_fn=self.output_fns.get(adapter_name)
+        )
+        return after_A @ embedding_B
 
     def _embed(
         self,
@@ -1683,14 +1768,8 @@ class Embedding(nn.Module, LoraLayer):
                     continue
 
                 if active_adapter not in self.lora_variant:  # vanilla LoRA
-                    embedding_A = self.lora_embedding_A[active_adapter].T
-                    embedding_B = self.lora_embedding_B[active_adapter].T
                     scaling = self.scaling[active_adapter]
-                    # input and output function hooks for TP support.
-                    input_fn = self.input_fns.get(active_adapter, None)
-                    output_fn = self.output_fns.get(active_adapter, None)
-                    after_A = self._embed(x, embedding_A, input_fn=input_fn, output_fn=output_fn)
-                    adapter_output = (after_A @ embedding_B) * scaling
+                    adapter_output = self._embedding_forward(x, active_adapter) * scaling
 
                     # Apply embed_scale to match the base layer's scaling
                     if embed_scale is not None:
@@ -1893,9 +1972,9 @@ class _ConvNd(nn.Module, LoraLayer):
                                 f"NaNs detected in the merged weights. The adapter {active_adapter} seems to be broken"
                             )
 
-                    base_layer.weight.data = orig_weight
+                    base_layer.weight.data.copy_(orig_weight)
                     if new_bias is not None:
-                        base_layer.bias.data = new_bias.to(orig_dtype)
+                        base_layer.bias.data.copy_(new_bias.to(orig_dtype))
 
                 else:
                     if active_adapter not in self.lora_variant:  # vanilla LoRA
@@ -1930,7 +2009,7 @@ class _ConvNd(nn.Module, LoraLayer):
                     weight.data -= delta_weight.to(orig_dtype)
                 else:
                     unmerged = self.lora_variant[active_adapter].unmerge(self, active_adapter, weight)
-                    weight.data = unmerged
+                    weight.data.copy_(unmerged)
 
                 if self.lora_bias[active_adapter]:
                     self.get_base_layer().bias.data -= self.lora_B[active_adapter].bias * self.scaling[active_adapter]
@@ -1961,16 +2040,13 @@ class _ConvNd(nn.Module, LoraLayer):
         # https://github.com/bmaltais/kohya_ss/blob/feb6728762a8f463d15ba936d189d4c3abfaa1ab/networks/lora.py#L117
         if self.get_base_layer().weight.shape[2:] == (1, 1):
             # conv2d 1x1
-            output_tensor = (weight_B.squeeze(3).squeeze(2) @ weight_A.squeeze(3).squeeze(2)).unsqueeze(2).unsqueeze(
-                3
-            ) * self.scaling[adapter]
+            output_tensor = (weight_B.squeeze(3).squeeze(2) @ weight_A.squeeze(3).squeeze(2)).unsqueeze(2).unsqueeze(3)
         else:
             output_tensor = self.conv_fn(weight_A.transpose(0, 1), weight_B)
 
-            if self.get_base_layer().groups > 1:
-                output_tensor = output_tensor * self.scaling[adapter]
-            else:
-                output_tensor = output_tensor.transpose(0, 1) * self.scaling[adapter]
+            if self.get_base_layer().groups == 1:
+                output_tensor = output_tensor.transpose(0, 1)
+        output_tensor.mul_(self.scaling[adapter])
 
         if cast_to_fp32:
             output_tensor = output_tensor.to(dtype=dtype)
@@ -2217,6 +2293,10 @@ class MultiheadAttention(nn.Module, LoraLayer):
         # Note: LoRA is applied to both in_proj and out_proj. There is currently no way to only specify one of them.
         self.base_layer.out_proj.update_layer(*args, config=config, **kwargs)
 
+    def get_merge_targets(self, adapter_names: list[str]) -> list[str]:
+        # out_proj is a LoRA layer of its own, which checks its own merge targets
+        return ["in_proj_weight"]
+
     def merge(self, safe_merge: bool = False, adapter_names: Optional[list[str]] = None) -> None:
         """
         Merge the active adapter weights into the base weights
@@ -2373,7 +2453,8 @@ class MultiheadAttention(nn.Module, LoraLayer):
             weight_A = weight_A.float()
             weight_B = weight_B.float()
 
-        output_tensor = (weight_B @ weight_A) * self.scaling[adapter]
+        output_tensor = weight_B @ weight_A
+        output_tensor.mul_(self.scaling[adapter])
 
         if cast_to_fp32:
             output_tensor = output_tensor.to(dtype=dtype)
@@ -2435,24 +2516,38 @@ class MultiheadAttention(nn.Module, LoraLayer):
     # from accelerate.
     @skip_init_on_device
     def _restore_weights(self):
-        # Restore the weights as registered parameters on the base layer.
-        # This is necessary because the way that weights are merged/unmerged (which is necessary for forward to work
-        # correctly), the Module "forgets" these attributes. Therefore, we need to call register_parameter explicitly.
-        # We cannot call register_parameter for merging/unmerging because that cuts them off from the autograd graph.
-        # Note that this is hacky, since we need to ensure that _restore_weights is called by each method that needs it.
+        # Merging replaces the base parameters with tensors to preserve the LoRA autograd graph. A normal forward
+        # automatically merges and then unmerges again, which re-registers the parameters. After an explicit
+        # merge_adapter(), however, they remain unregistered and would be missing from state_dict() and
+        # named_parameters(). Restore them before saving, loading, converting, or enumerating parameters.
 
         # in_proj
         # TODO work with separate weights
         base_layer = self.get_base_layer()
         weight = base_layer.in_proj_weight
-        del base_layer.in_proj_weight
-        base_layer.register_parameter("in_proj_weight", nn.Parameter(weight.data, requires_grad=weight.requires_grad))
+        # FSDP2 tracks parameter identities across module traversals. Only restore weights that merging replaced.
+        # For example, two iterations of `self.named_modules()` would otherwise lead to different module identities.
+        if not isinstance(weight, nn.Parameter):
+            del base_layer.in_proj_weight
+            base_layer.register_parameter(
+                "in_proj_weight", nn.Parameter(weight.data, requires_grad=weight.requires_grad)
+            )
 
         # out_proj
         base_layer = base_layer.out_proj.get_base_layer()
         weight = base_layer.weight
-        del base_layer.weight
-        base_layer.register_parameter("weight", nn.Parameter(weight.data, requires_grad=weight.requires_grad))
+        if not isinstance(weight, nn.Parameter):
+            del base_layer.weight
+            base_layer.register_parameter("weight", nn.Parameter(weight.data, requires_grad=weight.requires_grad))
+
+    def _apply(self, *args, **kwargs) -> Self:
+        # changes in dtype, device, etc.
+        self._restore_weights()
+        return super()._apply(*args, **kwargs)
+
+    def _load_from_state_dict(self, *args, **kwargs) -> None:
+        self._restore_weights()
+        super()._load_from_state_dict(*args, **kwargs)
 
     def state_dict(self, *args, **kwargs):
         self._restore_weights()
@@ -2468,7 +2563,11 @@ class MultiheadAttention(nn.Module, LoraLayer):
         return "lora." + rep
 
 
-class _LoraParameterProxy(nn.Module):
+class _LoraProxyBase(nn.Module):
+    """Base class for LoRA parametrization proxies used by `ParamWrapper`."""
+
+
+class _LoraParameterProxy(_LoraProxyBase):
     """This proxies an `nn.Parameter` that is targeted with LoRA.
     Intended to be used in conjunction with `nn.utils.parametrize`, see `ParamWrapper`.
     """
@@ -2502,7 +2601,7 @@ class _LoraParameterProxy(nn.Module):
         return W + self.delta_weight
 
 
-class _LoraFactorsProxy(nn.Module):
+class _LoraFactorsProxy(_LoraProxyBase):
     """This proxies an `nn.Parameter` that is targeted with a single LoRA adapter, keeping the low-rank factors.
 
     Folding `W + scaling * lhs @ rhs` into one `baddbmm` avoids materialising a delta the size of the full parameter
@@ -2765,10 +2864,11 @@ class ParamWrapper(nn.Module, LoraLayer):
             weight_B = weight_B.reshape(weight_B.shape[0], -1, self.num_experts)
             # fan_in_fan_out must be False, so no transpose call here
             if not self._did_swap_in_out_features:
-                delta_weight = torch.einsum("o r e, e r i -> e i o", weight_B, weight_A) * self.scaling[adapter_name]
+                delta_weight = torch.einsum("o r e, e r i -> e i o", weight_B, weight_A)
             else:
                 # for some MoE layers, the order is (experts, out_features, in_features)
-                delta_weight = torch.einsum("o r e, e r i -> e o i", weight_B, weight_A) * self.scaling[adapter_name]
+                delta_weight = torch.einsum("o r e, e r i -> e o i", weight_B, weight_A)
+            delta_weight.mul_(self.scaling[adapter_name])
 
         param = self.get_param()
         if param.dtype in ALLOWED_COMPUTE_DTYPES:
@@ -2828,12 +2928,11 @@ class ParamWrapper(nn.Module, LoraLayer):
 
         # If there are multiple parametrizations for the same parameter_name, we only want to remove the LoRA proxy.
         # Unfortunately, PyTorch does not support this directly, so we need to take care of it manually. To achieve
-        # this, we check the ParameterList from the back until we find the _LoraParameterProxy instance and then remove
-        # it.
+        # this, we check the ParameterList from the back until we find the LoRA proxy instance and then remove it.
         reversed_indices = reversed(range(len(param_list)))
         for i in reversed_indices:
             module = param_list[i]
-            if isinstance(module, _LoraParameterProxy):
+            if isinstance(module, _LoraProxyBase):
                 del param_list[i]
                 break
         else:  # no break encountered
@@ -2842,6 +2941,9 @@ class ParamWrapper(nn.Module, LoraLayer):
                 f"Could not find any LoRA parametrization on {self}, please open an issue on "
                 "https://github.com/huggingface/peft/issues and report this warning."
             )
+
+    def get_merge_targets(self, adapter_names: list[str]) -> list[str]:
+        return [self.parameter_name]
 
     def merge(self, safe_merge: bool = False, adapter_names: Optional[list[str]] = None) -> None:
         # same as lora.Linear.merge but not hard-coding base_layer.weight and without special cases like variants removed

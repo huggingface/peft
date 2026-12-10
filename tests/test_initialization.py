@@ -33,6 +33,7 @@ from scipy import stats
 from torch import nn
 from transformers import (
     AutoModelForCausalLM,
+    AutoModelForSeq2SeqLM,
     DistilBertConfig,
     DistilBertForSequenceClassification,
     LlamaConfig,
@@ -41,6 +42,7 @@ from transformers import (
 from transformers.pytorch_utils import Conv1D
 
 from peft import (
+    ActivationSteeringConfig,
     AdaLoraConfig,
     AdamssConfig,
     BeftConfig,
@@ -59,6 +61,7 @@ from peft import (
     LoKrConfig,
     LoraConfig,
     MissConfig,
+    MultitaskPromptTuningConfig,
     OFTConfig,
     PacaConfig,
     PeanutConfig,
@@ -886,6 +889,37 @@ class TestLoraInitialization:
         assert torch.allclose(
             model.linear.weight, model_converted.base_model.model.linear.base_layer.weight, atol=tol, rtol=tol
         )
+
+    @pytest.mark.parametrize("init_lora_weights", ["pissa", "olora"])
+    @pytest.mark.parametrize(
+        "extra_config", [{"modules_to_save": ["embed"]}, {"trainable_token_indices": {"embed": [1, 2]}}]
+    )
+    def test_lora_init_conversion_keeps_non_lora_weights(self, init_lora_weights, extra_config, data, tmp_path):
+        # Converting PiSSA/OLoRA to LoRA used to drop all weights that are not lora_A/lora_B, e.g. a trained
+        # modules_to_save classifier, so that the converted checkpoint could not be loaded. See #4184.
+        model = self.get_model()
+
+        config = LoraConfig(init_lora_weights=init_lora_weights, target_modules=["linear"], r=8, **extra_config)
+        peft_model = get_peft_model(deepcopy(model), config)
+        peft_model.save_pretrained(tmp_path / "init-model")
+
+        # modify the weights, or else the adapter performs an identity transformation
+        peft_model.base_model.linear.lora_B["default"].weight.data *= 2.0
+        if "modules_to_save" in extra_config:
+            peft_model.base_model.model.embed.modules_to_save["default"].weight.data *= 2.0
+        else:
+            peft_model.base_model.model.embed.token_adapter.trainable_tokens_delta["default"].data *= 2.0
+        output_trained = peft_model(data)
+
+        peft_model.save_pretrained(
+            tmp_path / "converted-model", path_initial_model_for_weight_conversion=tmp_path / "init-model"
+        )
+        model_converted = PeftModel.from_pretrained(deepcopy(model), tmp_path / "converted-model")
+        output_converted = model_converted(data)
+
+        tol = MUTATED_BASE_TOL
+        for output_expected, output in zip(output_trained, output_converted):
+            assert torch.allclose(output_expected, output, atol=tol, rtol=tol)
 
     def test_lora_pissa_conversion_same_output_after_loading_with_alpha_pattern(self, data, tmp_path):
         # same as above, but using alpha_pattern
@@ -1914,7 +1948,7 @@ class TestLoraInitialization:
         # target_modules=None resolves without error, and (b) be treated as a
         # Mamba-based model so that targeting a Mamba mixer module such as
         # `out_proj` raises (see test_lora_incompatible_mamba_modules above).
-        model_id = "trl-internal-testing/tiny-NemotronHForCausalLM-nano"
+        model_id = "peft-internal-testing/tiny-NemotronHForCausalLM-nano"
         with hub_online_once(model_id):
             # (a) target_modules=None falls back to the nemotron_h defaults
             # (q/k/v/o_proj attention projections), which exist -> does not raise
@@ -2328,6 +2362,12 @@ class TestAdaLoraInitialization:
         msg = "`orth_reg_weight` should be greater than or equal to 0, but the value passed is -0.5"
         with pytest.raises(ValueError, match=re.escape(msg)):
             AdaLoraConfig(target_modules=["linear"], total_step=1, orth_reg_weight=-0.5)
+
+    def test_adalora_conv2d_groups_raises(self):
+        model = nn.Sequential(nn.Conv2d(4, 8, 3, groups=2))
+        config = AdaLoraConfig(target_modules=["0"], total_step=1)
+        with pytest.raises(ValueError, match="AdaLoRA does not support Conv2d layers with groups > 1"):
+            get_peft_model(model, config)
 
     def get_model(self):
         class MyModule(nn.Module):
@@ -3647,6 +3687,18 @@ class TestHraInitialization:
         assert torch.allclose(output, output_merged, atol=1e-5, rtol=1e-5)
 
 
+class TestOftInitialization:
+    """Test class to check the initialization of OFT adapters."""
+
+    def test_error_raised_for_conv2d_groups_greater_than_one(self):
+        # OFT's rotation acts on in_channels * kernel_height * kernel_width inputs, which does not match the weight of a
+        # grouped conv (in_channels // groups), so constructing the adapter must fail immediately and clearly.
+        base_model = nn.Sequential(nn.Conv2d(4, 8, kernel_size=3, groups=2))
+        config = OFTConfig(target_modules=["0"], r=0, oft_block_size=2)
+        with pytest.raises(NotImplementedError, match="OFT does not support Conv2d layers with groups > 1"):
+            get_peft_model(base_model, config)
+
+
 class TestPacaInitialization:
     """Test class to check the initialization of PaCA adapters."""
 
@@ -4134,36 +4186,232 @@ class TestLowCpuMemUsage:
         assert torch.allclose(logits_low_cpu_mem, logits_not_low_cpu_mem, atol=1e-6, rtol=1e-6)
 
 
-def test_from_pretrained_missing_keys_warning(recwarn, tmp_path):
-    # For more context, see issue 2115
-    # When loading a PEFT adapter and we're missing a PEFT-specific weight, there should be a warning.
-    model = AutoModelForCausalLM.from_pretrained("peft-internal-testing/tiny-random-OPTForCausalLM")
-    config = LoraConfig()
-    model = get_peft_model(model, config)
-    state_dict = model.state_dict()
+class TestFromPretrainedKeyWarnings:
+    model_id = "peft-internal-testing/tiny-random-OPTForCausalLM"
 
-    # first, sanity check that there are no warnings if no key is missing
-    model.save_pretrained(tmp_path)
-    del model
-    model = AutoModelForCausalLM.from_pretrained("peft-internal-testing/tiny-random-OPTForCausalLM")
-    model = PeftModel.from_pretrained(model, tmp_path)
-    msg = "Found missing adapter keys"
-    assert not any(msg in str(w.message) for w in recwarn.list)
+    def _load_base_model(self):
+        with hub_online_once(self.model_id):
+            return AutoModelForCausalLM.from_pretrained(self.model_id)
 
-    # remove a key from the state_dict
-    missing_key = "base_model.model.model.decoder.layers.0.self_attn.v_proj.lora_A.default.weight"
+    def test_missing_keys_warning(self, recwarn, tmp_path):
+        # For more context, see issue 2115
+        # When loading a PEFT adapter and we're missing a PEFT-specific weight, there should be a warning.
+        model = self._load_base_model()
+        config = LoraConfig()
+        model = get_peft_model(model, config)
+        state_dict = model.state_dict()
 
-    def new_state_dict():
-        return {k: v for k, v in state_dict.items() if k != missing_key}
+        # first, sanity check that there are no warnings if no key is missing
+        model.save_pretrained(tmp_path)
+        del model
+        model = self._load_base_model()
+        model = PeftModel.from_pretrained(model, tmp_path)
+        msg = "Found missing adapter keys"
+        assert not any(msg in str(w.message) for w in recwarn.list)
 
-    model.state_dict = new_state_dict
-    model.save_pretrained(tmp_path)
-    del model
+        # remove a key from the state_dict
+        missing_key = "base_model.model.model.decoder.layers.0.self_attn.v_proj.lora_A.default.weight"
 
-    model = AutoModelForCausalLM.from_pretrained("peft-internal-testing/tiny-random-OPTForCausalLM")
-    model = PeftModel.from_pretrained(model, tmp_path)
-    assert any(msg in str(w.message) for w in recwarn.list)
-    assert any(missing_key in str(w.message) for w in recwarn.list)
+        def new_state_dict():
+            return {k: v for k, v in state_dict.items() if k != missing_key}
+
+        model.state_dict = new_state_dict
+        model.save_pretrained(tmp_path)
+        del model
+
+        model = self._load_base_model()
+        model = PeftModel.from_pretrained(model, tmp_path)
+        assert any(msg in str(w.message) for w in recwarn.list)
+        assert any(missing_key in str(w.message) for w in recwarn.list)
+
+    def test_unexpected_keys_warning(self, recwarn, tmp_path):
+        # See issue 3804. Unexpected adapter keys are reported the same way as missing ones.
+        model = self._load_base_model()
+        config = LoraConfig()
+        model = get_peft_model(model, config)
+        state_dict = model.state_dict()
+        extra_key = "base_model.model.model.decoder.layers.0.self_attn.v_proj.lora_A.default.extra_weight"
+
+        def new_state_dict():
+            out = dict(state_dict)
+            out[extra_key] = state_dict[
+                "base_model.model.model.decoder.layers.0.self_attn.v_proj.lora_A.default.weight"
+            ]
+            return out
+
+        model.state_dict = new_state_dict
+        model.save_pretrained(tmp_path)
+        del model
+
+        model = self._load_base_model()
+        model = PeftModel.from_pretrained(model, tmp_path)
+        assert any("unexpected adapter keys" in str(w.message) for w in recwarn.list)
+        # the adapter name segment is stripped from the reported key (it's re-inserted on load, not part of the file)
+        assert any("extra_weight" in str(w.message) for w in recwarn.list)
+
+
+class TestStrictAdapterCheck:
+    """Tests for the `strict_adapter_check` argument to `load_adapter` and `from_pretrained`. See issue 3804."""
+
+    model_id = "peft-internal-testing/tiny-random-OPTForCausalLM"
+    some_key = "base_model.model.model.decoder.layers.0.self_attn.v_proj.lora_A.default.weight"
+    extra_key = "base_model.model.model.decoder.layers.0.self_attn.v_proj.lora_A.default.extra_weight"
+
+    def _load_base_model(self, model_id=None):
+        model_id = model_id or self.model_id
+        with hub_online_once(model_id):
+            return AutoModelForCausalLM.from_pretrained(model_id)
+
+    @pytest.fixture
+    def model(self):
+        return get_peft_model(self._load_base_model(), LoraConfig())
+
+    @pytest.fixture
+    def state_dict(self, model):
+        return model.state_dict()
+
+    @pytest.fixture
+    def state_dict_missing_key(self, state_dict):
+        return {k: v for k, v in state_dict.items() if k != self.some_key}
+
+    @pytest.fixture
+    def state_dict_unexpected_key(self, state_dict):
+        return {**state_dict, self.extra_key: state_dict[self.some_key]}
+
+    @pytest.fixture
+    def state_dict_missing_and_unexpected_key(self, state_dict):
+        out = {k: v for k, v in state_dict.items() if k != self.some_key}
+        out[self.extra_key] = state_dict[self.some_key]
+        return out
+
+    @staticmethod
+    def _save_with_state_dict(model, state_dict, path):
+        # save_pretrained reads model.state_dict(), so overriding it writes a checkpoint with the desired defect
+        model.state_dict = lambda: state_dict
+        model.save_pretrained(path)
+
+    def test_load_adapter_strict_adapter_check_passes_on_clean_load(self, model, tmp_path):
+        model.save_pretrained(tmp_path)
+        model = get_peft_model(self._load_base_model(), LoraConfig())
+        # should not raise
+        model.load_adapter(tmp_path, adapter_name="other", strict_adapter_check="error")
+
+    def test_load_adapter_strict_adapter_check_raises_on_missing_key(self, model, state_dict_missing_key, tmp_path):
+        self._save_with_state_dict(model, state_dict_missing_key, tmp_path)
+
+        model = get_peft_model(self._load_base_model(), LoraConfig())
+        with pytest.raises(RuntimeError, match="missing adapter keys"):
+            model.load_adapter(tmp_path, adapter_name="other", strict_adapter_check="error")
+        # without strict_adapter_check, the same checkpoint loads and does not raise
+        model.load_adapter(tmp_path, adapter_name="other")
+
+    def test_load_adapter_strict_adapter_check_raises_on_unexpected_key(
+        self, model, state_dict_unexpected_key, tmp_path
+    ):
+        self._save_with_state_dict(model, state_dict_unexpected_key, tmp_path)
+
+        model = get_peft_model(self._load_base_model(), LoraConfig())
+        with pytest.raises(RuntimeError, match="unexpected adapter keys"):
+            model.load_adapter(tmp_path, adapter_name="other", strict_adapter_check="error")
+        # without strict_adapter_check, the same checkpoint loads and does not raise
+        model.load_adapter(tmp_path, adapter_name="other")
+
+    def test_load_adapter_strict_adapter_check_raises_on_missing_and_unexpected_key(
+        self, model, state_dict_missing_and_unexpected_key, tmp_path
+    ):
+        self._save_with_state_dict(model, state_dict_missing_and_unexpected_key, tmp_path)
+
+        model = get_peft_model(self._load_base_model(), LoraConfig())
+        # both problems are reported in the same error
+        with pytest.raises(RuntimeError, match="missing adapter keys.*unexpected adapter keys"):
+            model.load_adapter(tmp_path, adapter_name="other", strict_adapter_check="error")
+        model.load_adapter(tmp_path, adapter_name="other")
+
+    def test_load_adapter_default_warns_and_does_not_raise(self, model, state_dict_missing_key, tmp_path):
+        self._save_with_state_dict(model, state_dict_missing_key, tmp_path)
+
+        model = get_peft_model(self._load_base_model(), LoraConfig())
+        # the default is strict_adapter_check="warn": load_adapter itself warns, and does not raise
+        with pytest.warns(UserWarning, match="Found missing adapter keys"):
+            result = model.load_adapter(tmp_path, adapter_name="other")
+        # loading under a new adapter name re-inserts that name into the reported key
+        assert self.some_key.replace(".default.", ".other.") in result.missing_keys
+
+    def test_load_adapter_strict_adapter_check_ignore_is_silent(
+        self, recwarn, model, state_dict_missing_and_unexpected_key, tmp_path
+    ):
+        self._save_with_state_dict(model, state_dict_missing_and_unexpected_key, tmp_path)
+
+        model = get_peft_model(self._load_base_model(), LoraConfig())
+        result = model.load_adapter(tmp_path, adapter_name="other", strict_adapter_check="ignore")
+        assert not any("adapter keys" in str(w.message) for w in recwarn.list)
+        # the load result is still returned, so callers can inspect it themselves
+        assert result.missing_keys and result.unexpected_keys
+
+    def test_load_adapter_strict_adapter_check_no_warning_on_clean_load(self, recwarn, model, tmp_path):
+        model.save_pretrained(tmp_path)
+        model = get_peft_model(self._load_base_model(), LoraConfig())
+        model.load_adapter(tmp_path, adapter_name="other")
+        assert not any("adapter keys" in str(w.message) for w in recwarn.list)
+
+    @pytest.mark.parametrize("bad_value", [True, False, "strict", None])
+    def test_strict_adapter_check_invalid_value_raises(self, model, bad_value, tmp_path):
+        model.save_pretrained(tmp_path)
+        model = get_peft_model(self._load_base_model(), LoraConfig())
+        with pytest.raises(ValueError, match="strict_adapter_check must be one of"):
+            model.load_adapter(tmp_path, adapter_name="other", strict_adapter_check=bad_value)
+
+    def test_from_pretrained_strict_adapter_check_ignore_is_silent(
+        self, recwarn, model, state_dict_missing_key, tmp_path
+    ):
+        self._save_with_state_dict(model, state_dict_missing_key, tmp_path)
+
+        PeftModel.from_pretrained(self._load_base_model(), tmp_path, strict_adapter_check="ignore")
+        assert not any("adapter keys" in str(w.message) for w in recwarn.list)
+
+    def test_from_pretrained_strict_adapter_check_raises(self, model, state_dict_missing_key, tmp_path):
+        self._save_with_state_dict(model, state_dict_missing_key, tmp_path)
+
+        base = self._load_base_model()
+        with pytest.raises(RuntimeError, match="missing adapter keys"):
+            PeftModel.from_pretrained(base, tmp_path, strict_adapter_check="error")
+
+    def test_strict_adapter_check_ignores_shared_and_prompt_encoder_keys(self, tmp_path):
+        # VB-LoRA's shared vector bank and the prompt encoder path must not trip strict_adapter_check: these are
+        # expected to differ from a plain per-layer key comparison for structural reasons, not load problems.
+        config = VBLoRAConfig(target_modules=["q_proj", "v_proj"], vector_length=1, num_vectors=2)
+        model = get_peft_model(self._load_base_model(), config)
+        model.save_pretrained(tmp_path)
+        del model
+
+        # should not raise: vblora_vector_bank round-trips correctly, nothing structurally missing/unexpected
+        PeftModel.from_pretrained(self._load_base_model(), tmp_path, strict_adapter_check="error")
+
+    def test_strict_adapter_check_ignores_prompt_tuning_keys(self, tmp_path):
+        # Plain prompt tuning: the prompt encoder's state (prompt_embeddings) is loaded through
+        # BasePromptEncoder._load_adapter_state_dict, not model.load_state_dict, and must not trip
+        # strict_adapter_check.
+        config = PromptTuningConfig(task_type="CAUSAL_LM", num_virtual_tokens=4)
+        model = get_peft_model(self._load_base_model(), config)
+        model.save_pretrained(tmp_path)
+        del model
+
+        # should not raise
+        PeftModel.from_pretrained(self._load_base_model(), tmp_path, strict_adapter_check="error")
+
+    def test_strict_adapter_check_ignores_multitask_prompt_tuning_keys(self, tmp_path):
+        # MultitaskPromptTuning loads prefix_task_cols and prefix_task_rows through the prompt encoder in addition to
+        # prompt_embeddings, none of them backed by a real model.load_state_dict path. Checking only for the literal
+        # key "prompt_embeddings" would wrongly flag them, the general rule is that every prompt learning key loaded
+        # this way is a flat, top-level key with no "." in it.
+        model_id = "peft-internal-testing/tiny-random-LlamaForCausalLM"
+        config = MultitaskPromptTuningConfig(task_type="CAUSAL_LM", num_virtual_tokens=4, num_tasks=1)
+        model = get_peft_model(self._load_base_model(model_id), config)
+        model.save_pretrained(tmp_path)
+        del model
+
+        # should not raise
+        PeftModel.from_pretrained(self._load_base_model(model_id), tmp_path, strict_adapter_check="error")
 
 
 class TestNamingConflictWarning:
@@ -7846,3 +8094,74 @@ class TestAdapterNameCollisionFiltering:
             module_name = key.rpartition(".")[0]
             weight = model.get_submodule(module_name)["lora_A"].weight
             assert torch.equal(lora_a_state_dict[key], weight)
+
+
+class TestActivationSteeringInitialization:
+    @pytest.fixture
+    def model(self):
+        block = nn.Sequential()
+        block.add_module("down_proj", nn.Linear(3, 2, bias=False))
+        model = nn.Sequential()
+        model.add_module("block", block)
+        return model
+
+    def get_config(self, **kwargs):
+        spec = {"indices": [0], "init_val": -1.0}
+        spec.update(kwargs)
+        return ActivationSteeringConfig(steering_pattern={"block.down_proj": spec})
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"indices": []},
+            {"indices": [0, 0]},
+            {"indices": [-1]},
+            {"init_val": float("nan")},
+            {"indices": [0, 1], "init_val": [1.0]},
+            {"dose": 1.0},
+        ],
+    )
+    def test_invalid_steering_configuration_raises(self, kwargs):
+        with pytest.raises(ValueError):
+            self.get_config(**kwargs)
+
+    def test_missing_targets_raise(self):
+        with pytest.raises(ValueError, match="Specify `target_modules`"):
+            ActivationSteeringConfig()
+
+    def test_invalid_dose_unit_raises(self):
+        with pytest.raises(ValueError, match="dose_unit"):
+            ActivationSteeringConfig(target_modules=["down_proj"], dose_unit="residual")
+
+    def test_steering_pattern_is_the_only_target(self, model):
+        config = self.get_config()
+        assert config.target_modules is None
+        model = get_peft_model(model, config)
+        assert model.base_model.targeted_module_names == ["block.down_proj"]
+        # target_modules stays unset, so the saved config has the steering pattern as its only targets.
+        assert model.peft_config["default"].target_modules is None
+
+    @pytest.mark.parametrize(
+        "kwargs", [{"target_modules": ["down_proj"]}, {"layers_to_transform": [0]}, {"exclude_modules": ["up_proj"]}]
+    )
+    def test_target_filters_with_steering_pattern_raise(self, kwargs):
+        pattern = {"block.down_proj": {"indices": [0], "init_val": 1.0}}
+        with pytest.raises(ValueError, match="cannot be combined with `steering_pattern`"):
+            ActivationSteeringConfig(steering_pattern=pattern, **kwargs)
+
+    @pytest.mark.parametrize(
+        "target,indices",
+        [("missing.down_proj", [0]), ("block.missing", [0]), ("block.down_proj", [3])],
+    )
+    def test_unknown_target_or_neuron_raises(self, model, target, indices):
+        config = ActivationSteeringConfig(steering_pattern={target: {"indices": indices, "init_val": 1.0}})
+        with pytest.raises(ValueError):
+            get_peft_model(model, config)
+
+    def test_encoder_decoder_model_raises(self):
+        model_id = "peft-internal-testing/tiny-random-BartForConditionalGeneration"
+        with hub_online_once(model_id):
+            model = AutoModelForSeq2SeqLM.from_pretrained(model_id)
+        config = ActivationSteeringConfig(target_modules=["fc2"])
+        with pytest.raises(ValueError, match="encoder-decoder"):
+            get_peft_model(model, config)

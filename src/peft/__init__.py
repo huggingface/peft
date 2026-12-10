@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-__version__ = "0.21.3.dev0"
+__version__ = "1.0.0.dev0"
 
 from .auto import (
     MODEL_TYPE_TO_PEFT_MODEL_MAPPING,
@@ -47,6 +47,8 @@ from .peft_model import (
     get_model_status,
 )
 from .tuners import (
+    ActivationSteeringConfig,
+    ActivationSteeringModel,
     AdaLoraConfig,
     AdaLoraModel,
     AdamssConfig,
@@ -177,6 +179,7 @@ from .utils import (
     load_peft_weights,
     prepare_model_for_kbit_training,
     replace_lora_weights_loftq,
+    replace_lora_weights_pissa,
     set_base_model_state_dict,
     set_peft_model_state_dict,
     shift_tokens_right,
@@ -189,6 +192,8 @@ __all__ = [
     "PEFT_TYPE_TO_MIXED_MODEL_MAPPING",
     "PEFT_TYPE_TO_TUNER_MAPPING",
     "TRANSFORMERS_MODELS_TO_PREFIX_TUNING_POSTPROCESS_MAPPING",
+    "ActivationSteeringConfig",
+    "ActivationSteeringModel",
     "AdaLoraConfig",
     "AdaLoraModel",
     "AdamssConfig",
@@ -336,6 +341,7 @@ __all__ = [
     "preprocess_loraga",
     "prompt_embeddings_from_past_key_values",
     "replace_lora_weights_loftq",
+    "replace_lora_weights_pissa",
     "save_as_lora",
     "set_base_model_state_dict",
     "set_peft_model_state_dict",

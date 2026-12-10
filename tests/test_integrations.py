@@ -12,11 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import functools
-import inspect
 import re
 
-import packaging.version
 import pytest
 import torch
 import transformers
@@ -110,95 +107,22 @@ class TestInitEmptyWeights:
         assert all(p.device == expected for p in mlp1.parameters())
 
 
-# TODO Remove this once patch_moe_parameter_targeting is removed from Transformers
-@pytest.fixture(params=[False, True], ids=["without_transformers_moe_patch", "with_transformers_moe_patch"])
-def _transformers_moe_patch(request):
-    """Parametrize tests over the MoE parameter-targeting patch being active/inactive.
-
-    The transformers patch `patch_moe_parameter_targeting` could hide a bug in PEFT when it comes to detecting the
-    correct in_features/out_features of a 3-dim MoE parameter. The patch is applied by transformers when their
-    `load_adapter` method is being called. Therefore, the order in which the tests were executed could hide or surface
-    the bug.
-
-    With this fixture, we ensure that each test is run twice, once without and once with the patch. This should mirror
-    real world usage, where the patch may or may not be active. At fixture exit, the patch is always removed.
-
-    For details, see discussion in #3165
-
-    """
-    try:
-        from transformers.integrations.peft import patch_moe_parameter_targeting
-    except (ImportError, AttributeError):
-        patch_moe_parameter_targeting = None
-
-    should_patch = request.param
-
-    if should_patch and patch_moe_parameter_targeting is None:
-        pytest.skip(
-            "Transformers patch_moe_parameter_targeting no longer exists; skipping the 'patched' test variant."
-        )
-
-    is_patched = hasattr(lora.layer.ParamWrapper.update_layer, "__wrapped__")
-    orig_update_layer = inspect.unwrap(lora.layer.ParamWrapper.update_layer)
-
-    def new_update_layer(layer, *args, **kwargs):
-        # this is copied 1:1 from transformers:
-        # https://github.com/huggingface/transformers/blob/bc7ee236fca35e771b6b393178a192add1469243/src/transformers/integrations/peft.py#L394-L401
-        did_swap = getattr(layer, "_did_swap_in_out_features", False)
-        if not did_swap and layer.parameter_name in ("down_proj", "gate_up_proj"):
-            tmp_in_features = layer.in_features
-            layer.in_features = layer.out_features
-            layer.out_features = tmp_in_features
-            layer._did_swap_in_out_features = True
-        return orig_update_layer(layer, *args, **kwargs)
-
-    # 4 cases:
-    # should_patch | is_patched
-    #         true |       true
-    #         true |      false
-    #        false |       true
-    #        false |      false
-
-    if not should_patch and not is_patched:
-        yield
-        return
-
-    if not should_patch and is_patched:
-        lora.layer.ParamWrapper.update_layer = orig_update_layer
-        yield
-        return
-
-    if should_patch and is_patched:
-        try:
-            yield
-        finally:
-            lora.layer.ParamWrapper.update_layer = orig_update_layer
-        return
-
-    if should_patch and not is_patched:
-        try:
-            lora.layer.ParamWrapper.update_layer = functools.wraps(lora.layer.ParamWrapper.update_layer)(
-                new_update_layer
-            )
-            yield
-        finally:
-            lora.layer.ParamWrapper.update_layer = orig_update_layer
-        return
-    # this is unreachable
-
-
-@pytest.mark.skipif(
-    packaging.version.parse(transformers.__version__) < packaging.version.parse("5.4.0"),
-    reason="PEFT weight conversion is fixed in transformers 5.4.0",
-)
-@pytest.mark.usefixtures("_transformers_moe_patch")  # TODO remove once patch_moe_parameter_targeting is removed
 class TestTransformersV5:
     """Unit tests intended to test proper working of PEFT with Transformers v5"""
 
     torch_device = infer_device()
 
     @pytest.fixture
-    def expected_logits(self):
+    def model_dtype(self):
+        # float16 is much slower than float32 on CPU for some ops, e.g. the baddbmm that folds the LoRA factors into
+        # the expert weights here. These tests only check the logits of the converted weights, so the dtype of the
+        # forward pass is irrelevant; on accelerators, keep the dtype of the checkpoint.
+        if self.torch_device == "cpu":
+            return torch.float32
+        return torch.float16
+
+    @pytest.fixture
+    def expected_logits(self, model_dtype):
         # original logits were:
         # tensor([[[ 0.2676,  0.3870,  0.2956,  ...,  0.4624,  0.1966,  0.2539],
         #          [-0.6706, -0.0969, -0.6240,  ..., -0.0201,  0.7099, -0.3099],
@@ -214,10 +138,10 @@ class TestTransformersV5:
                 [-0.6706, -0.0969, -0.6240],
                 [0.0663, 0.1653, 0.7189],
             ]
-        ).to(device=self.torch_device, dtype=torch.float16)
+        ).to(device=self.torch_device, dtype=model_dtype)
         return expected_logits_0_to_3
 
-    def test_mixtral_v4_lora_weight_conversion_transformers_load_adapter(self, expected_logits):
+    def test_mixtral_v4_lora_weight_conversion_transformers_load_adapter(self, expected_logits, model_dtype):
         # Load a PEFT adapter trained with transformers v4 on Mixtral, which now has converted weights (MoE), using the
         # Transformers integration (model.load_adapter).
         inputs = torch.arange(10).view(1, -1).to(device=self.torch_device)
@@ -225,7 +149,7 @@ class TestTransformersV5:
         lora_id = "peft-internal-testing/mixtral-pre-v5-lora"
 
         with hub_online_once(model_id):
-            model = AutoModelForCausalLM.from_pretrained(model_id)
+            model = AutoModelForCausalLM.from_pretrained(model_id, dtype=model_dtype)
 
         # test AutoModel.load_adapter
         model.load_adapter(lora_id)
@@ -237,7 +161,7 @@ class TestTransformersV5:
         atol, rtol = 1e-3, 1e-4
         assert torch.allclose(output[0, :3, :3], expected_logits, atol=atol, rtol=rtol)
 
-    def test_mixtral_v4_lora_weight_conversion_peft_model_from_pretrained(self, expected_logits):
+    def test_mixtral_v4_lora_weight_conversion_peft_model_from_pretrained(self, expected_logits, model_dtype):
         # Load a PEFT adapter trained with transformers v4 on Mixtral, which now has converted weights (MoE), using
         # PeftModel.from_pretrained
         inputs = torch.arange(10).view(1, -1).to(device=self.torch_device)
@@ -245,7 +169,7 @@ class TestTransformersV5:
         lora_id = "peft-internal-testing/mixtral-pre-v5-lora"
 
         with hub_online_once(model_id):
-            model = AutoModelForCausalLM.from_pretrained(model_id).to(self.torch_device)
+            model = AutoModelForCausalLM.from_pretrained(model_id, dtype=model_dtype).to(self.torch_device)
 
         # test PeftModel.from_pretrained
         model = PeftModel.from_pretrained(model, lora_id)
@@ -256,14 +180,14 @@ class TestTransformersV5:
         atol, rtol = 1e-3, 1e-4
         assert torch.allclose(output[0, :3, :3], expected_logits, atol=atol, rtol=rtol)
 
-    def test_mixtral_v4_lora_weight_conversion_peft_model_load_adapter(self, expected_logits):
+    def test_mixtral_v4_lora_weight_conversion_peft_model_load_adapter(self, expected_logits, model_dtype):
         # Same as the previous test, but using PeftModel.load_adapter
         inputs = torch.arange(10).view(1, -1).to(device=self.torch_device)
         model_id = "hf-internal-testing/Mixtral-tiny"
         lora_id = "peft-internal-testing/mixtral-pre-v5-lora"
 
         with hub_online_once(model_id):
-            model = AutoModelForCausalLM.from_pretrained(model_id).to(self.torch_device)
+            model = AutoModelForCausalLM.from_pretrained(model_id, dtype=model_dtype).to(self.torch_device)
 
         # create a PeftModel instance
         model = get_peft_model(model, LoraConfig(target_modules=["q_proj"]))
@@ -276,21 +200,21 @@ class TestTransformersV5:
         atol, rtol = 1e-3, 1e-4
         assert torch.allclose(output[0, :3, :3], expected_logits, atol=atol, rtol=rtol)
 
-    def test_mixtral_save_load_roundtrip(self, expected_logits, tmp_path):
+    def test_mixtral_save_load_roundtrip(self, expected_logits, model_dtype, tmp_path):
         # Load the v4 checkpoint with PEFT, save it (now v5 format) and load it again
         inputs = torch.arange(10).view(1, -1).to(device=self.torch_device)
         model_id = "hf-internal-testing/Mixtral-tiny"
         lora_id = "peft-internal-testing/mixtral-pre-v5-lora"
 
         with hub_online_once(model_id):
-            model = AutoModelForCausalLM.from_pretrained(model_id).to(self.torch_device)
+            model = AutoModelForCausalLM.from_pretrained(model_id, dtype=model_dtype).to(self.torch_device)
 
         model = PeftModel.from_pretrained(model, lora_id)
         model.save_pretrained(tmp_path)
         del model
 
         with hub_online_once(model_id):
-            model = AutoModelForCausalLM.from_pretrained(model_id).to(self.torch_device)
+            model = AutoModelForCausalLM.from_pretrained(model_id, dtype=model_dtype).to(self.torch_device)
         model = PeftModel.from_pretrained(model, tmp_path)
 
         with torch.inference_mode():
@@ -300,13 +224,13 @@ class TestTransformersV5:
         atol, rtol = 1e-3, 1e-4
         assert torch.allclose(output[0, :3, :3], expected_logits, atol=atol, rtol=rtol)
 
-    def test_add_lora_to_mixtral_v5_works(self):
+    def test_add_lora_to_mixtral_v5_works(self, model_dtype):
         # Ensure that using LoRA directly with a v5 model still works
         inputs = torch.arange(10).view(1, -1).to(device=self.torch_device)
         model_id = "hf-internal-testing/Mixtral-tiny"
 
         with hub_online_once(model_id):
-            model = AutoModelForCausalLM.from_pretrained(model_id).to(self.torch_device)
+            model = AutoModelForCausalLM.from_pretrained(model_id, dtype=model_dtype).to(self.torch_device)
         with torch.inference_mode():
             output_base = model(inputs).logits
 
@@ -358,7 +282,7 @@ class TestTransformersV5:
         # It can happen that a model returns an entry for get_checkpoint_conversion_mapping but there is nothing further
         # to do because no weights are being fused (e.g. only renamed). In that case, we have no entry in
         # _MOE_TARGET_MODULE_MAPPING. The bug was that we would call dict.__getitem__ instead of dict.get.
-        model_id = "trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration"
+        model_id = "peft-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration"
         with hub_online_once(model_id):
             model = AutoModelForImageTextToText.from_pretrained(model_id)
             config = LoraConfig(target_modules=["q_proj", "v_proj"])
@@ -371,7 +295,7 @@ class TestTransformersV5:
         # https://github.com/huggingface/trl/issues/5428
         # Targeting up_proj but not gate_proj must raise -- they are fused into gate_up_proj. Covers the list and regex
         # paths and guards the error-message handling. See `test_qwen3_moe_works` for a valid config.
-        model_id = "trl-internal-testing/tiny-Qwen3MoeForCausalLM"
+        model_id = "peft-internal-testing/tiny-Qwen3MoeForCausalLM"
         with hub_online_once(model_id):
             model = AutoModelForCausalLM.from_pretrained(model_id)
             msg = re.escape(
@@ -384,7 +308,7 @@ class TestTransformersV5:
     def test_qwen3_moe_works(self):
         # https://github.com/huggingface/trl/issues/5428
         # When correctly targeting both up and gate projection, there should be no error (see previous test)
-        model_id = "trl-internal-testing/tiny-Qwen3MoeForCausalLM"
+        model_id = "peft-internal-testing/tiny-Qwen3MoeForCausalLM"
         with hub_online_once(model_id):
             model = AutoModelForCausalLM.from_pretrained(model_id)
             # target up_proj and gate_proj
@@ -403,7 +327,7 @@ class TestTransformersV5:
     def test_qwen3_moe_regex_target_modules_works(self, regex):
         # Regression test for https://github.com/huggingface/peft/issues/3229: the conversion used to `set()` the regex
         # string, splitting it into characters. It is now resolved to concrete names against the model.
-        model_id = "trl-internal-testing/tiny-Qwen3MoeForCausalLM"
+        model_id = "peft-internal-testing/tiny-Qwen3MoeForCausalLM"
         with hub_online_once(model_id):
             model = AutoModelForCausalLM.from_pretrained(model_id)
             peft_model = get_peft_model(model, LoraConfig(target_modules=regex))  # does not raise
@@ -421,7 +345,7 @@ class TestTransformersV5:
 
     def test_qwen3_moe_single_attention_regex_target_modules_works(self):
         # A regex resolving to a single attention projection (no experts) converts cleanly: nothing moves to parameters.
-        model_id = "trl-internal-testing/tiny-Qwen3MoeForCausalLM"
+        model_id = "peft-internal-testing/tiny-Qwen3MoeForCausalLM"
         with hub_online_once(model_id):
             model = AutoModelForCausalLM.from_pretrained(model_id)
             peft_model = get_peft_model(model, LoraConfig(target_modules=r".*\.q_proj"))  # does not raise
@@ -441,7 +365,7 @@ class TestTransformersV5:
         # "all-linear" is matched by module type, not as a regex. On v4 the experts *and* the router `gate` were
         # nn.Linear, so "all-linear" targeted them; after fusion the experts are stacked parameters and the router is a
         # custom module, so "all-linear" must still carry all of them into target_parameters (gate -> gate.weight).
-        model_id = "trl-internal-testing/tiny-Qwen3MoeForCausalLM"
+        model_id = "peft-internal-testing/tiny-Qwen3MoeForCausalLM"
         with hub_online_once(model_id):
             model = AutoModelForCausalLM.from_pretrained(model_id)
             peft_model = get_peft_model(model, LoraConfig(target_modules="all-linear"))  # does not raise
@@ -467,7 +391,7 @@ class TestTransformersV5:
         # Save/reload a regex-targeted adapter. Reload re-runs the conversion on the already-converted config, so this
         # also guards idempotency.
         inputs = torch.arange(10).view(1, -1).to(self.torch_device)
-        model_id = "trl-internal-testing/tiny-Qwen3MoeForCausalLM"
+        model_id = "peft-internal-testing/tiny-Qwen3MoeForCausalLM"
         regex = r"^(model(?=\.).*\.(q_proj|k_proj|v_proj|gate_proj|up_proj|down_proj))$"
 
         with hub_online_once(model_id):
@@ -514,6 +438,12 @@ class TestTransformersV5:
     }
     _moe_dense_shared_kwargs = {
         "qwen3_moe": {"num_experts": 4, "num_experts_per_tok": 2, "mlp_only_layers": [0]},
+        "qwen2_moe": {
+            "num_experts": 4,
+            "num_experts_per_tok": 2,
+            "mlp_only_layers": [0],
+            "shared_expert_intermediate_size": 16,
+        },
         "qwen3_next": {
             "num_experts": 4,
             "num_experts_per_tok": 2,
@@ -617,3 +547,21 @@ class TestTransformersV5:
         for layer_prefix in ["model.layers.0.mlp", "model.layers.1.mlp.shared_experts"]:
             for proj in ["gate_proj", "up_proj", "down_proj"]:
                 assert f"{layer_prefix}.{proj}" in targeted_modules
+
+    def test_qwen2_moe_all_linear_save_load_roundtrip(self, tmp_path):
+        # https://github.com/huggingface/peft/issues/3801
+        # qwen2_moe was dropped from transformers' conversion mapping, so "all-linear" silently skipped its experts.
+        inputs = torch.arange(10).view(1, -1)
+        model = self._get_tiny_moe_model("qwen2_moe")
+        peft_model = get_peft_model(model, LoraConfig(r=2, target_modules="all-linear", init_lora_weights=False))
+        assert {"gate.weight", "gate_up_proj", "down_proj"} <= set(peft_model.peft_config["default"].target_parameters)
+        with torch.inference_mode():
+            logits_before = peft_model(inputs).logits
+        peft_model.save_pretrained(tmp_path)
+
+        reloaded = PeftModel.from_pretrained(self._get_tiny_moe_model("qwen2_moe"), tmp_path)
+        with torch.inference_mode():
+            logits_after = reloaded(inputs).logits
+
+        assert torch.allclose(logits_before, logits_after, atol=1e-5, rtol=1e-5)
+        assert set(reloaded.targeted_parameter_names) == set(peft_model.targeted_parameter_names)

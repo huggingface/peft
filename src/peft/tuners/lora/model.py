@@ -19,20 +19,18 @@ import os
 import re
 import warnings
 from contextlib import contextmanager
-from dataclasses import replace
-from functools import partial, reduce
+from dataclasses import dataclass, replace
+from functools import cached_property, partial, reduce
 from typing import Literal, Optional, Union
 
 import packaging.version
 import torch
-import transformers
 from torch import nn
 
 from peft.import_utils import (
     is_bnb_4bit_available,
     is_bnb_available,
     is_transformers_dtensor_tp,
-    is_transformers_ge_v5_4_0,
     is_transformers_ge_v5_17_0,
 )
 from peft.tuners.tuners_utils import (
@@ -63,7 +61,16 @@ from .eetq import dispatch_eetq
 from .gptq import dispatch_gptq
 from .hqq import dispatch_hqq
 from .inc import dispatch_inc
-from .layer import Embedding, LoraLayer, MultiheadAttention, ParamWrapper, _ConvNd, dispatch_default
+from .layer import (
+    _LINEAR_SUPPORTED_TP_PLANS,
+    _SUPPORTED_TP_PLANS,
+    Embedding,
+    LoraLayer,
+    MultiheadAttention,
+    ParamWrapper,
+    _ConvNd,
+    dispatch_default,
+)
 from .te import dispatch_transformer_engine
 from .torchao import dispatch_torchao
 from .tp_layer import dispatch_megatron
@@ -130,14 +137,22 @@ def get_tp_plan_and_mesh(model, current_key: str):
 def add_lora_tp_hooks_dtensor(tp_module: nn.Module, tp_plan_name: str, device_mesh, *, module_name: str) -> None:
     from transformers.distributed.tensor_parallel import ALL_PARALLEL_STYLES
 
-    style = ALL_PARALLEL_STYLES[tp_plan_name]
-    if tp_plan_name not in ("colwise", "rowwise"):
-        raise ValueError(f"Unsupported TP plan {tp_plan_name} for LoRA: only colwise and rowwise are supported.")
+    if tp_plan_name not in _LINEAR_SUPPORTED_TP_PLANS:
+        raise ValueError(
+            f"Unsupported TP plan {tp_plan_name} for LoRA linear hooks. "
+            f"Supported plans: {', '.join(_LINEAR_SUPPORTED_TP_PLANS)}."
+        )
 
+    style = ALL_PARALLEL_STYLES[tp_plan_name]
     for p_name, _ in list(tp_module.named_parameters(recurse=False)):
         style.validate_param(tp_module, p_name, device_mesh, parameter_name=f"{module_name}.{p_name}")
         style.shard_param(tp_module, p_name, device_mesh)
     style.install_forward(tp_module, device_mesh)
+
+
+@dataclass
+class _AdapterGradientSync:
+    enabled: bool = True
 
 
 class LoraModel(BaseTuner):
@@ -148,7 +163,7 @@ class LoraModel(BaseTuner):
 
     Args:
         model ([`torch.nn.Module`]): The model to be adapted.
-        config ([`LoraConfig`]): The configuration of the Lora model.
+        peft_config ([`LoraConfig`]): The configuration of the Lora model.
         adapter_name (`str`): The name of the adapter, defaults to `"default"`.
         low_cpu_mem_usage (`bool`, `optional`, defaults to `False`):
             Create empty adapter weights on meta device. Useful to speed up the loading process.
@@ -216,6 +231,27 @@ class LoraModel(BaseTuner):
     prefix: str = "lora_"
     tuner_layer_cls = LoraLayer
     target_module_mapping = TRANSFORMERS_MODELS_TO_LORA_TARGET_MODULES_MAPPING
+
+    @cached_property
+    def _adapter_gradient_sync(self):
+        return _AdapterGradientSync()
+
+    @contextmanager
+    def no_sync_adapter_gradients(self):
+        """
+        Accumulate LoRA gradients locally across microbatches when using FSDP2.
+
+        By default, each backward pass averages adapter gradients across replicas. To communicate once per optimizer
+        step, wrap all but the final backward pass in this context on every rank. Run the final backward outside the
+        context so it averages the accumulated gradients before gradient clipping or the optimizer step.
+        """
+        state = self._adapter_gradient_sync
+        previous = state.enabled
+        state.enabled = False
+        try:
+            yield
+        finally:
+            state.enabled = previous
 
     def _prepare_model(self, peft_config: LoraConfig, model: nn.Module):
         r"""
@@ -319,6 +355,7 @@ class LoraModel(BaseTuner):
         except AttributeError:
             pass
 
+        # TODO: Remove AQLM config handling in PEFT v1.2.
         quant_methods = ["gptq", "aqlm", "awq"]
         for quant_method in quant_methods:
             quantization_config = get_quantization_config(self.model, method=quant_method)
@@ -378,18 +415,8 @@ class LoraModel(BaseTuner):
 
         # If the module has a tp_plan, we add hooks to the LoRA layers to make sure they respect the plan
         if tp_plan is not None:
-            if not is_transformers_ge_v5_4_0:
-                raise RuntimeError(
-                    "The base model is tensor-parallel sharded but the installed version of Transformers does not "
-                    "support LoRA with Tensor Parallelism. Please upgrade to transformers >= 5.4.0."
-                )
-
             if not is_transformers_dtensor_tp:
-                from transformers.integrations.tensor_parallel import (
-                    add_tensor_parallel_hooks_to_module,
-                )
-
-            _SUPPORTED_TP_PLANS = ("colwise", "rowwise", "embedding_rowwise")
+                from transformers.integrations.tensor_parallel import add_tensor_parallel_hooks_to_module
 
             if tp_plan == "colwise_gather_output" and is_transformers_dtensor_tp:
                 # The input and output of the base layer (e.g. lm_head) are replicated, so the LoRA layers are
@@ -429,7 +456,7 @@ class LoraModel(BaseTuner):
                             tp_layer_name,
                             device_mesh,
                         )
-                else:  # embedding_rowwise
+                elif tp_plan == "embedding_rowwise":
                     # TP hooks are  handled in the `_embed` method in lora/layer.py where they are explicitly called.
                     # Here we simply register the TP plans.
                     tp_plan_keys.append(f"{generic_key}.base_layer.weight")
@@ -447,6 +474,30 @@ class LoraModel(BaseTuner):
                         device_mesh=device_mesh,
                         tp_size=self.model._tp_size,
                     )
+
+        groups = self._get_fsdp_replica_groups()
+        if groups:
+            lora_module._lora_fsdp_replica_groups = groups
+            lora_module._adapter_gradient_sync = self._adapter_gradient_sync
+            lora_module._sync_fsdp_lora_weights(adapter_name)
+
+    def _get_fsdp_replica_groups(self):
+        if not getattr(self.model, "is_distributed_loading_by_transformers", False):
+            return ()
+
+        config = self.model.config.distributed_config
+        # Expert weights can use a separate mesh.
+        if config.ep_size > 1:
+            return ()
+
+        # Transformers versions before 5.23 support FSDP but do not have an HSDP replica dimension.
+        if getattr(config, "dp_replicate_size", 1) > 1:
+            mesh = self.model._mesh_manager.get_mesh(("dp_replicate", "fsdp"))
+        elif config.fsdp_size > 1:
+            mesh = self.model._device_mesh["fsdp"]
+        else:
+            return ()
+        return tuple(group for group in mesh.get_all_groups() if group.size() > 1)
 
     def _replace_module(self, parent, child_name, new_module, child):
         # override in LoraModel to handle quantized weights properly
@@ -466,6 +517,7 @@ class LoraModel(BaseTuner):
                 if hasattr(child, "qweight"):
                     weight = child.qweight
                 elif hasattr(child, "W_q"):
+                    # TODO: Remove HQQ device placement in PEFT v1.2.
                     weight = child.W_q
                 elif hasattr(child, "weight"):
                     weight = child.weight
@@ -513,6 +565,7 @@ class LoraModel(BaseTuner):
 
             dispatchers.append(dispatch_bnb_4bit)
 
+        # TODO: Remove the EETQ, AQLM, and HQQ LoRA dispatchers in PEFT v1.2.
         dispatchers.extend(
             [
                 dispatch_eetq,
@@ -557,14 +610,6 @@ class LoraModel(BaseTuner):
         hook_handles = []
 
         if alora_offsets is not None:
-            # TODO: remove once transformers 4.52 is no longer supported. Note that 4.52.0 is yanked, so 4.52.1
-            # is the first 4.52 release.
-            transformers_lt_4_52 = packaging.version.parse(transformers.__version__) < packaging.version.parse(
-                "4.52.1"
-            )
-            if transformers_lt_4_52:
-                raise ValueError("Using aLoRA requires transformers >= 4.52.1.")
-
             from transformers.modeling_layers import GradientCheckpointingLayer
 
             for n, layer in self.named_modules():
@@ -819,6 +864,9 @@ class LoraModel(BaseTuner):
         svd_driver: str | None = None,
         density: float | None = None,
         majority_sign_method: Literal["total", "frequency"] = "total",
+        svd_lowrank: bool = False,
+        svd_lowrank_q: int | None = None,
+        svd_lowrank_niter: int = 2,
     ) -> None:
         """
         This method adds a new adapter by merging the given adapters with the given weights.
@@ -861,6 +909,19 @@ class LoraModel(BaseTuner):
             majority_sign_method (`str`):
                 The method, should be one of ["total", "frequency"], to use to get the magnitude of the sign values.
                 Should be used with [`ties`, `ties_svd`, `dare_ties`, `dare_ties_svd`]
+            svd_lowrank (`bool`, *optional*):
+                Whether to use the randomized `torch.svd_lowrank` instead of `torch.linalg.svd` for the SVD based
+                combination types. This is much faster on large layers, since only the leading singular vectors are
+                computed. The result depends on the random number generator, so seed it for reproducible merges.
+                `svd_full_matrices` and `svd_driver` are ignored when this is enabled. Defaults to False.
+            svd_lowrank_q (`int`, *optional*):
+                Size of the subspace used by `torch.svd_lowrank`, must be at least the rank of the output adapter. If
+                None, the sum of the ranks of the merged adapters is used (but at least the output rank), capped at the
+                size of the layer. For `combination_type="svd"`, this default gives the same result as
+                `torch.linalg.svd` up to floating point precision, since the summed delta weight cannot have a higher
+                rank. Defaults to None.
+            svd_lowrank_niter (`int`, *optional*):
+                Number of subspace iterations performed by `torch.svd_lowrank`. Defaults to 2.
         """
 
         if adapter_name in list(self.peft_config.keys()):
@@ -871,6 +932,10 @@ class LoraModel(BaseTuner):
             combination_type=combination_type,
             svd_rank=svd_rank,
         )
+        if svd_lowrank and svd_lowrank_q is not None and svd_lowrank_q < new_rank:
+            raise ValueError(
+                f"svd_lowrank_q ({svd_lowrank_q}) must be at least the rank of the merged adapter ({new_rank})."
+            )
 
         # The scaling of each source adapter is already folded into the combined lora_A/lora_B weights below, so the
         # new adapter must have a scaling of exactly 1. With lora_alpha == r this only holds when use_rslora=False
@@ -945,6 +1010,9 @@ class LoraModel(BaseTuner):
                         svd_clamp,
                         full_matrices=svd_full_matrices,
                         driver=svd_driver,
+                        lowrank=svd_lowrank,
+                        lowrank_q=svd_lowrank_q,
+                        lowrank_niter=svd_lowrank_niter,
                     )
                 elif combination_type in ["linear", "ties", "dare_linear", "dare_ties", "magnitude_prune"]:
                     target_lora_A.data, target_lora_B.data = self._generalized_task_arithmetic_weighted_adapter(
@@ -973,6 +1041,9 @@ class LoraModel(BaseTuner):
         clamp=None,
         full_matrices=True,
         driver=None,
+        lowrank=False,
+        lowrank_q=None,
+        lowrank_niter=2,
     ):
         valid_adapters = []
         valid_weights = []
@@ -1009,7 +1080,15 @@ class LoraModel(BaseTuner):
             delta_weight = delta_weight.T
 
         # based on https://github.com/kohya-ss/sd-scripts/blob/main/networks/svd_merge_lora.py#L114-L131
-        U, S, Vh = torch.linalg.svd(delta_weight, full_matrices=full_matrices, driver=driver)
+        if lowrank:
+            if lowrank_q is None:
+                # for combination_type="svd", the weighted sum has rank <= sum(r), so this upper bound for q should give good precision
+                lowrank_q = max(sum(target.r[adapter] for adapter in valid_adapters), new_rank)
+                lowrank_q = min(lowrank_q, *delta_weight.shape)
+            U, S, V = torch.svd_lowrank(delta_weight, q=lowrank_q, niter=lowrank_niter)
+            Vh = V.mT
+        else:
+            U, S, Vh = torch.linalg.svd(delta_weight, full_matrices=full_matrices, driver=driver)
         U = U[:, :new_rank]
         S = S[:new_rank]
         U = U @ torch.diag(S)
@@ -1123,6 +1202,9 @@ class LoraModel(BaseTuner):
                 tensors_lora[name] = torch.cat(
                     [output_state_dict[name], -mutated_init_state_dict[".".join(name.split(".")[1:])]], dim=1
                 )
+            elif "lora_" not in name:
+                # weights that are not part of the LoRA update, e.g. modules_to_save, are kept as they are
+                tensors_lora[name] = output_state_dict[name]
 
         return tensors_lora
 
