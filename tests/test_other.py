@@ -1280,3 +1280,30 @@ class TestInferDevice:
         with pytest.raises(type(error), match=str(error)):
             load_peft_weights(str(tmp_path), device="cuda")
         assert devices == ["cuda"]
+
+
+class TestLoraSafeMergePrecision:
+    def test_safe_merge_matches_unsafe_merge_for_bf16_base_with_fp32_adapter(self):
+        # Regression test for #4325: safe_merge used to cast the FP32 delta weight to the base dtype before
+        # adding it, rounding twice. With a BF16 base weight of -1.0 and an FP32 delta of 1 + 2**-9, the
+        # residual 2**-9 is exactly representable in BF16, but pre-casting the delta to BF16 (1.0) cancelled
+        # it to 0.0, while the unsafe merge kept it.
+        def make_layer():
+            base = nn.Linear(1, 1, bias=False, dtype=torch.bfloat16)
+            model = get_peft_model(nn.Sequential(base), LoraConfig(r=1, lora_alpha=1, target_modules=["0"]))
+            layer = model.base_model.model[0]
+            layer.lora_A["default"].float()
+            layer.lora_B["default"].float()
+            with torch.no_grad():
+                base.weight.fill_(-1.0)
+                layer.lora_A["default"].weight.fill_(1.0 + 2**-9)
+                layer.lora_B["default"].weight.fill_(1.0)
+            return layer
+
+        safe_layer = make_layer()
+        unsafe_layer = make_layer()
+        safe_layer.merge(safe_merge=True)
+        unsafe_layer.merge(safe_merge=False)
+
+        assert safe_layer.get_base_layer().weight.item() == 2**-9
+        assert torch.equal(safe_layer.get_base_layer().weight, unsafe_layer.get_base_layer().weight)

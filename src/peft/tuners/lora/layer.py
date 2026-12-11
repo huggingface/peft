@@ -1143,7 +1143,10 @@ class Linear(nn.Module, LoraLayer):
                     orig_dtype = orig_weight.dtype
                     if active_adapter not in self.lora_variant:  # vanilla LoRA
                         delta_weight = self.get_delta_weight(active_adapter)
-                        orig_weight += delta_weight.to(orig_dtype)
+                        # Don't cast delta_weight to orig_dtype before adding: that rounds twice and can
+                        # cancel a residual that is exactly representable in orig_dtype, so safe_merge would
+                        # diverge from the unsafe merge below, which adds the delta as-is.
+                        orig_weight += delta_weight
                     else:
                         orig_weight = self.lora_variant[active_adapter].merge_safe(self, active_adapter, orig_weight)
 
