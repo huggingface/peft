@@ -7640,7 +7640,8 @@ class TestTrainableTokens:
     @require_non_cpu
     @pytest.mark.single_gpu_tests
     @pytest.mark.parametrize("standalone", [True, False])
-    def test_tied_output_head_cross_device(self, standalone):
+    @pytest.mark.parametrize("layer", ["embedding", "lm_head"])
+    def test_cross_device(self, standalone, layer):
         config = Qwen2Config(
             num_hidden_layers=2,
             hidden_size=32,
@@ -7660,14 +7661,16 @@ class TestTrainableTokens:
         # Execute the tied head on CPU instead of offloading its weights onto the GPU.
         model = dispatch_model(Qwen2ForCausalLM(config).eval(), device_map=device_map, main_device="cpu")
         assert model.model.norm.weight.device != model.lm_head.weight.device
-        inputs = torch.tensor([[6, 7, 8]])
+        inputs = torch.tensor([[6, 7, 8]], device=torch_device if layer == "embedding" else "cpu")
+        forward = model.get_input_embeddings() if layer == "embedding" else model
         with torch.inference_mode():
-            model(inputs)  # The base model handles the device transfer.
+            forward(inputs)  # The base layer handles the device transfer.
 
         if standalone:
             peft_config = TrainableTokensConfig(token_indices=[7, 8])
         else:
             peft_config = LoraConfig(target_modules=["q_proj"], trainable_token_indices=[7, 8])
         model = get_peft_model(model, peft_config).eval()
+        forward = model.get_input_embeddings() if layer == "embedding" else model
         with torch.inference_mode():
-            model(inputs)  # The active adapter must handle the same device transfer.
+            forward(inputs)  # The active adapter must handle the same device transfer.

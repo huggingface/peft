@@ -244,6 +244,8 @@ class TrainableTokensLayer(nn.Module, BaseTunerLayer):
             self._check_overlapping_tokens(active_adapters)
 
             W = self.get_merged_weights(active_adapters)
+            # Functional calls bypass the base layer's Accelerate hook, which would align the input device.
+            x = x.to(W.device)
 
             # Normally it should be very clear that we're wrapping Embedding layers but there are cases, such as
             # tying weights with an LM head where the layer we wrap is a Linear layer. Therefore we must choose
@@ -268,9 +270,8 @@ class TrainableTokensLayer(nn.Module, BaseTunerLayer):
                     result = result * embed_scale.to(result.dtype)
             elif isinstance(self.base_layer, torch.nn.Linear):
                 # Probably a tied adapter that wraps an LM head.
-                # F.linear bypasses the base layer's Accelerate hook, which would align the input device.
                 result = F.linear(
-                    input=x.to(W.device),
+                    input=x,
                     weight=W,
                     bias=self.base_layer.bias,
                 )
