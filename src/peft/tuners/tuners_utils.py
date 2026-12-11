@@ -2896,8 +2896,9 @@ def delete_adapter(
             if not new_adapters:
                 new_adapters = target.active_adapters[:]
 
-    # A layer can lose its last local adapter while other layers still have the active adapters. We still need to call
-    # set_adapter on it or else we can end up in an inconsistent state between adapters.
+    # A layer can lose its last local adapter while other layers still have the active adapters. Adapters that have all
+    # their active adapters removed need to be informed about other, still active adapters in order to not break the
+    # forward of these layers.
     if new_adapters:
         for layer in layers_switching_adapters:
             if layer.active_adapters != new_adapters:
