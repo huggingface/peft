@@ -54,11 +54,7 @@ from peft.utils import (
 from peft.utils.integrations import TpInfo
 from peft.utils.merge_utils import dare_linear, dare_ties, magnitude_prune, task_arithmetic, ties
 from peft.utils.other import get_pattern_key
-from peft.utils.save_and_load import (
-    _distribute_state_dict_like_parameters,
-    _gather_state_dict_for_save,
-    _maybe_shard_state_dict_for_tp,
-)
+from peft.utils.save_and_load import _maybe_shard_state_dict_for_tp
 
 from .aqlm import dispatch_aqlm
 from .awq import dispatch_awq
@@ -389,13 +385,11 @@ class LoraModel(BaseTuner):
             base_layer = target
             lora_module = new_module
 
-        if isinstance(lora_module, ParamWrapper):
-            if getattr(lora_module.lora_A[adapter_name].weight, "device_mesh", None) is not None:
-                # Parameter wrappers shard their low-rank factors to match the expert weight, not a Linear TP plan.
-                return
-
         tp_plan = getattr(base_layer, "_hf_tp_plan", None)
         device_mesh = getattr(base_layer, "_hf_device_mesh", None)
+        if isinstance(lora_module, ParamWrapper) and lora_module._has_distributed_factors(adapter_name):
+            # Parameter wrappers already match the base parameter's placements and do not use Linear TP hooks.
+            tp_plan = None
 
         # If the module has a tp_plan, we add hooks to the LoRA layers to make sure they respect the plan
         if tp_plan is not None:
@@ -1138,9 +1132,6 @@ class LoraModel(BaseTuner):
     def _get_adapter_state_dict(cls, model, config, adapter_name, state_dict, unwanted_adapter_names):
         to_return = super()._get_adapter_state_dict(model, config, adapter_name, state_dict, unwanted_adapter_names)
 
-        if config.target_parameters and torch.distributed.is_available() and torch.distributed.is_initialized():
-            to_return = _gather_state_dict_for_save(to_return, to_cpu=False)
-
         if config.use_dora:
             # Here we take care of a refactor of DoRA which changed lora_magnitude_vector from a ParameterDict to a
             # ModuleDict with a DoraLayer instance. The old parameter is now the "weight" attribute of that layer. Since
@@ -1168,9 +1159,6 @@ class LoraModel(BaseTuner):
 
         state_dict = {renamed_dora_weights(k): v for k, v in state_dict.items()}
         peft_model_state_dict = super()._remap_adapter_state_dict_for_load(model, config, adapter_name, state_dict)
-
-        if config.target_parameters and torch.distributed.is_available() and torch.distributed.is_initialized():
-            peft_model_state_dict = _distribute_state_dict_like_parameters(model, peft_model_state_dict)
 
         # Before PEFT 0.22.0, the out_proj delta weight of MultiheadAttention was applied twice (#3774). To keep the
         # outputs of these adapters unchanged, lora_B is doubled and the version is updated so this happens only once.

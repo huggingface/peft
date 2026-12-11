@@ -32,7 +32,13 @@ from peft.import_utils import is_transformers_dtensor_tp, is_transformers_ge_v5
 from peft.mapping import PEFT_TYPE_TO_TUNER_MAPPING
 
 from .constants import INCLUDE_LINEAR_LAYERS_SHORTHAND
-from .integrations import TpInfo, dtensor_from_local_like, remove_torch_wrapper_names
+from .integrations import (
+    TpInfo,
+    dtensor_from_local_like,
+    has_dtensor_parameters,
+    is_dtensor,
+    remove_torch_wrapper_names,
+)
 from .other import (
     EMBEDDING_LAYER_NAMES,
     SAFETENSORS_WEIGHTS_NAME,
@@ -177,10 +183,8 @@ def _filter_state_dict_for_adapter_name(
     return filtered_state_dict
 
 
-def _gather_state_dict_for_save(
-    state_dict: dict[str, torch.Tensor], *, to_cpu: bool = True
-) -> dict[str, torch.Tensor]:
-    """Gather DTensors into full tensors on all participating ranks; optionally normalize to CPU for export."""
+def _gather_state_dict_for_save(state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """Gather DTensors into full CPU tensors. All participating ranks must call this function."""
     # Adapted from transformers.distributed.tensor_parallel.gather_state_dict_for_save, without unused TP arguments.
     # Vendored so FSDP2 saving also works with Transformers versions that predate DTensor TP.
     # https://github.com/huggingface/transformers/blob/144ecf007b8b4f2910da104c84a79801db6985a6/src/transformers/distributed/tensor_parallel.py#L749-L767
@@ -195,7 +199,7 @@ def _gather_state_dict_for_save(
         if isinstance(tensor, torch.Tensor):
             if isinstance(tensor, DTensor):
                 tensor = tensor.full_tensor()
-            gathered[key] = tensor.detach().cpu().contiguous() if to_cpu else tensor
+            gathered[key] = tensor.detach().cpu().contiguous()
         else:
             gathered[key] = tensor
     return gathered
@@ -447,39 +451,30 @@ def _find_mismatched_keys(
 def _reshard_dtensor_values_for_load(
     model: torch.nn.Module, state_dict: dict[str, torch.Tensor]
 ) -> dict[str, torch.Tensor]:
-    from transformers.distributed.sharding_utils import DtensorShardOperation
-    from transformers.distributed.utils import is_dtensor
-
+    """Shard or wrap plain checkpoint tensors so they match DTensor destination parameters."""
     named_params = dict(model.named_parameters())
     for key, tensor in state_dict.items():
         ref = named_params.get(key)
         if ref is None or not is_dtensor(ref) or is_dtensor(tensor):
             continue
+
+        # During meta loading (`low_cpu_mem_usage=True`), the mesh is the only source of the target device type.
+        device = ref.device_mesh.device_type if ref.is_meta else ref.device
         if tensor.shape == ref.shape:
-            tensor = DtensorShardOperation(ref).shard_tensor(tensor)
-        elif tensor.shape != ref._local_tensor.shape:
-            # Neither the global nor the local shape matches: leave it as-is for the normal mismatch handling.
-            continue
-        state_dict[key] = dtensor_from_local_like(tensor, ref)
-    return state_dict
+            use_transformers_sharder = is_transformers_dtensor_tp and (
+                ref.device_mesh.ndim == 1 or ref.device_mesh.mesh_dim_names is not None
+            )
+            if use_transformers_sharder:
+                from transformers.distributed.sharding_utils import DtensorShardOperation
 
+                local_tensor = DtensorShardOperation(ref).shard_tensor(tensor, device=device)
+                state_dict[key] = dtensor_from_local_like(local_tensor, ref)
+            else:
+                from torch.distributed.tensor import distribute_tensor
 
-def _distribute_state_dict_like_parameters(
-    model: torch.nn.Module, state_dict: dict[str, torch.Tensor]
-) -> dict[str, torch.Tensor]:
-    """Distribute full checkpoint tensors using their destination parameters' mesh and placements."""
-    from torch.distributed.tensor import DTensor, distribute_tensor
-
-    parameters = dict(model.named_parameters())
-    for key, value in state_dict.items():
-        reference = parameters.get(key)
-        if not isinstance(reference, DTensor) or isinstance(value, DTensor):
-            continue
-
-        mesh = reference.device_mesh
-        # During meta loading, the mesh is the only source of the destination device type.
-        device = mesh.device_type if reference.is_meta else reference.device
-        state_dict[key] = distribute_tensor(value.to(device), mesh, reference.placements)
+                state_dict[key] = distribute_tensor(tensor.to(device), ref.device_mesh, ref.placements)
+        elif tensor.shape == ref._local_tensor.shape:
+            state_dict[key] = dtensor_from_local_like(tensor.to(device), ref)
 
     return state_dict
 
@@ -712,7 +707,7 @@ def set_peft_model_state_dict(
     peft_model_state_dict, mismatched_keys = _find_mismatched_keys(
         model, peft_model_state_dict, ignore_mismatched_sizes=ignore_mismatched_sizes
     )
-    if is_transformers_dtensor_tp:
+    if has_dtensor_parameters(model):
         peft_model_state_dict = _reshard_dtensor_values_for_load(model, peft_model_state_dict)
     if low_cpu_mem_usage:
         # assign=True swaps the checkpoint tensor object into the module, so anything it

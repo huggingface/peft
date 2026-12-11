@@ -456,6 +456,7 @@ class TestExpertParameterParallelism:
             weight = base.experts.weight.detach().clone()
             reference_base = _ExpertParameterModel(is_transposed, num_experts)
             reference_base.experts.weight = nn.Parameter(weight.clone())
+
             shard_dims = shard_dim if isinstance(shard_dim, tuple) else (shard_dim,)
             if tp_mesh_dim_name != "tp":
                 # Each worker has its own registry; registration must also apply to expert parameter adapters.
@@ -472,6 +473,7 @@ class TestExpertParameterParallelism:
             config = LoraConfig(r=2, lora_alpha=2, target_parameters=["experts.weight"], init_lora_weights=False)
             torch.manual_seed(7)
             model = get_peft_model(base, config)
+
             if squeeze_mesh:
                 # Model the recomputation view: FSDP has dropped its size-one axis from the base, but adapter storage
                 # still uses the original mesh. Both views address the same local expert shard.
@@ -495,6 +497,7 @@ class TestExpertParameterParallelism:
             distributed_x = distribute_tensor(
                 x, input_mesh, input_placements[1:] if squeeze_mesh else input_placements
             )
+
             actual = model(distributed_x).full_tensor()
             expected = reference(x)
             torch.testing.assert_close(actual, expected)
@@ -516,6 +519,8 @@ class TestExpertParameterParallelism:
             for name, value in state.items():
                 assert not isinstance(value, DTensor)
                 torch.testing.assert_close(value, expected_state[name])
+
+            # Clear the factors so a no-op load cannot pass the forward comparison.
             state = {name: value.detach().clone() for name, value in state.items()}
             with torch.no_grad():
                 for param in actual_params.values():
@@ -581,33 +586,40 @@ class TestExpertParameterParallelism:
         try:
             torch.set_num_threads(1)
             torch.manual_seed(7)
+
             mesh = init_device_mesh("cpu", (1, 2), mesh_dim_names=("efsdp", "ep"))
             placements = [Shard(0), Shard(0)]
             weight = distribute_tensor(torch.randn(4, 6, 8), mesh, placements)
             lhs = nn.Parameter(distribute_tensor(torch.randn(4, 6, 2), mesh, placements))
             rhs = nn.Parameter(distribute_tensor(torch.randn(4, 2, 8), mesh, placements))
             x = torch.randn(2, 3, 6, requires_grad=True)
+
+            # Reference gradients from a single uncheckpointed local bmm.
             expected = torch.bmm(x, weight.to_local() + 0.5 * torch.bmm(lhs.to_local(), rhs.to_local()))
             expected.square().sum().backward()
             expected_grads = [param.grad.full_tensor().clone() for param in (lhs, rhs)]
             lhs.grad = rhs.grad = x.grad = None
+
             calls = 0
 
             def forward(local_x):
                 nonlocal calls
-                # The original FSDP forward and checkpoint recomputation expose different logical meshes.
+                # Simulate FSDP + activation checkpointing: the initial forward sees the 2D (efsdp=1, ep) mesh,
+                # while recomputation exposes the same local shard on the 1D (ep,) submesh.
                 tensors = (weight, lhs, rhs)
                 if calls:
                     tensors = tuple(
                         DTensor.from_local(t.to_local(), mesh["ep"], [Shard(0)], shape=t.shape, stride=t.stride())
                         for t in tensors
                     )
+
                 calls += 1
                 base, left, right = tensors
                 return torch.bmm(local_x, _LoraFactorsProxy(left, right, 0.5, local_tensor=True)(base))
 
             actual = checkpoint(forward, x, use_reentrant=False)
             torch.testing.assert_close(actual, expected)
+
             actual.square().sum().backward()
             assert calls == 2
             for param, expected_grad in zip((lhs, rhs), expected_grads):
@@ -634,6 +646,7 @@ class TestExpertParameterParallelism:
             torch.set_num_threads(1)
             device = torch.device(device_type, rank) if device_type == "cuda" else torch.device("cpu")
             model_kwargs = {"dtype": torch.float32, "attn_implementation": "eager", "experts_implementation": "eager"}
+
             base = AutoModelForCausalLM.from_pretrained(
                 checkpoint, distributed_config=DistributedConfig(tp_size=2, ep_size=ep_size), **model_kwargs
             )
@@ -645,17 +658,21 @@ class TestExpertParameterParallelism:
             )
             torch.manual_seed(7)
             model = get_peft_model(base, config)
+
             reference_base = AutoModelForCausalLM.from_pretrained(checkpoint, **model_kwargs).to(device)
             torch.manual_seed(7)
             reference = get_peft_model(reference_base, LoraConfig(**config.to_dict()))
+
             ids = torch.tensor([[1, 2, 3, 4, 5, 6]], device=device)
             model.train()
             reference.train()
 
+            # 1. Verify forward logits, loss, and adapter gradients match the unsharded reference.
             actual = model(input_ids=ids, labels=ids)
             expected = reference(input_ids=ids, labels=ids)
             torch.testing.assert_close(actual.logits, expected.logits, atol=2e-6, rtol=2e-5)
             torch.testing.assert_close(actual.loss, expected.loss)
+
             actual.loss.backward()
             expected.loss.backward()
             reference_params = dict(reference.named_parameters())
@@ -669,8 +686,8 @@ class TestExpertParameterParallelism:
 
             assert_adapter_gradients_match()
 
+            # 2. Under EP, verify gradient checkpointing recomputation produces identical logits and gradients.
             if ep_size > 1:
-                # Recompute real expert forwards with checkpointing and compare against the uncheckpointed gradients.
                 model.zero_grad(set_to_none=True)
                 model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
                 recomputed = model(input_ids=ids, labels=ids)
@@ -679,15 +696,18 @@ class TestExpertParameterParallelism:
                 assert_adapter_gradients_match()
                 model.gradient_checkpointing_disable()
 
+            # 3. Verify distributed adapter state dicts save and reload in the ordinary unsharded layout.
             state, expected_state = get_peft_model_state_dict(model), get_peft_model_state_dict(reference)
             assert state.keys() == expected_state.keys()
             for name, value in state.items():
                 assert not isinstance(value, DTensor)
-                # Transformers gathers distributed checkpoints onto CPU; compare portable values, not devices.
+                # Distributed checkpoints are gathered onto CPU; compare portable values, not devices.
                 torch.testing.assert_close(value.cpu(), expected_state[name].cpu())
+
             adapter_dir = os.path.join(checkpoint, "adapter")
             model.save_pretrained(adapter_dir, is_main_process=rank == 0)
             dist.barrier()
+
             for low_cpu_mem_usage in (False, True):
                 restored_base = AutoModelForCausalLM.from_pretrained(
                     checkpoint, distributed_config=DistributedConfig(tp_size=2, ep_size=ep_size), **model_kwargs
@@ -700,6 +720,8 @@ class TestExpertParameterParallelism:
                     low_cpu_mem_usage=low_cpu_mem_usage,
                 )
                 torch.testing.assert_close(restored(input_ids=ids).logits, expected.logits, atol=2e-6, rtol=2e-5)
+
+            # 4. Verify merging and unmerging into the sharded expert weights preserves outputs.
             model.merge_adapter()
             torch.testing.assert_close(model(input_ids=ids).logits, expected.logits, atol=2e-6, rtol=2e-5)
             model.unmerge_adapter()

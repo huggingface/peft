@@ -36,12 +36,15 @@ from peft.tuners.tuners_utils import (
 )
 from peft.utils import ALLOWED_COMPUTE_DTYPES, UPCAST_DTYPES
 from peft.utils.integrations import (
-    TpMeshDimRegistry,
+    align_dtensor_matmul_factors,
     dequantize_module_weight,
-    dtensor_to_singleton_submesh,
+    dtensor_to_local_matmul_operand,
     gather_params_ctx,
     get_bnb_param_type,
+    is_dtensor,
+    is_tp_or_ep_parameter,
     skip_init_on_device,
+    uses_local_dtensor_weights,
 )
 from peft.utils.loftq_utils import _pissa_decomposition, loftq_init
 from peft.utils.other import transpose
@@ -2477,26 +2480,19 @@ class _LoraFactorsProxy(nn.Module):
     def forward(self, W):
         lhs, rhs = self.lhs, self.rhs
         if self.local_tensor:
-            from torch.distributed.tensor import Partial, Replicate, Shard
-            from torch.distributed.tensor.placement_types import _StridedShard
+            # Unwrap operands to local shards when Transformers runs a local expert kernel. Saving local tensors for
+            # `baddbmm` also lets activation-checkpoint recomputation succeed when the recomputed weight drops a
+            # singleton mesh axis.
+            W, lhs, rhs = (
+                W.to_local(),
+                dtensor_to_local_matmul_operand(lhs, rhs),
+                dtensor_to_local_matmul_operand(rhs, lhs),
+            )
 
-            # Checkpointing saves the operands of baddbmm. Save local tensors because the original forward and
-            # recomputation can give the same shard different mesh metadata (a size-one FSDP axis comes and goes).
-            def local_factor(factor, other):
-                # Each rank sees only the other factor's shard of the output, so its contribution to the gradient
-                # of a replicated factor must be summed across those ranks.
-                grad_placements = [
-                    Partial() if isinstance(p, Replicate) and isinstance(q, (Shard, _StridedShard)) else p
-                    for p, q in zip(factor.placements, other.placements)
-                ]
-                return factor.to_local(grad_placements=grad_placements)
-
-            W, lhs, rhs = W.to_local(), local_factor(lhs, rhs), local_factor(rhs, lhs)
         # autocast would cast the baddbmm down to the autocast dtype, but a parametrization may not change the dtype of
         # the parameter, so the fold is performed in the dtype of W (which is also what the non-folded path does).
         with torch.autocast(device_type=W.device.type, enabled=False):
-            result = torch.baddbmm(W, lhs, rhs, alpha=self.scaling)
-        return result
+            return torch.baddbmm(W, lhs, rhs, alpha=self.scaling)
 
 
 # copied from:
@@ -2680,56 +2676,76 @@ class ParamWrapper(nn.Module, LoraLayer):
         self._parallelize_adapter(adapter_name)
         self.set_adapter(self.active_adapters, inference_mode=inference_mode)
 
-    def _parallelize_adapter(self, adapter_name: str) -> None:
-        """Store LoRA factors on the target's TP/EP mesh, preserving their checkpoint layout."""
-        param = self.get_param()
-        mesh = getattr(param, "device_mesh", None)
-        if mesh is None:
-            return
-
-        # FSDP storage sharding alone is not tensor/expert parallel execution.
-        if not any(TpMeshDimRegistry.is_registered(name) or name == "ep" for name in (mesh.mesh_dim_names or ())):
-            if getattr(self.get_base_layer(), "_hf_tp_plan", None) is None:
-                return
-
-        from torch.distributed.tensor import DTensor, Replicate, Shard, distribute_tensor
+    def _compute_factor_placements(self, param: torch.Tensor) -> tuple[list, list]:
+        """Compute DTensor placements for 2D `lora_A` and `lora_B` from the base parameter's placements."""
+        from torch.distributed.tensor import Replicate, Shard
         from torch.distributed.tensor.placement_types import _StridedShard
 
-        if isinstance(self.lora_A[adapter_name].weight, DTensor):
-            return
+        # Base weight layouts:
+        # - 2D matrix:        (out, in)          -> base_input_dim=1, base_output_dim=0
+        # - 3D MoE (default): (experts, in, out) -> base_input_dim=1, base_output_dim=2
+        # - 3D MoE (swapped): (experts, out, in) -> base_input_dim=2, base_output_dim=1
+        # Canonical 2D adapter layouts:
+        # - lora_A: (num_experts * r, in)  -> flattened (experts, rank) on dim 0, input on dim 1
+        # - lora_B: (out, num_experts * r) -> output on dim 0, interleaved (rank, experts) on dim 1
+        base_input_dim = 1 if param.ndim == 2 or not self._did_swap_in_out_features else 2
+        base_output_dim = 0 if param.ndim == 2 else 3 - base_input_dim
 
-        # Matrix weights are (out, in); expert stacks can be (experts, in, out) or (experts, out, in).
-        # A stores the input axis in dimension 1, and B stores the output axis in dimension 0.
-        input_dim = 1 if param.ndim == 2 or not self._did_swap_in_out_features else 2
-        output_dim = 0 if param.ndim == 2 else 3 - input_dim
-        placements_A, placements_B = [], []
-
-        def factor_shard(dim, placement):
+        def shard_like(dim: int, placement):
             if isinstance(placement, _StridedShard):
                 return _StridedShard(dim, split_factor=placement.split_factor)
+
             return Shard(dim)
+
+        mesh = param.device_mesh
+        placements_A, placements_B = [], []
 
         for mesh_dim, placement in enumerate(param.placements):
             if isinstance(placement, Replicate):
                 placements_A.append(Replicate())
                 placements_B.append(Replicate())
-            elif isinstance(placement, (Shard, _StridedShard)):
-                if param.ndim == 3 and placement.dim == 0:
-                    # Uneven expert shards do not align with shards of the flattened expert/rank dimension.
-                    placements_A.append(Shard(0) if self.num_experts % mesh.size(mesh_dim) == 0 else Replicate())
-                    # B stores rank/expert interleaved columns in the canonical checkpoint layout. Shard the
-                    # reshaped expert factor at execution time instead of treating a column slice as expert-local.
-                    placements_B.append(Replicate())
-                else:
-                    placements_A.append(factor_shard(1, placement) if placement.dim == input_dim else Replicate())
-                    placements_B.append(factor_shard(0, placement) if placement.dim == output_dim else Replicate())
-            else:
+                continue
+
+            if not isinstance(placement, (Shard, _StridedShard)):
                 raise TypeError("LoRA target_parameters requires replicated or sharded base parameter placements.")
+
+            if param.ndim == 3 and placement.dim == 0:
+                # Sharding lora_A's flattened (num_experts * r) dim 0 only aligns with expert shards when even.
+                # lora_B interleaves experts across dim 1 ((out, rank, experts)), so it stays replicated in storage
+                # and is redistributed across experts after reshaping in `get_delta_factors`.
+                can_shard_experts = self.num_experts % mesh.size(mesh_dim) == 0
+                placements_A.append(Shard(0) if can_shard_experts else Replicate())
+                placements_B.append(Replicate())
+            else:
+                placements_A.append(shard_like(1, placement) if placement.dim == base_input_dim else Replicate())
+                placements_B.append(shard_like(0, placement) if placement.dim == base_output_dim else Replicate())
+
+        return placements_A, placements_B
+
+    def _parallelize_adapter(self, adapter_name: str) -> None:
+        """
+        Place `lora_A` and `lora_B` onto the target parameter's TP/EP `DeviceMesh` as DTensors.
+
+        Plain tensors and FSDP-only parameters are left untouched. When the target parameter uses tensor or expert
+        parallelism, each factor receives placements matching the base weight while preserving PEFT's canonical 2D
+        checkpoint layout.
+        """
+        param = self.get_param()
+        if not is_tp_or_ep_parameter(param, self.get_base_layer()):
+            return
+
+        if is_dtensor(self.lora_A[adapter_name].weight):
+            return
+
+        from torch.distributed.tensor import distribute_tensor
+
+        placements_A, placements_B = self._compute_factor_placements(param)
+        mesh = param.device_mesh
 
         for layer, placements in ((self.lora_A, placements_A), (self.lora_B, placements_B)):
             weight = layer[adapter_name].weight
-            # The parameter is already registered. Avoid the empty-parameter constructor hook when loading on meta,
-            # since DTensor cannot be reconstructed by that hook from a single tensor argument.
+            # The parameter is already registered. Bypass `setattr` so meta-device loading does not invoke the
+            # empty-parameter constructor hook, which cannot rebuild a DTensor from a single tensor argument.
             layer[adapter_name]._parameters["weight"] = nn.Parameter(
                 distribute_tensor(weight.detach(), mesh, placements)
             )
@@ -2764,6 +2780,11 @@ class ParamWrapper(nn.Module, LoraLayer):
         param = getattr(self.get_base_layer(), self.parameter_name)
         return param
 
+    def _has_distributed_factors(self, adapter_name: str) -> bool:
+        """Return whether this adapter's LoRA factors are stored as DTensors."""
+        # Both factors are placed together by `_parallelize_adapter`.
+        return is_dtensor(self.lora_A[adapter_name].weight)
+
     def get_delta_factors(self, adapter_name):
         """`(lhs, rhs, scaling)` such that the delta weight is `scaling * lhs @ rhs`.
 
@@ -2780,31 +2801,15 @@ class ParamWrapper(nn.Module, LoraLayer):
             lhs, rhs = weight_A.transpose(-2, -1), weight_B.transpose(-2, -1)
         else:
             lhs, rhs = weight_B, weight_A
+
         param = self.get_param()
-        if getattr(weight_A, "device_mesh", None) is not None:
-            from torch.distributed.tensor import Replicate, Shard
-            from torch.distributed.tensor.placement_types import _StridedShard
-
-            if lhs.device_mesh != param.device_mesh:
-                # FSDP recomputation can expose the base on its EP submesh while the stored factors keep the FSDP axis.
-                lhs = dtensor_to_singleton_submesh(lhs, param.device_mesh)
-                rhs = dtensor_to_singleton_submesh(rhs, param.device_mesh)
-
-            # (experts, rows, rank) @ (experts, rank, cols). When the base shards rows or cols,
-            # shard the matching factor and replicate the other one, not its contraction (rank) axis.
-            lhs_placements = [
-                Replicate() if isinstance(p, (Shard, _StridedShard)) and p.dim == 2 else p for p in param.placements
-            ]
-            rhs_placements = [
-                Replicate() if isinstance(p, (Shard, _StridedShard)) and p.dim == 1 else p for p in param.placements
-            ]
-            lhs = lhs.redistribute(param.device_mesh, lhs_placements)
-            rhs = rhs.redistribute(param.device_mesh, rhs_placements)
+        if is_dtensor(weight_A):
+            lhs, rhs = align_dtensor_matmul_factors(param, lhs, rhs)
 
         return lhs.to(param.dtype), rhs.to(param.dtype), self.scaling[adapter_name]
 
     def get_delta_weight(self, adapter_name, *args, **kwargs):
-        if self._param_ndim == 3 and getattr(self.lora_A[adapter_name].weight, "device_mesh", None) is not None:
+        if self._param_ndim == 3 and self._has_distributed_factors(adapter_name):
             lhs, rhs, scaling = self.get_delta_factors(adapter_name)
             return torch.bmm(lhs, rhs) * scaling
 
@@ -2844,14 +2849,9 @@ class ParamWrapper(nn.Module, LoraLayer):
         adapters = [a for a in active_adapters if a in self.lora_A]
         param = self.get_param()
         base_layer = self.get_base_layer()
-        local_tensor = False
-        tp_plan = getattr(base_layer, "_hf_tp_plan", None)
-        if getattr(param, "device_mesh", None) is not None and tp_plan is not None and is_transformers_dtensor_tp:
-            from transformers.distributed.tensor_parallel import ALL_PARALLEL_STYLES
-
-            style = ALL_PARALLEL_STYLES[tp_plan]
-            local_tensor = style.should_use_local_tensors(base_layer)
+        local_tensor = uses_local_dtensor_weights(base_layer, param)
         is_low_precision = any(getattr(torch, dtype_name, None) == param.dtype for dtype_name in UPCAST_DTYPES)
+
         if len(adapters) == 1 and self.num_experts > 1 and not is_low_precision:
             proxy = _LoraFactorsProxy(*self.get_delta_factors(adapters[0]), local_tensor=local_tensor)
         else:
@@ -2869,6 +2869,7 @@ class ParamWrapper(nn.Module, LoraLayer):
         nn.utils.parametrize.register_parametrization(base_layer, self.parameter_name, proxy, unsafe=local_tensor)
         # set requires_grad, as it defaults to False
         base_layer.parametrizations[self.parameter_name].original.requires_grad_(requires_grad_before)
+
         try:
             with nn.utils.parametrize.cached():
                 yield
