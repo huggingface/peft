@@ -28,6 +28,7 @@ from unittest.mock import patch
 import pytest
 import torch
 from huggingface_hub import snapshot_download
+from safetensors import SafetensorError
 from safetensors.torch import load_file, save_file
 from scipy import stats
 from torch import nn
@@ -4302,6 +4303,7 @@ class TestStrictAdapterCheck:
         model = get_peft_model(self._load_base_model(), LoraConfig())
         with pytest.raises(RuntimeError, match="missing adapter keys"):
             model.load_adapter(tmp_path, adapter_name="other", strict_adapter_check="error")
+        assert "other" not in model.peft_config
         # without strict_adapter_check, the same checkpoint loads and does not raise
         model.load_adapter(tmp_path, adapter_name="other")
 
@@ -4313,6 +4315,7 @@ class TestStrictAdapterCheck:
         model = get_peft_model(self._load_base_model(), LoraConfig())
         with pytest.raises(RuntimeError, match="unexpected adapter keys"):
             model.load_adapter(tmp_path, adapter_name="other", strict_adapter_check="error")
+        assert "other" not in model.peft_config
         # without strict_adapter_check, the same checkpoint loads and does not raise
         model.load_adapter(tmp_path, adapter_name="other")
 
@@ -4412,6 +4415,313 @@ class TestStrictAdapterCheck:
 
         # should not raise
         PeftModel.from_pretrained(self._load_base_model(model_id), tmp_path, strict_adapter_check="error")
+
+
+class TestLoadAdapterFailureRollback:
+    """Tests that failed `load_adapter` calls roll back newly added adapters without leaving stale state. See #4127."""
+
+    @pytest.mark.parametrize("low_cpu_mem_usage", [False, True])
+    @pytest.mark.parametrize("is_trainable", [False, True])
+    def test_load_adapter_rollback_and_retry_different_rank(self, tmp_path, low_cpu_mem_usage, is_trainable):
+        torch.manual_seed(0)
+        base_model = nn.Sequential(nn.Linear(8, 8))
+        model = get_peft_model(
+            copy.deepcopy(base_model),
+            LoraConfig(r=4, target_modules=["0"], init_lora_weights=False),
+        )
+        broken_dir = tmp_path / "broken_r4"
+        model.save_pretrained(broken_dir)
+        (broken_dir / "adapter_model.safetensors").write_bytes(b"bad")
+
+        torch.manual_seed(1)
+        valid_r8_model = get_peft_model(
+            copy.deepcopy(base_model),
+            LoraConfig(r=8, target_modules=["0"], init_lora_weights=False),
+        )
+        valid_r8_dir = tmp_path / "valid_r8"
+        valid_r8_model.save_pretrained(valid_r8_dir)
+        valid_r8_model.eval()
+
+        x = torch.ones(2, 8)
+        model.eval()
+        with torch.inference_mode():
+            expected_default = model(x)
+            expected_r8 = valid_r8_model(x)
+        existing_requires_grad = {name: param.requires_grad for name, param in model.named_parameters()}
+
+        with pytest.raises(SafetensorError):
+            model.load_adapter(
+                broken_dir,
+                adapter_name="broken",
+                torch_device="cpu",
+                low_cpu_mem_usage=low_cpu_mem_usage,
+                is_trainable=is_trainable,
+            )
+
+        assert list(model.peft_config) == ["default"]
+        assert model.active_adapters == ["default"]
+        assert not any(p.is_meta for p in model.parameters())
+        assert {name: param.requires_grad for name, param in model.named_parameters()} == existing_requires_grad
+        with pytest.raises(ValueError):
+            model.set_adapter("broken")
+        with torch.inference_mode():
+            assert torch.allclose(model(x), expected_default)
+
+        # Retrying under the same name with a different rank would raise a shape mismatch if stale layers remained.
+        model.load_adapter(
+            valid_r8_dir,
+            adapter_name="broken",
+            torch_device="cpu",
+            low_cpu_mem_usage=low_cpu_mem_usage,
+            is_trainable=is_trainable,
+        )
+        assert "broken" in model.peft_config
+        assert not any(p.is_meta for p in model.parameters())
+        model.set_adapter("broken", inference_mode=True)
+        model.eval()
+        with torch.inference_mode():
+            assert torch.allclose(model(x), expected_r8)
+
+    @pytest.mark.parametrize("low_cpu_mem_usage", [False, True])
+    def test_load_adapter_rollback_on_state_dict_shape_mismatch(self, tmp_path, low_cpu_mem_usage):
+        torch.manual_seed(0)
+        base_model = nn.Sequential(nn.Linear(8, 8))
+        model = get_peft_model(base_model, LoraConfig(r=4, target_modules=["0"], init_lora_weights=False))
+        bad_shape_dir = tmp_path / "bad_shape"
+        model.save_pretrained(bad_shape_dir)
+
+        weights_path = bad_shape_dir / "adapter_model.safetensors"
+        state_dict = load_file(weights_path)
+        first_key = next(iter(state_dict))
+        state_dict[first_key] = torch.zeros(1, 1)
+        save_file(state_dict, weights_path)
+
+        x = torch.ones(2, 8)
+        model.eval()
+        with torch.inference_mode():
+            expected_default = model(x)
+
+        with pytest.raises(RuntimeError):
+            model.load_adapter(
+                bad_shape_dir,
+                adapter_name="broken",
+                torch_device="cpu",
+                low_cpu_mem_usage=low_cpu_mem_usage,
+            )
+
+        assert list(model.peft_config) == ["default"]
+        assert model.active_adapters == ["default"]
+        assert not any(p.is_meta for p in model.parameters())
+        with torch.inference_mode():
+            assert torch.allclose(model(x), expected_default)
+
+    def test_load_adapter_rollback_prompt_learning(self, tmp_path):
+        model_id = "peft-internal-testing/tiny-random-OPTForCausalLM"
+        with hub_online_once(model_id):
+            base_model = AutoModelForCausalLM.from_pretrained(model_id)
+        config = PromptTuningConfig(task_type="CAUSAL_LM", num_virtual_tokens=4)
+        model = get_peft_model(base_model, config)
+        model.eval()
+
+        valid_dir = tmp_path / "valid"
+        model.save_pretrained(valid_dir)
+        broken_dir = tmp_path / "broken"
+        broken_dir.mkdir()
+        (broken_dir / "adapter_config.json").write_bytes((valid_dir / "adapter_config.json").read_bytes())
+        (broken_dir / "adapter_model.safetensors").write_bytes(b"bad")
+
+        input_ids = torch.tensor([[1, 2, 3]])
+        with torch.inference_mode():
+            expected_logits = model(input_ids=input_ids).logits
+
+        with pytest.raises(SafetensorError):
+            model.load_adapter(broken_dir, adapter_name="broken", torch_device="cpu", low_cpu_mem_usage=True)
+
+        assert list(model.peft_config) == ["default"]
+        assert "broken" not in model.prompt_encoder
+        assert "broken" not in model.prompt_tokens
+        assert not any(p.is_meta for p in model.parameters())
+        with torch.inference_mode():
+            assert torch.allclose(model(input_ids=input_ids).logits, expected_logits)
+
+        model.load_adapter(valid_dir, adapter_name="broken", torch_device="cpu", low_cpu_mem_usage=True)
+        assert "broken" in model.peft_config
+        model.set_adapter("broken")
+        model.eval()
+        with torch.inference_mode():
+            assert torch.allclose(model(input_ids=input_ids).logits, expected_logits)
+
+    def test_load_adapter_rollback_prompt_learning_seq_cls_multiple_adapters(self, tmp_path):
+        # Deleting an inactive prompt-learning adapter on a model with an auxiliary classifier wrapper must only
+        # pass the active adapter (not all remaining adapters) to `_delete_auxiliary_adapter`, so rollback does not
+        # raise ValueError and mask the original load failure.
+        torch.manual_seed(0)
+        base_config = LlamaConfig(
+            vocab_size=64,
+            hidden_size=16,
+            intermediate_size=32,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_labels=2,
+            pad_token_id=0,
+        )
+        base_model = LlamaForSequenceClassification(base_config)
+        prompt_config = PromptTuningConfig(task_type="SEQ_CLS", num_virtual_tokens=2)
+        model = get_peft_model(base_model, prompt_config)
+        model.add_adapter("second", copy.deepcopy(prompt_config))
+        model.set_adapter("second")
+        model.eval()
+
+        broken_dir = tmp_path / "broken"
+        model.save_pretrained(broken_dir, selected_adapters=["second"])
+        broken_adapter_dir = broken_dir / "second"
+        (broken_adapter_dir / "adapter_model.safetensors").write_bytes(b"bad")
+
+        input_ids = torch.tensor([[1, 2, 3]])
+        with torch.inference_mode():
+            expected_logits = model(input_ids=input_ids).logits
+
+        with pytest.raises(SafetensorError):
+            model.load_adapter(broken_adapter_dir, adapter_name="broken", torch_device="cpu", low_cpu_mem_usage=True)
+
+        assert list(model.peft_config) == ["default", "second"]
+        assert model.active_adapters == ["second"]
+        assert "broken" not in model.prompt_encoder
+        assert "broken" not in model.prompt_tokens
+        assert "broken" not in model.base_model.score.modules_to_save
+        with torch.inference_mode():
+            assert torch.allclose(model(input_ids=input_ids).logits, expected_logits)
+
+    @pytest.mark.parametrize("low_cpu_mem_usage", [False, True])
+    def test_load_adapter_rollback_restores_shared_embedding_weights(self, tmp_path, low_cpu_mem_usage):
+        # When a checkpoint saves shared embedding weights (`save_embedding_layers=True`) and fails strict validation
+        # after `set_peft_model_state_dict`, rollback must restore the shared weights so the original adapter's
+        # predictions remain unchanged.
+        model_id = "peft-internal-testing/tiny-random-OPTForCausalLM"
+        with hub_online_once(model_id):
+            base_model = AutoModelForCausalLM.from_pretrained(model_id)
+
+        torch.manual_seed(0)
+        model = get_peft_model(copy.deepcopy(base_model), LoraConfig(init_lora_weights=False))
+        model.eval()
+
+        # Create a checkpoint with modified shared embeddings and a missing lora_B key to trip strict_adapter_check.
+        bad_model = get_peft_model(copy.deepcopy(base_model), LoraConfig(init_lora_weights=False))
+        with torch.no_grad():
+            bad_model.get_input_embeddings().weight.add_(1.0)
+        bad_dir = tmp_path / "bad_embed"
+        bad_model.save_pretrained(bad_dir, save_embedding_layers=True)
+        weights_path = bad_dir / "adapter_model.safetensors"
+        state_dict = load_file(weights_path)
+        missing_key = next(k for k in state_dict if "lora_B" in k)
+        del state_dict[missing_key]
+        save_file(state_dict, weights_path)
+
+        input_ids = torch.tensor([[1, 2, 3]])
+        orig_embed = model.get_input_embeddings().weight.detach().clone()
+        with torch.inference_mode():
+            expected_logits = model(input_ids=input_ids).logits
+
+        with pytest.raises(RuntimeError, match="missing adapter keys"):
+            model.load_adapter(
+                bad_dir,
+                adapter_name="other",
+                torch_device="cpu",
+                low_cpu_mem_usage=low_cpu_mem_usage,
+                strict_adapter_check="error",
+            )
+
+        assert list(model.peft_config) == ["default"]
+        assert torch.equal(model.get_input_embeddings().weight, orig_embed)
+        with torch.inference_mode():
+            assert torch.allclose(model(input_ids=input_ids).logits, expected_logits)
+
+    def test_load_adapter_rollback_unwraps_newly_wrapped_modules(self, tmp_path):
+        # A failed load that wraps a previously plain module in a tuner layer (or ModulesToSaveWrapper) must unwrap it
+        # during rollback so retrying under the same name with a different target/modules_to_save split works.
+        class TwoLayerNet(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.a = nn.Linear(8, 8)
+                self.b = nn.Linear(8, 8)
+
+            def forward(self, x):
+                return self.b(self.a(x))
+
+        torch.manual_seed(0)
+        base_model = TwoLayerNet()
+        model = get_peft_model(copy.deepcopy(base_model), LoraConfig(target_modules=["a"], init_lora_weights=False))
+
+        broken_b_tuner_dir = tmp_path / "broken_b_tuner"
+        get_peft_model(
+            copy.deepcopy(base_model), LoraConfig(target_modules=["b"], init_lora_weights=False)
+        ).save_pretrained(broken_b_tuner_dir)
+        (broken_b_tuner_dir / "adapter_model.safetensors").write_bytes(b"bad")
+
+        valid_b_saved_dir = tmp_path / "valid_b_saved"
+        get_peft_model(
+            copy.deepcopy(base_model),
+            LoraConfig(target_modules=["a"], modules_to_save=["b"], init_lora_weights=False),
+        ).save_pretrained(valid_b_saved_dir)
+
+        with pytest.raises(SafetensorError):
+            model.load_adapter(broken_b_tuner_dir, adapter_name="broken", torch_device="cpu", low_cpu_mem_usage=True)
+
+        assert list(model.peft_config) == ["default"]
+        assert isinstance(model.base_model.model.b, nn.Linear)
+        # Retrying with `b` in modules_to_save would fail with TypeError if the empty LoRA wrapper remained.
+        model.load_adapter(valid_b_saved_dir, adapter_name="broken", torch_device="cpu", low_cpu_mem_usage=True)
+        assert "broken" in model.peft_config
+
+        # Also check the reverse: a failed adapter that newly wrapped `b` in ModulesToSaveWrapper must unwrap it.
+        model2 = get_peft_model(copy.deepcopy(base_model), LoraConfig(target_modules=["a"], init_lora_weights=False))
+        broken_b_saved_dir = tmp_path / "broken_b_saved"
+        get_peft_model(
+            copy.deepcopy(base_model),
+            LoraConfig(target_modules=["a"], modules_to_save=["b"], init_lora_weights=False),
+        ).save_pretrained(broken_b_saved_dir)
+        (broken_b_saved_dir / "adapter_model.safetensors").write_bytes(b"bad")
+
+        valid_b_tuner_dir = tmp_path / "valid_b_tuner"
+        get_peft_model(
+            copy.deepcopy(base_model), LoraConfig(target_modules=["b"], init_lora_weights=False)
+        ).save_pretrained(valid_b_tuner_dir)
+
+        with pytest.raises(SafetensorError):
+            model2.load_adapter(broken_b_saved_dir, adapter_name="broken", torch_device="cpu", low_cpu_mem_usage=True)
+
+        assert list(model2.peft_config) == ["default"]
+        assert isinstance(model2.base_model.model.b, nn.Linear)
+        model2.load_adapter(valid_b_tuner_dir, adapter_name="broken", torch_device="cpu", low_cpu_mem_usage=True)
+        assert "broken" in model2.peft_config
+
+    def test_load_adapter_rollback_preserves_frozen_trainable_tokens(self, tmp_path):
+        # Deleting an inactive adapter with TrainableTokensWrapper must not unfreeze an already-active frozen adapter.
+        class EmbLinear(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.emb = nn.Embedding(16, 8)
+                self.lin = nn.Linear(8, 8)
+
+            def forward(self, x):
+                return self.lin(self.emb(x))
+
+        torch.manual_seed(0)
+        config = LoraConfig(target_modules=["lin"], trainable_token_indices={"emb": [0, 1]}, init_lora_weights=False)
+        model = get_peft_model(EmbLinear(), config)
+        broken_dir = tmp_path / "broken_tokens"
+        model.save_pretrained(broken_dir)
+        (broken_dir / "adapter_model.safetensors").write_bytes(b"bad")
+
+        model.set_adapter("default", inference_mode=True)
+        assert all(not p.requires_grad for p in model.parameters())
+
+        with pytest.raises(SafetensorError):
+            model.load_adapter(broken_dir, adapter_name="broken", torch_device="cpu", low_cpu_mem_usage=True)
+
+        assert list(model.peft_config) == ["default"]
+        assert model.active_adapters == ["default"]
+        assert all(not p.requires_grad for p in model.parameters())
 
 
 class TestNamingConflictWarning:
