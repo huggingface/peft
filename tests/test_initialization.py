@@ -7629,21 +7629,32 @@ class TestWeightTying:
             weight = lora_layer.weight.detach().clone()
             lora_layer.weight = nn.Parameter(weight + torch.randn_like(weight))
         input_ids = torch.arange(10, device=self.torch_device).view(1, -1)
-        with torch.inference_mode():
-            logits = model(input_ids).logits
         model.save_pretrained(tmp_path)
 
         with pytest.warns(UserWarning, match="have diverged"):
             loaded = PeftModel.from_pretrained(
                 self.get_tied_model(dtype), tmp_path, is_trainable=True, low_cpu_mem_usage=low_cpu_mem_usage
             )
-        for source, target in self.get_lora_tied_pairs(loaded):
+        for (expected_source, expected_target), (source, target) in zip(
+            self.get_lora_tied_pairs(model), self.get_lora_tied_pairs(loaded), strict=True
+        ):
             assert source.data_ptr() != target.data_ptr()
             assert not torch.allclose(source.t(), target)
+            if dtype == torch.float32:
+                torch.testing.assert_close(source, expected_source, rtol=0, atol=0)
+                torch.testing.assert_close(target, expected_target, rtol=0, atol=0)
         if low_cpu_mem_usage and dtype != torch.float32:
             # loading with low_cpu_mem_usage=True rounds the float32 adapter weights to the dtype of the base model
             return
+        # Safetensors saves contiguous weights, while a regular load can preserve the original strides.
+        # Compare the forward passes with the same layout to avoid layout-dependent matmul rounding.
+        for peft_model in (model, loaded):
+            lm_head = peft_model.base_model.model.lm_head
+            for lora_layer in (lm_head.lora_A["default"], lm_head.lora_B["default"]):
+                weight = lora_layer.weight
+                lora_layer.weight = nn.Parameter(weight.detach().contiguous(), requires_grad=weight.requires_grad)
         with torch.inference_mode():
+            logits = model(input_ids).logits
             logits_loaded = loaded(input_ids).logits
         torch.testing.assert_close(logits_loaded, logits)
 
