@@ -2651,6 +2651,15 @@ class TestPeftCustomModel(PeftCommonTester):
         self._test_load_no_warning(model_id, config_cls, config_kwargs, recwarn, tmp_path)
 
     @pytest.mark.parametrize("test_name, model_id, config_cls, config_kwargs", TEST_CASES)
+    def test_load_adapter_no_warning_adapter_name_is_index(
+        self, test_name, model_id, config_cls, config_kwargs, recwarn, tmp_path
+    ):
+        # An adapter name like "0" can coincide with an index in a state_dict key (e.g. "foo.0"), which must not be
+        # mistaken for the adapter name when it is removed from the keys on save, otherwise the key is not loaded
+        config_kwargs = set_init_weights_false(config_cls, config_kwargs)
+        self._test_load_no_warning(model_id, config_cls, config_kwargs, recwarn, tmp_path, adapter_name="0")
+
+    @pytest.mark.parametrize("test_name, model_id, config_cls, config_kwargs", TEST_CASES)
     def test_save_pretrained_failure(self, test_name, model_id, config_cls, config_kwargs, tmp_path):
         self._test_save_pretrained_failure(model_id, config_cls, config_kwargs, tmp_path)
 
