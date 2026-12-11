@@ -28,7 +28,14 @@ from peft.utils.other import infer_device, transpose
 
 from .arrow import ArrowLoraLinearLayer
 from .config import LoraConfig, PeftConfig
-from .dora import DoraConv1dLayer, DoraConv2dLayer, DoraConv3dLayer, DoraEmbeddingLayer, DoraLinearLayer
+from .dora import (
+    BoraLinearLayer,
+    DoraConv1dLayer,
+    DoraConv2dLayer,
+    DoraConv3dLayer,
+    DoraEmbeddingLayer,
+    DoraLinearLayer,
+)
 from .layer import Conv1d, Conv2d, Conv3d, Embedding, Linear, LoraLayer, LoraVariant, _ConvNd
 from .monteclora import MontecloraSampler
 from .velora import VeloraFunction, _get_group_dim, _normalize_projection, _reshape_to_grouped_subtokens
@@ -1594,3 +1601,105 @@ def _kasa_layer_regularization_loss(module: Linear, adapter_name: str, beta: flo
     l3 = torch.linalg.norm(gram_B - eye) + torch.linalg.norm(gram_A - eye)
 
     return beta * l2 + gamma * l3
+
+
+class BoraLinearVariant(LoraVariant):
+    @staticmethod
+    def init(module: Linear, adapter_name: str, **kwargs: Any) -> None:
+        if not module.lora_magnitude_vector:
+            # first bora layer being added, add lora_magnitude_vector to the list of learnable parameters
+            module.adapter_layer_names = module.adapter_layer_names[:] + ("lora_magnitude_vector",)
+
+        bora_layer = BoraLinearLayer(fan_in_fan_out=getattr(module, "fan_in_fan_out", False))
+        lora_A = module.lora_A[adapter_name].weight
+        lora_B = module.lora_B[adapter_name].weight
+        place_on_cpu = module.ephemeral_gpu_offload and (lora_A.device.type == "cpu" or lora_B.device.type == "cpu")
+        if module.ephemeral_gpu_offload:
+            if lora_A.device.type in ["cuda", "xpu", "npu"]:
+                lora_B = lora_B.to(lora_A.device)
+            else:
+                if lora_B.device.type not in ["cuda", "xpu", "npu"]:
+                    lora_B = lora_B.to(infer_device())
+                lora_A = lora_A.to(lora_B.device)
+        scaling = module.scaling[adapter_name]
+        bora_layer.update_layer(
+            base_layer=module.get_base_layer(),
+            lora_A=lora_A,
+            lora_B=lora_B,
+            scaling=scaling,
+            place_on_cpu=place_on_cpu,
+        )
+        module.lora_magnitude_vector[adapter_name] = bora_layer
+
+    @staticmethod
+    def merge_safe(module: Linear, active_adapter: str, orig_weight: torch.Tensor) -> torch.Tensor:
+        orig_dtype = orig_weight.dtype
+        delta_weight = module.get_delta_weight(active_adapter)
+        bora_layer = module.lora_magnitude_vector[active_adapter]
+
+        # a and b have to be based on the unmerged weight, the same way `forward` computes them
+        with module._unmerged_base_weight(safe_merge=True) as base_weight:
+            a, b = bora_layer.get_scale_factors(base_weight, transpose(delta_weight, module.fan_in_fan_out), scaling=1)
+        a, b = a.detach(), b.detach()
+        # `merge` copied the weight before the replay rebuilt it, so carry on from the rebuilt one.
+        orig_weight = dequantize_module_weight(module.get_base_layer())
+        # a and b are needed to unmerge, they cannot be recomputed from the merged weight
+        module._cache_store(f"{active_adapter}-bora-factors", (a, b))
+
+        w_prime = transpose(orig_weight + delta_weight, module.fan_in_fan_out)
+        new_weight = transpose(a[:, None] * w_prime * b[None, :], module.fan_in_fan_out)
+        return new_weight.to(orig_dtype)
+
+    @staticmethod
+    def merge_unsafe(module: Linear, active_adapter: str, orig_weight: torch.Tensor) -> None:
+        orig_dtype = orig_weight.dtype
+        delta_weight = module.get_delta_weight(active_adapter)
+        bora_layer = module.lora_magnitude_vector[active_adapter]
+
+        with module._unmerged_base_weight() as base_weight:
+            a, b = bora_layer.get_scale_factors(base_weight, transpose(delta_weight, module.fan_in_fan_out), scaling=1)
+        a, b = a.detach(), b.detach()
+        module._cache_store(f"{active_adapter}-bora-factors", (a, b))
+
+        w_prime = transpose(orig_weight.data + delta_weight, module.fan_in_fan_out)
+        new_weight = transpose(a[:, None] * w_prime * b[None, :], module.fan_in_fan_out)
+        orig_weight.data.copy_(new_weight.to(orig_dtype))
+
+    @staticmethod
+    def unmerge(module: Linear, active_adapter: str, orig_weight: torch.Tensor) -> torch.Tensor:
+        orig_dtype = orig_weight.dtype
+        delta_weight = module.get_delta_weight(active_adapter)
+        a, b = module._cache_pop(f"{active_adapter}-bora-factors")
+
+        merged = transpose(orig_weight.data, module.fan_in_fan_out)
+        w_prime = merged / a[:, None] / b[None, :]
+        new_weight = transpose(w_prime, module.fan_in_fan_out) - delta_weight
+        return new_weight.to(orig_dtype)
+
+    @staticmethod
+    def forward(
+        module: Linear,
+        active_adapter: str,
+        x: torch.Tensor,
+        result: torch.Tensor,
+        **kwargs,
+    ) -> torch.Tensor:
+        lora_A = module.lora_A[active_adapter]
+        lora_B = module.lora_B[active_adapter]
+        dropout = module.lora_dropout[active_adapter]
+        scaling = module.scaling[active_adapter]
+        bora_layer = module.lora_magnitude_vector[active_adapter]
+        base_layer = module.get_base_layer()
+
+        weight = dequantize_module_weight(base_layer).to(x.dtype)
+        lora_weight = bora_layer.get_lora_weight(lora_A=lora_A, lora_B=lora_B, adapter_name=active_adapter)
+        lora_weight = lora_weight.to(x.dtype)
+        a, b = bora_layer.get_scale_factors(weight, lora_weight.detach(), scaling)
+
+        x_b = x * b
+        out = F.linear(x_b, transpose(weight, module.fan_in_fan_out))
+        out = out + lora_B(lora_A(dropout(x_b))) * scaling
+        out = out * a
+        if base_layer.bias is not None:
+            out = out + base_layer.bias
+        return out.to(result.dtype)
