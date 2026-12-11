@@ -32,7 +32,13 @@ from peft.import_utils import is_transformers_dtensor_tp
 from peft.mapping import PEFT_TYPE_TO_TUNER_MAPPING
 
 from .constants import INCLUDE_LINEAR_LAYERS_SHORTHAND
-from .integrations import TpInfo, dtensor_from_local_like, remove_torch_wrapper_names
+from .integrations import (
+    TpInfo,
+    dtensor_from_local_like,
+    has_dtensor_parameters,
+    is_dtensor,
+    remove_torch_wrapper_names,
+)
 from .other import (
     EMBEDDING_LAYER_NAMES,
     SAFETENSORS_WEIGHTS_NAME,
@@ -445,20 +451,31 @@ def _find_mismatched_keys(
 def _reshard_dtensor_values_for_load(
     model: torch.nn.Module, state_dict: dict[str, torch.Tensor]
 ) -> dict[str, torch.Tensor]:
-    from transformers.distributed.sharding_utils import DtensorShardOperation
-    from transformers.distributed.utils import is_dtensor
-
+    """Shard or wrap plain checkpoint tensors so they match DTensor destination parameters."""
     named_params = dict(model.named_parameters())
     for key, tensor in state_dict.items():
         ref = named_params.get(key)
         if ref is None or not is_dtensor(ref) or is_dtensor(tensor):
             continue
+
+        # During meta loading (`low_cpu_mem_usage=True`), the mesh is the only source of the target device type.
+        device = ref.device_mesh.device_type if ref.is_meta else ref.device
         if tensor.shape == ref.shape:
-            tensor = DtensorShardOperation(ref).shard_tensor(tensor)
-        elif tensor.shape != ref._local_tensor.shape:
-            # Neither the global nor the local shape matches: leave it as-is for the normal mismatch handling.
-            continue
-        state_dict[key] = dtensor_from_local_like(tensor, ref)
+            use_transformers_sharder = is_transformers_dtensor_tp and (
+                ref.device_mesh.ndim == 1 or ref.device_mesh.mesh_dim_names is not None
+            )
+            if use_transformers_sharder:
+                from transformers.distributed.sharding_utils import DtensorShardOperation
+
+                local_tensor = DtensorShardOperation(ref).shard_tensor(tensor, device=device)
+                state_dict[key] = dtensor_from_local_like(local_tensor, ref)
+            else:
+                from torch.distributed.tensor import distribute_tensor
+
+                state_dict[key] = distribute_tensor(tensor.to(device), ref.device_mesh, ref.placements)
+        elif tensor.shape == ref._local_tensor.shape:
+            state_dict[key] = dtensor_from_local_like(tensor.to(device), ref)
+
     return state_dict
 
 
@@ -690,7 +707,7 @@ def set_peft_model_state_dict(
     peft_model_state_dict, mismatched_keys = _find_mismatched_keys(
         model, peft_model_state_dict, ignore_mismatched_sizes=ignore_mismatched_sizes
     )
-    if is_transformers_dtensor_tp:
+    if has_dtensor_parameters(model):
         peft_model_state_dict = _reshard_dtensor_values_for_load(model, peft_model_state_dict)
     if low_cpu_mem_usage:
         # assign=True swaps the checkpoint tensor object into the module, so anything it

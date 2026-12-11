@@ -412,6 +412,9 @@ class LoraModel(BaseTuner):
 
         tp_plan = getattr(base_layer, "_hf_tp_plan", None)
         device_mesh = getattr(base_layer, "_hf_device_mesh", None)
+        if isinstance(lora_module, ParamWrapper) and lora_module._has_distributed_factors(adapter_name):
+            # Parameter wrappers already match the base parameter's placements and do not use Linear TP hooks.
+            tp_plan = None
 
         # If the module has a tp_plan, we add hooks to the LoRA layers to make sure they respect the plan
         if tp_plan is not None:
