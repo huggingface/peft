@@ -337,13 +337,12 @@ class TinyLoraModel(BaseTuner):
             if cls.prefix in k and ".tinylora_v." not in k and ".tinylora_P." not in k
         }
         # Handle model-level shared v vectors
-        # The keys have format "base_model.tinylora_v.{adapter_name}.{idx}"
-        # We strip the adapter name for saving: "base_model.tinylora_v.{idx}"
+        # The keys have format "base_model.tinylora_v.{adapter_name}.{idx}" and are returned unchanged; the adapter
+        # name is removed later by _remove_adapter_name_from_key, giving "base_model.tinylora_v.{idx}"
         adapter_v_prefix = f"base_model.tinylora_v.{adapter_name}."
         for k in state_dict:
             if k.startswith(adapter_v_prefix):
-                new_key = k.replace(adapter_v_prefix, "base_model.tinylora_v.")
-                to_return[new_key] = state_dict[k]
+                to_return[k] = state_dict[k]
         # Save projection tensors P if save_projection is True; otherwise they'll be
         # regenerated from projection_seed when loading
         if config.save_projection:
