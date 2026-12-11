@@ -7636,12 +7636,11 @@ class TestKappaTune:
             assert 0.5 < kappas_8bit[name] / kappa_fp < 2
 
 
+@require_non_cpu
+@pytest.mark.single_gpu_tests
 class TestTrainableTokens:
-    @require_non_cpu
-    @pytest.mark.single_gpu_tests
-    @pytest.mark.parametrize("standalone", [True, False])
-    @pytest.mark.parametrize("layer", ["embedding", "lm_head"])
-    def test_cross_device(self, standalone, layer):
+    @pytest.fixture
+    def model(self):
         config = Qwen2Config(
             num_hidden_layers=2,
             hidden_size=32,
@@ -7661,16 +7660,30 @@ class TestTrainableTokens:
         # Execute the tied head on CPU instead of offloading its weights onto the GPU.
         model = dispatch_model(Qwen2ForCausalLM(config).eval(), device_map=device_map, main_device="cpu")
         assert model.model.norm.weight.device != model.lm_head.weight.device
-        inputs = torch.tensor([[6, 7, 8]], device=torch_device if layer == "embedding" else "cpu")
-        forward = model.get_input_embeddings() if layer == "embedding" else model
-        with torch.inference_mode():
-            forward(inputs)  # The base layer handles the device transfer.
+        return model
 
-        if standalone:
-            peft_config = TrainableTokensConfig(token_indices=[7, 8])
-        else:
-            peft_config = LoraConfig(target_modules=["q_proj"], trainable_token_indices=[7, 8])
-        model = get_peft_model(model, peft_config).eval()
-        forward = model.get_input_embeddings() if layer == "embedding" else model
+    @pytest.fixture(params=[True, False], ids=["standalone", "lora"])
+    def peft_config(self, request):
+        if request.param:
+            return TrainableTokensConfig(token_indices=[7, 8])
+        return LoraConfig(target_modules=["q_proj"], trainable_token_indices=[7, 8])
+
+    def test_embedding_cross_device(self, model, peft_config):
+        # Regression for the embedding path of https://github.com/huggingface/peft/issues/4278.
+        inputs = torch.tensor([[6, 7, 8]], device=torch_device)
         with torch.inference_mode():
-            forward(inputs)  # The active adapter must handle the same device transfer.
+            model.get_input_embeddings()(inputs)
+
+        model = get_peft_model(model, peft_config).eval()
+        with torch.inference_mode():
+            model.get_input_embeddings()(inputs)
+
+    def test_lm_head_cross_device(self, model, peft_config):
+        # Regression for https://github.com/huggingface/peft/issues/4278.
+        inputs = torch.tensor([[6, 7, 8]])
+        with torch.inference_mode():
+            model(inputs)
+
+        model = get_peft_model(model, peft_config).eval()
+        with torch.inference_mode():
+            model(inputs)
