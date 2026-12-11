@@ -750,6 +750,10 @@ class LoraModel(BaseTuner):
                 raise ValueError(f"add_weighted_adapter does not support DoRA (problematic adapter '{adapter}')")
             if self.peft_config[adapter].kasa_config is not None:
                 raise ValueError(f"add_weighted_adapter does not support KaSA (problematic adapter '{adapter}')")
+            if self.peft_config[adapter].bayesian_lora_config is not None:
+                raise ValueError(
+                    f"add_weighted_adapter does not support Bayesian-LoRA (problematic adapter '{adapter}')"
+                )
 
         # the combined adapter needs lora_bias as soon as one source has it, but an embedding rejects it outright
         bias_adapters = [adapter for adapter in adapters if self.peft_config[adapter].lora_bias]
@@ -1393,6 +1397,99 @@ class LoraModel(BaseTuner):
         if num_monte_layers == 0:
             return 0.0
         return var_loss_sum / num_monte_layers
+
+    def _get_bayesian_lora_loss(self, adapter_names: Optional[Union[str, list[str]]] = None) -> torch.Tensor | float:
+        """
+        Compute the KL divergence between the posterior and the prior of all Bayesian-LoRA layers.
+
+        The KL divergence is a single-sample estimate based on the weights sampled in the last forward pass, so call
+        this once after each forward pass in training mode (the sample is discarded afterwards). It is the sum over all
+        layers (not the mean), i.e. the KL term of the evidence lower bound; it is typically scaled by the inverse of
+        the number of training batches per epoch:
+
+        ```py
+        task_loss = peft_model(**batch).loss
+        total_loss = task_loss + kl_weight / steps_per_epoch * peft_model.base_model._get_bayesian_lora_loss()
+        ```
+
+        Args:
+            adapter_names (`str` or `list[str]`, *optional*):
+                Name(s) of the adapter(s) to include. If `None` (the default), the active adapters are used.
+
+        Returns:
+            The KL divergence as a tensor (or `0.0` if no matching Bayesian-LoRA layers are present).
+        """
+        if adapter_names is None:
+            adapter_names = self.active_adapters
+        elif isinstance(adapter_names, str):
+            adapter_names = [adapter_names]
+
+        kl: torch.Tensor | float = 0.0
+        for module in self.modules():
+            if not isinstance(module, LoraLayer):
+                continue
+            factors_A = getattr(module, "lora_bayesian_A", None)
+            if factors_A is None:
+                continue
+            for adapter_name in adapter_names:
+                if adapter_name in factors_A:
+                    kl = kl + factors_A[adapter_name].kl_divergence()
+                    kl = kl + module.lora_bayesian_B[adapter_name].kl_divergence()
+        return kl
+
+    @contextmanager
+    def _enable_probabilistic_sampling(self, adapter_names: Optional[Union[str, list[str]]] = None):
+        """
+        Sample the weights of the probabilistic LoRA variants (currently Bayesian-LoRA) in every forward pass, also in
+        eval mode. Use it through [`peft.helpers.enable_probabilistic_sampling`].
+
+        Sampling is enabled per adapter: each LoRA layer has a `probabilistic_sampling` dict with one flag for each
+        adapter whose variant returns `True` from `supports_probabilistic_sampling()`.
+
+        Args:
+            adapter_names (`str` or `list[str]`, *optional*):
+                Name(s) of the adapter(s) to sample. If `None` (the default), all adapters that support probabilistic
+                sampling are sampled.
+        """
+        if isinstance(adapter_names, str):
+            adapter_names = [adapter_names]
+
+        # (layer, adapter name) pairs that support probabilistic sampling
+        targets = []
+        for module in self.modules():
+            if not isinstance(module, LoraLayer):
+                continue
+            for adapter_name, variant in module.lora_variant.items():
+                if variant.supports_probabilistic_sampling() and (
+                    adapter_names is None or adapter_name in adapter_names
+                ):
+                    targets.append((module, adapter_name))
+
+        if adapter_names is not None:
+            unsupported = sorted(set(adapter_names) - {adapter_name for _, adapter_name in targets})
+            if unsupported:
+                raise ValueError(
+                    f"Adapter(s) {unsupported} do not exist or do not support probabilistic sampling. Currently, only "
+                    "Bayesian-LoRA (`LoraConfig(bayesian_lora_config=...)`) is supported."
+                )
+        if not targets:
+            raise ValueError(
+                "No layers supporting probabilistic sampling found. Currently, only Bayesian-LoRA "
+                "(`LoraConfig(bayesian_lora_config=...)`) is supported."
+            )
+        if any(adapter_name in layer.merged_adapters for layer, adapter_name in targets):
+            warnings.warn("Some probabilistic LoRA adapters are merged; their output stays deterministic.")
+
+        previous = [layer.probabilistic_sampling[adapter_name] for layer, adapter_name in targets]
+        for layer, adapter_name in targets:
+            layer.probabilistic_sampling[adapter_name] = True
+        try:
+            yield
+        finally:
+            for (layer, adapter_name), value in zip(targets, previous):
+                # the adapter could have been deleted in the meantime
+                if adapter_name in layer.probabilistic_sampling:
+                    layer.probabilistic_sampling[adapter_name] = value
 
     def _get_kasa_loss(self, adapter_names: Optional[Union[str, list[str]]] = None) -> torch.Tensor | float:
         """
