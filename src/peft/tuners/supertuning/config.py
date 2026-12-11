@@ -156,6 +156,8 @@ class SupertuningConfig(PeftConfig):
         else:
             if self.lora_alpha is not None:
                 raise ValueError("lora_alpha is set but r is None — Supra mode requires an explicit r.")
+            if self.lora_dropout > 0.0:
+                raise ValueError("lora_dropout is set but r is None — Supra mode requires an explicit r.")
 
         if not 0.0 <= self.lora_dropout < 1.0:
             raise ValueError(f"lora_dropout must be in [0.0, 1.0), got {self.lora_dropout}")

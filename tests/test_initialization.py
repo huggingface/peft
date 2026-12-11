@@ -48,6 +48,7 @@ from peft import (
     BeftConfig,
     BOFTConfig,
     C3AConfig,
+    DeftConfig,
     DeloraConfig,
     EvaConfig,
     FrodConfig,
@@ -3608,6 +3609,10 @@ class TestSupertuningInitialization:
         # lora_alpha set without r
         with pytest.raises(ValueError, match="lora_alpha is set but r is None"):
             SupertuningConfig(lora_alpha=16.0)
+
+        # lora_dropout set without r
+        with pytest.raises(ValueError, match="lora_dropout is set but r is None"):
+            SupertuningConfig(lora_dropout=0.5)
 
 
 class TestHiraInitialization:
@@ -8165,3 +8170,26 @@ class TestActivationSteeringInitialization:
         config = ActivationSteeringConfig(target_modules=["fc2"])
         with pytest.raises(ValueError, match="encoder-decoder"):
             get_peft_model(model, config)
+
+
+class TestDeftInitialization:
+    """Test class to check the initialization of DEFT / PaRa."""
+
+    def test_deft_invalid_decomposition(self):
+        with pytest.raises(ValueError, match="Unknown decomposition_method"):
+            DeftConfig(decomposition_method="does-not-exist")
+
+    def test_deft_invalid_bias(self):
+        with pytest.raises(ValueError, match="Argument bias must be one of"):
+            DeftConfig(bias="lora_only")
+
+    def test_deft_dropout_with_para(self):
+        with pytest.raises(ValueError, match="When using PaRa, dropout has no effect"):
+            DeftConfig(para=True, deft_dropout=0.123)
+
+    def test_deft_alpha_with_para(self):
+        with pytest.raises(ValueError, match="When using PaRa, alpha has no effect"):
+            DeftConfig(para=True, alpha=55)
+
+        with pytest.raises(ValueError, match="When using PaRa, alpha has no effect"):
+            DeftConfig(para=True, alpha=0)
