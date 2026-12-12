@@ -63,9 +63,14 @@ class MultiplicativeDropoutLayer(nn.Module):
 
             num_to_replace = int(self.p * D)
             num_zeros = D - num_to_replace
-            mask = torch.cat([torch.ones(num_to_replace, device=x.device), torch.zeros(num_zeros, device=x.device)])
+            mask = torch.cat(
+                [
+                    torch.ones(num_to_replace, device=x.device, dtype=x.dtype),
+                    torch.zeros(num_zeros, device=x.device, dtype=x.dtype),
+                ]
+            )
             mask = mask[torch.randperm(D)].view(D, 1, 1)
-            eye_matrix = torch.eye(H, device=x.device).repeat(D, 1, 1)
+            eye_matrix = torch.eye(H, device=x.device, dtype=x.dtype).repeat(D, 1, 1)
             x = (1 - mask) * x + mask * eye_matrix
         return x
 
@@ -191,7 +196,7 @@ class OFTRotationModule(nn.Module):
 
         return A
 
-    def forward(self, x):
+    def forward(self, x, dropout: Optional[nn.Module] = None):
         # This module doesn't need to implement the orthogonal transform
         # It's primarily a container for the parameter
         # The actual transformation logic stays in your OFTLayer
@@ -209,6 +214,8 @@ class OFTRotationModule(nn.Module):
         orth_rotate = self._cayley_batch(
             self.weight, self.block_size, self.use_cayley_neumann, self.num_cayley_neumann_terms
         )
+        if dropout is not None:
+            orth_rotate = dropout(orth_rotate)
 
         # Inputs are rotated along the last dimension, including 4d inputs of Linear and Embedding layers, e.g.
         # (batch, height, width, channels). Conv2d layers rotate their weight instead, see `Conv2d.forward`.
@@ -247,11 +254,12 @@ class OFTRotationModule(nn.Module):
         rank = self.r if not self.block_share else self.in_features // self.block_size
         return self._block_diagonal(orth_rotate, rank)
 
-    def rotate(self, x: torch.Tensor) -> torch.Tensor:
+    def rotate(self, x: torch.Tensor, dropout: Optional[nn.Module] = None) -> torch.Tensor:
         """
         Multiply `x` of shape (in_features, n) from the left with the rotation of `get_weight`, block by block.
 
-        This avoids building the dense (in_features, in_features) rotation matrix.
+        This avoids building the dense (in_features, in_features) rotation matrix. If `dropout` is given, it is applied
+        to the rotation blocks, which `get_weight` never does.
         """
         if self.coft:
             with torch.no_grad():
@@ -260,6 +268,8 @@ class OFTRotationModule(nn.Module):
         orth_rotate = self._cayley_batch(
             self.weight, self.block_size, self.use_cayley_neumann, self.num_cayley_neumann_terms
         )
+        if dropout is not None:
+            orth_rotate = dropout(orth_rotate)
         rank = self.in_features // self.block_size if self.block_share else self.r
         if self.block_share:
             orth_rotate = orth_rotate.expand(rank, -1, -1)
@@ -632,7 +642,7 @@ class Linear(nn.Module, OFTLayer):
                 oft_R = self.oft_R[active_adapter]
 
                 x = self._cast_input_dtype(x, oft_R.weight.dtype)
-                x = oft_R(x)
+                x = oft_R(x, dropout=self.oft_dropout[active_adapter])
 
             result = self.base_layer(x.to(previous_dtype), *args, **kwargs)
 
@@ -887,7 +897,9 @@ class Conv2d(nn.Module, OFTLayer):
                     continue
 
                 oft_R = self.oft_R[active_adapter]
-                rotated_weight = oft_R.rotate(rotated_weight.to(oft_R.weight.dtype))
+                rotated_weight = oft_R.rotate(
+                    rotated_weight.to(oft_R.weight.dtype), dropout=self.oft_dropout[active_adapter]
+                )
 
             # Run the convolution in the dtype of the base layer, as the merged layer does.
             rotated_weight = rotated_weight.t().reshape(orig_weight.shape).to(orig_weight.dtype)
