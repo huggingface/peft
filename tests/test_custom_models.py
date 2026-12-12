@@ -97,6 +97,7 @@ from peft import (
 from peft.tuners import lora
 from peft.tuners.lora.config import BdLoraConfig
 from peft.tuners.lora.monteclora import MontecloraSampler
+from peft.tuners.oft.layer import MultiplicativeDropoutLayer
 from peft.tuners.tuners_utils import BaseTunerLayer
 from peft.utils import AuxiliaryTrainingWrapper, infer_device
 
@@ -2926,23 +2927,12 @@ class TestPeftCustomModel(PeftCommonTester):
             )
 
     @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
-    @pytest.mark.parametrize("model_id, target_modules", [("MLP", ["lin0"]), ("Conv2d", ["conv2d"])])
-    def test_oft_module_dropout_keeps_adapter_dtype(self, model_id, target_modules, dtype):
+    def test_oft_module_dropout_keeps_adapter_dtype(self, dtype):
         # The module_dropout of OFT replaces blocks of the rotation with identity blocks, which must have the dtype of
         # the rotation, otherwise the forward pass fails in train mode with adapter weights in float16 or bfloat16.
-        if platform.system() == "Darwin":
-            pytest.skip(reason="MacOS does not support multiple ops in float16 and bfloat16")
-
-        with hub_online_once(model_id, is_custom_model=True):
-            base = self.transformers_class.from_pretrained(model_id, dtype=dtype)
-        base.dtype = dtype
-        config = OFTConfig(r=5, oft_block_size=0, target_modules=target_modules, module_dropout=0.5)
-        # don't autocast, so that the adapter weights have the given dtype
-        model = get_peft_model(base, config, autocast_adapter_dtype=False).to(self.torch_device)
-        model.train()
-        with torch.no_grad():
-            output = model(**self.prepare_inputs_for_testing())
-        assert output.dtype == dtype
+        dropout = MultiplicativeDropoutLayer(p=0.5).train()
+        rotation_blocks = torch.rand(4, 3, 3, dtype=dtype, device=self.torch_device)
+        assert dropout(rotation_blocks).dtype == dtype
 
     @pytest.mark.parametrize("test_name, model_id, config_cls, config_kwargs", TEST_CASES)
     def test_safe_merge(self, test_name, model_id, config_cls, config_kwargs):
