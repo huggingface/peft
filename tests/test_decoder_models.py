@@ -1402,7 +1402,7 @@ class TestDecoderModels(PeftCommonTester):
                     "input_ids": input_ids,
                     "attention_mask": attention_mask_4d,
                     "cache_position": cache_position.clone(),
-                    get_transformers_cache_name(): DynamicCache(),
+                    get_transformers_cache_name(): DynamicCache(config=base.config),
                 }
 
             model.base_model_prepare_inputs_for_generation = fake_prepare_inputs_for_generation

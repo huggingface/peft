@@ -897,7 +897,9 @@ class PeftModel(PushToHubMixin, torch.nn.Module):
             elif peft_config.num_transformer_submodules == 2:
                 past_key_values = EncoderDecoderCache(past_key_values)
 
-                past_key_values.cross_attention_cache = DynamicCache()
+                # Transformers deprecates creating a cache without a config, as it cannot infer the layer types without
+                # one, so pass the decoder config to create the empty cross-attention cache
+                past_key_values.cross_attention_cache = DynamicCache(config=model_config)
                 # invalidate the cross attention cache, since we add virtual tokens to the encoder
                 for key in past_key_values.is_updated.keys():
                     past_key_values.is_updated[key] = False

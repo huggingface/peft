@@ -15,7 +15,7 @@ import tempfile
 
 import pytest
 import torch
-from transformers import AutoModelForSeq2SeqLM, AutoModelForTokenClassification, EncoderDecoderCache
+from transformers import AutoModelForSeq2SeqLM, AutoModelForTokenClassification, DynamicCache, EncoderDecoderCache
 
 from peft import (
     AdaLoraConfig,
@@ -707,7 +707,11 @@ class TestEncoderDecoderModels(PeftCommonTester):
         past_key_values = model.get_prompt(batch_size=2)
         assert isinstance(past_key_values, EncoderDecoderCache)
         assert past_key_values.self_attention_cache.get_seq_length() == num_virtual_tokens
+        assert isinstance(past_key_values.cross_attention_cache, DynamicCache)
         assert past_key_values.cross_attention_cache.get_seq_length() == 0
+        # the cross-attention cache is created from the config, so it knows the layer types of the decoder
+        num_decoder_layers = base_model.config.get_text_config(decoder=True).num_hidden_layers
+        assert len(past_key_values.cross_attention_cache) == num_decoder_layers
         assert not any(past_key_values.is_updated.values())
 
     def test_prompt_tuning_generate_with_encoder_outputs_warns(self):
