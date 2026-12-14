@@ -38,6 +38,7 @@ from transformers.core_model_loading import (
 from peft import PeftConfig, PeftType
 from peft.tuners.tuners_utils import _maybe_include_all_linear_layers, check_target_module_exists
 from peft.utils.constants import INCLUDE_LINEAR_LAYERS_SHORTHAND
+from peft.utils.integrations import remove_torch_wrapper_names
 
 
 # https://github.com/huggingface/transformers/pull/45340#issuecomment-4222734042
@@ -615,14 +616,14 @@ def convert_peft_adapter_state_dict_for_transformers(
         # not a transformers-like model
         return adapter_state_dict
 
-    model_type = getattr(model.config, "model_type", None)
-    if get_checkpoint_conversion_mapping(model_type) is None:
-        # no architecture-level conversion registered for this model
-        return adapter_state_dict
-
     # pass the base model to get_model_conversion_mapping, as Transformers may not correctly deal with base_model.model
     # prefix, see the introduction of scope_prefix in https://github.com/huggingface/transformers/pull/45661
     base_model = model.get_base_model() if hasattr(model, "get_base_model") else model
+    if not get_model_conversion_mapping(base_model, add_legacy=False):
+        # no architecture-level conversion registered for this model; checking the model_type is not enough, as
+        # conversions can be registered by class name, e.g. for Qwen2VLForConditionalGeneration
+        return adapter_state_dict
+
     prefix: str = getattr(model, "base_model_prefix", "")
     weight_conversions = get_model_conversion_mapping(base_model)
     peft_weight_conversions = build_peft_weight_mapping(
@@ -649,6 +650,11 @@ def convert_peft_adapter_state_dict_for_transformers(
     pattern_to_converter = {k: converter for converter in converters for k in converter.source_patterns}
 
     param_name_to_load: dict[str, WeightRenaming | WeightConverter] = {}
+    # the renamed keys have no "base_model.model." prefix, so remove it from the model keys
+    named_tensors = itertools.chain(
+        model.named_parameters(remove_duplicate=False), model.named_buffers(remove_duplicate=False)
+    )
+    model_keys = {remove_torch_wrapper_names(name).removeprefix("base_model.model.") for name, _ in named_tensors}
 
     def str_rreplace(s, old, new, count=-1):
         # this is the same as str.replace(...) but counting from the right side instead of left side
@@ -668,11 +674,9 @@ def convert_peft_adapter_state_dict_for_transformers(
         # prefix, e.g. "text_model.foo.bar" => "foo.bar". This is why we check if the renamed key is a suffix of the
         # original key. However, strictly checking for the suffix is not enough because the renamed key also introduces
         # the adapter name, which is not in the original key. Therefore, we need to remove the adapter name first.
-        if (
-            (renamed_key not in adapter_state_dict)
-            and (original_key in adapter_state_dict)
-            and new_key_is_suffix_of_old_key
-        ):
+        # As in Transformers, the renamed key is checked against the keys of the model, not of the checkpoint: a correct
+        # renaming can also produce a suffix, e.g. "base_model.model.visual.foo" => "model.visual.foo".
+        if new_key_is_suffix_of_old_key and (renamed_key not in model_keys):
             # Key should probably not have been renamed but we might need the `prefix` to be added.
             renamed_key, source_pattern = rename_source_key(original_key, [], [], prefix, adapter_state_dict)
 
