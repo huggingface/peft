@@ -14,6 +14,7 @@
 
 # NOTE: don't import from this module unless transformers v5+ is used
 import copy
+import inspect
 import itertools
 import re
 from typing import Any
@@ -38,6 +39,7 @@ from transformers.core_model_loading import (
 from peft import PeftConfig, PeftType
 from peft.tuners.tuners_utils import _maybe_include_all_linear_layers, check_target_module_exists
 from peft.utils.constants import INCLUDE_LINEAR_LAYERS_SHORTHAND
+from peft.utils.integrations import remove_torch_wrapper_names
 
 
 # https://github.com/huggingface/transformers/pull/45340#issuecomment-4222734042
@@ -200,16 +202,8 @@ class PermuteDims(ConversionOps):
         return f"{self.__class__.__name__}(dims={self.dims})"
 
 
-def build_peft_weight_mapping(
-    weight_conversions: list[WeightConverter | WeightRenaming] | None, adapter_name: str, peft_config=None
-) -> list[WeightConverter | WeightRenaming]:
-    # We iterate over all the operations of the original model and simply edit them to apply to the PEFT adapter when
-    # appropriate.
-    # Note: This function is used in PEFT, changing it requires coordination.
-    if not weight_conversions:
-        return []
-
-    # strip "base_model.model" and add adapter name
+def _build_peft_key_renamings(adapter_name: str, peft_config=None) -> list[WeightRenaming]:
+    """Build PEFT-only key renamings (strip `base_model.model.` and insert `.{adapter_name}`)."""
     new_weight_conversions = [
         WeightRenaming("base_model.model.model.", "model."),
         WeightRenaming("base_model.model.", ""),
@@ -232,6 +226,43 @@ def build_peft_weight_mapping(
                 target_patterns=rf"\1.{adapter_name}",
             )
         )
+
+    return new_weight_conversions
+
+
+def _get_model_conversion_mapping_without_legacy(base_model: torch.nn.Module) -> list[Any]:
+    """Return architecture-specific weight conversions for `base_model`, excluding the generic legacy mapping."""
+    if "add_legacy" in inspect.signature(get_model_conversion_mapping).parameters:
+        return get_model_conversion_mapping(base_model, add_legacy=False)
+
+    # Older transformers v5 releases always appended the legacy LayerNorm.gamma/beta renamings unconditionally.
+    weight_conversions = get_model_conversion_mapping(base_model)
+    legacy_conversions = get_checkpoint_conversion_mapping("legacy") or []
+    legacy_patterns = {
+        (tuple(entry.source_patterns), tuple(entry.target_patterns))
+        for entry in legacy_conversions
+        if isinstance(entry, WeightRenaming)
+    }
+    return [
+        entry
+        for entry in weight_conversions
+        if not (
+            isinstance(entry, WeightRenaming)
+            and (tuple(entry.source_patterns), tuple(entry.target_patterns)) in legacy_patterns
+        )
+    ]
+
+
+def build_peft_weight_mapping(
+    weight_conversions: list[WeightConverter | WeightRenaming] | None, adapter_name: str, peft_config=None
+) -> list[WeightConverter | WeightRenaming]:
+    # We iterate over all the operations of the original model and simply edit them to apply to the PEFT adapter when
+    # appropriate.
+    # Note: This function is used in PEFT, changing it requires coordination.
+    if not weight_conversions:
+        return []
+
+    new_weight_conversions = _build_peft_key_renamings(adapter_name=adapter_name, peft_config=peft_config)
 
     for orig_conversion in weight_conversions:
         if isinstance(orig_conversion, WeightRenaming):
@@ -615,16 +646,18 @@ def convert_peft_adapter_state_dict_for_transformers(
         # not a transformers-like model
         return adapter_state_dict
 
-    model_type = getattr(model.config, "model_type", None)
-    if get_checkpoint_conversion_mapping(model_type) is None:
+    # Pass the base model to get_model_conversion_mapping, as Transformers may not correctly deal with base_model.model
+    # prefix, see the introduction of scope_prefix in https://github.com/huggingface/transformers/pull/45661.
+    # Note: we must not short-circuit on `get_checkpoint_conversion_mapping(model_type) is None` because since
+    # transformers >= 5.9 (transformers#45661), some models (e.g. Qwen2-VL, Qwen2.5-VL) register conversions by class
+    # name or on sub-modules rather than by `model_type`.
+    base_model = model.get_base_model() if hasattr(model, "get_base_model") else model
+    weight_conversions = _get_model_conversion_mapping_without_legacy(base_model)
+    if not weight_conversions:
         # no architecture-level conversion registered for this model
         return adapter_state_dict
 
-    # pass the base model to get_model_conversion_mapping, as Transformers may not correctly deal with base_model.model
-    # prefix, see the introduction of scope_prefix in https://github.com/huggingface/transformers/pull/45661
-    base_model = model.get_base_model() if hasattr(model, "get_base_model") else model
-    prefix: str = getattr(model, "base_model_prefix", "")
-    weight_conversions = get_model_conversion_mapping(base_model)
+    prefix: str | None = getattr(base_model, "base_model_prefix", "") or None
     peft_weight_conversions = build_peft_weight_mapping(
         weight_conversions, adapter_name=adapter_name, peft_config=peft_config
     )
@@ -647,34 +680,44 @@ def convert_peft_adapter_state_dict_for_transformers(
     renamings = [entry for entry in peft_weight_conversions if isinstance(entry, WeightRenaming)]
     converters = [entry for entry in peft_weight_conversions if isinstance(entry, WeightConverter)]
     pattern_to_converter = {k: converter for converter in converters for k in converter.source_patterns}
+    peft_key_renamings = _build_peft_key_renamings(adapter_name=adapter_name, peft_config=peft_config)
+
+    # Check renamed keys against the target model's own keys rather than `adapter_state_dict`, mirroring
+    # `transformers.core_model_loading.convert_and_load_state_dict_in_model`. Comparing against `adapter_state_dict`
+    # broke whenever a valid rename produced a suffix of `original_key` (e.g. `base_model.model.visual.*` ->
+    # `model.visual.*` or `base_model.model.language_model.lm_head.*` -> `lm_head.*`), undoing the rename.
+    target_model_keys = {
+        remove_torch_wrapper_names(k): True
+        for k, _ in itertools.chain(base_model.named_parameters(), base_model.named_buffers())
+    }
 
     param_name_to_load: dict[str, WeightRenaming | WeightConverter] = {}
-
-    def str_rreplace(s, old, new, count=-1):
-        # this is the same as str.replace(...) but counting from the right side instead of left side
-        return new.join(s.rsplit(old, count))
 
     # Mirror transformers.core_model_loading flow: stable ordering + same rename logic.
     # https://github.com/huggingface/transformers/blob/1bd97f246318456c1b87cf8ef8dc043ec1a53fff/src/transformers/core_model_loading.py#L997
     state_items = sorted(lora_like_state_dict.items(), key=lambda kv: dot_natural_key(kv[0]))
     for original_key, tensor in state_items:
-        renamed_key, source_pattern = rename_source_key(original_key, renamings, converters)
-        renamed_key_without_adapter_name = str_rreplace(renamed_key, f".{adapter_name}", "", count=1)
-        new_key_is_suffix_of_old_key = original_key.endswith(renamed_key_without_adapter_name)
+        renamed_key, source_pattern = rename_source_key(
+            original_key,
+            renamings,
+            converters,
+            base_model_prefix=prefix,
+            meta_state_dict=target_model_keys,
+        )
 
-        # https://github.com/huggingface/transformers/pull/44396 introduced code to undo the renaming:
-        # https://github.com/huggingface/transformers/blob/027d1a97025295a1346c2eb5c361259e69eedfe7/src/transformers/core_model_loading.py#L1361-L1365
-        # This logic is copied here but with an extra caveat: We only undo the key renaming if it is due to a missing
-        # prefix, e.g. "text_model.foo.bar" => "foo.bar". This is why we check if the renamed key is a suffix of the
-        # original key. However, strictly checking for the suffix is not enough because the renamed key also introduces
-        # the adapter name, which is not in the original key. Therefore, we need to remove the adapter name first.
-        if (
-            (renamed_key not in adapter_state_dict)
-            and (original_key in adapter_state_dict)
-            and new_key_is_suffix_of_old_key
-        ):
-            # Key should probably not have been renamed but we might need the `prefix` to be added.
-            renamed_key, source_pattern = rename_source_key(original_key, [], [], prefix, adapter_state_dict)
+        # https://github.com/huggingface/transformers/pull/44396 introduced logic to undo an inapplicable renaming when
+        # the renamed key does not exist on the target model (e.g. CLIPTextModelWithProjection where `text_model.` must
+        # be preserved) while the unconverted key does.
+        if renamed_key not in target_model_keys:
+            unconverted_key, _ = rename_source_key(
+                original_key,
+                peft_key_renamings,
+                [],
+                base_model_prefix=prefix,
+                meta_state_dict=target_model_keys,
+            )
+            if unconverted_key in target_model_keys:
+                renamed_key, source_pattern = unconverted_key, None
 
         if source_pattern is not None:
             new_converter = copy.deepcopy(pattern_to_converter[source_pattern])
