@@ -833,8 +833,8 @@ class PeftModel(PushToHubMixin, torch.nn.Module):
             base_model = self.get_base_model()
             model_config = getattr(base_model, "config", None)
             model_type = getattr(model_config, "model_type", "")
-            if TRANSFORMERS_MODELS_TO_PREFIX_TUNING_POSTPROCESS_MAPPING.get(self.config.model_type, None) is not None:
-                post_process_fn = TRANSFORMERS_MODELS_TO_PREFIX_TUNING_POSTPROCESS_MAPPING[self.config.model_type]
+            if TRANSFORMERS_MODELS_TO_PREFIX_TUNING_POSTPROCESS_MAPPING.get(model_type, None) is not None:
+                post_process_fn = TRANSFORMERS_MODELS_TO_PREFIX_TUNING_POSTPROCESS_MAPPING[model_type]
                 past_key_values = post_process_fn(past_key_values)
             elif ("gemma2" in model_type) or ("gemma3_text" in model_type) or ("gemma4" in model_type):
                 base_config = base_model.config
@@ -895,9 +895,18 @@ class PeftModel(PushToHubMixin, torch.nn.Module):
                 past_key_values = DynamicCache(past_key_values)
 
             elif peft_config.num_transformer_submodules == 2:
+                if model_config is None:
+                    # without a config, Transformers cannot infer the layer types of the cache, which is deprecated and
+                    # will raise an error in Transformers itself in the future
+                    raise ValueError(
+                        "Cannot create the cross-attention cache because the base model has no `config`. Creating a "
+                        "`DynamicCache` without a config raises an error in Transformers v5.32.0 and later, so "
+                        "encoder-decoder prompt learning requires a base model with a `config` attribute, such as a "
+                        "Transformers model."
+                    )
                 past_key_values = EncoderDecoderCache(past_key_values)
 
-                past_key_values.cross_attention_cache = DynamicCache()
+                past_key_values.cross_attention_cache = DynamicCache(config=model_config)
                 # invalidate the cross attention cache, since we add virtual tokens to the encoder
                 for key in past_key_values.is_updated.keys():
                     past_key_values.is_updated[key] = False
