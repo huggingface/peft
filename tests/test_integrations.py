@@ -292,32 +292,37 @@ class TestTransformersV5:
             get_peft_model(model, config)  # does not raise
 
     @pytest.mark.parametrize("low_cpu_mem_usage", [False, True])
-    def test_qwen2_5_vl_lora_checkpoint_from_before_transformers_4_52_loads(self, tmp_path, low_cpu_mem_usage):
+    @pytest.mark.parametrize("use_dora", [False, True])
+    @pytest.mark.parametrize("old_layout", [True, False])
+    def test_qwen2_5_vl_lora_checkpoint_from_before_transformers_4_52_loads(
+        self, tmp_path, old_layout, use_dora, low_cpu_mem_usage
+    ):
         # https://github.com/huggingface/peft/issues/4290
         # Transformers v4.52 moved the decoder layers of Qwen2-VL and Qwen2.5-VL from "model.layers" to
         # "model.language_model.layers" and the vision tower from "visual" to "model.visual". Transformers v5
         # registers these renamings by class name instead of model_type, and renaming "base_model.model.visual..." to
         # "model.visual..." produces a suffix of the checkpoint key. Neither must stop older LoRA checkpoints from
-        # loading.
+        # loading. Checkpoints in the current layout must still load as well.
         model_id = "peft-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration"
         with hub_online_once(model_id):
             base_model = AutoModelForImageTextToText.from_pretrained(model_id)
         # target modules in both the language model and the vision tower
-        config = LoraConfig(target_modules=["q_proj", "v_proj", "qkv"], init_lora_weights=False)
+        config = LoraConfig(target_modules=["q_proj", "v_proj", "qkv"], init_lora_weights=False, use_dora=use_dora)
         model = get_peft_model(copy.deepcopy(base_model), config)
         expected_state_dict = get_peft_model_state_dict(model)
         model.save_pretrained(tmp_path)
 
-        # rewrite the checkpoint in the layout of Transformers < 4.52
-        path = tmp_path / "adapter_model.safetensors"
-        old_state_dict = {}
-        for key, value in safe_load_file(path).items():
-            key = key.replace("base_model.model.model.language_model.", "base_model.model.model.")
-            key = key.replace("base_model.model.model.visual.", "base_model.model.visual.")
-            old_state_dict[key] = value
-        assert any(key.startswith("base_model.model.model.layers.") for key in old_state_dict)
-        assert any(key.startswith("base_model.model.visual.") for key in old_state_dict)
-        safe_save_file(old_state_dict, path, metadata={"format": "pt"})
+        if old_layout:
+            # rewrite the checkpoint in the layout of Transformers < 4.52
+            path = tmp_path / "adapter_model.safetensors"
+            old_state_dict = {}
+            for key, value in safe_load_file(path).items():
+                key = key.replace("base_model.model.model.language_model.", "base_model.model.model.")
+                key = key.replace("base_model.model.model.visual.", "base_model.model.visual.")
+                old_state_dict[key] = value
+            assert any(key.startswith("base_model.model.model.layers.") for key in old_state_dict)
+            assert any(key.startswith("base_model.model.visual.") for key in old_state_dict)
+            safe_save_file(old_state_dict, path, metadata={"format": "pt"})
 
         loaded = PeftModel.from_pretrained(base_model, tmp_path, low_cpu_mem_usage=low_cpu_mem_usage)
         loaded_state_dict = get_peft_model_state_dict(loaded)

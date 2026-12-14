@@ -650,11 +650,10 @@ def convert_peft_adapter_state_dict_for_transformers(
     pattern_to_converter = {k: converter for converter in converters for k in converter.source_patterns}
 
     param_name_to_load: dict[str, WeightRenaming | WeightConverter] = {}
-    # the renamed keys have no "base_model.model." prefix, so remove it from the model keys
-    named_tensors = itertools.chain(
-        model.named_parameters(remove_duplicate=False), model.named_buffers(remove_duplicate=False)
-    )
-    model_keys = {remove_torch_wrapper_names(name).removeprefix("base_model.model.") for name, _ in named_tensors}
+    # the renamed keys have no "base_model.model." prefix, so remove it from the module names
+    module_names = {
+        remove_torch_wrapper_names(name).removeprefix("base_model.model.") for name, _ in model.named_modules()
+    }
 
     def str_rreplace(s, old, new, count=-1):
         # this is the same as str.replace(...) but counting from the right side instead of left side
@@ -674,9 +673,12 @@ def convert_peft_adapter_state_dict_for_transformers(
         # prefix, e.g. "text_model.foo.bar" => "foo.bar". This is why we check if the renamed key is a suffix of the
         # original key. However, strictly checking for the suffix is not enough because the renamed key also introduces
         # the adapter name, which is not in the original key. Therefore, we need to remove the adapter name first.
-        # As in Transformers, the renamed key is checked against the keys of the model, not of the checkpoint: a correct
-        # renaming can also produce a suffix, e.g. "base_model.model.visual.foo" => "model.visual.foo".
-        if new_key_is_suffix_of_old_key and (renamed_key not in model_keys):
+        # Moreover, a correct renaming can also produce a suffix, e.g. "base_model.model.visual.foo.lora_A.weight" =>
+        # "model.visual.foo.lora_A.default.weight". Therefore, the renaming is only undone if the module it points to
+        # does not exist in the model. The module is checked rather than the parameter, as some saved keys don't end
+        # in the parameter name (e.g. "lora_magnitude_vector" of DoRA).
+        renamed_module_name = renamed_key.partition(".lora_")[0]
+        if new_key_is_suffix_of_old_key and (renamed_module_name not in module_names):
             # Key should probably not have been renamed but we might need the `prefix` to be added.
             renamed_key, source_pattern = rename_source_key(original_key, [], [], prefix, adapter_state_dict)
 
