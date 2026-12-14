@@ -19,8 +19,8 @@ import os
 import re
 import warnings
 from contextlib import contextmanager
-from dataclasses import replace
-from functools import partial, reduce
+from dataclasses import dataclass, replace
+from functools import cached_property, partial, reduce
 from typing import Literal, Optional, Union
 
 import packaging.version
@@ -150,6 +150,11 @@ def add_lora_tp_hooks_dtensor(tp_module: nn.Module, tp_plan_name: str, device_me
     style.install_forward(tp_module, device_mesh)
 
 
+@dataclass
+class _AdapterGradientSync:
+    enabled: bool = True
+
+
 class LoraModel(BaseTuner):
     """
     Creates Low Rank Adapter (LoRA) model from a pretrained transformers model.
@@ -226,6 +231,27 @@ class LoraModel(BaseTuner):
     prefix: str = "lora_"
     tuner_layer_cls = LoraLayer
     target_module_mapping = TRANSFORMERS_MODELS_TO_LORA_TARGET_MODULES_MAPPING
+
+    @cached_property
+    def _adapter_gradient_sync(self):
+        return _AdapterGradientSync()
+
+    @contextmanager
+    def no_sync_adapter_gradients(self):
+        """
+        Accumulate LoRA gradients locally across microbatches when using FSDP2.
+
+        By default, each backward pass averages adapter gradients across replicas. To communicate once per optimizer
+        step, wrap all but the final backward pass in this context on every rank. Run the final backward outside the
+        context so it averages the accumulated gradients before gradient clipping or the optimizer step.
+        """
+        state = self._adapter_gradient_sync
+        previous = state.enabled
+        state.enabled = False
+        try:
+            yield
+        finally:
+            state.enabled = previous
 
     def _prepare_model(self, peft_config: LoraConfig, model: nn.Module):
         r"""
@@ -449,6 +475,30 @@ class LoraModel(BaseTuner):
                         tp_size=self.model._tp_size,
                     )
 
+        groups = self._get_fsdp_replica_groups()
+        if groups:
+            lora_module._lora_fsdp_replica_groups = groups
+            lora_module._adapter_gradient_sync = self._adapter_gradient_sync
+            lora_module._sync_fsdp_lora_weights(adapter_name)
+
+    def _get_fsdp_replica_groups(self):
+        if not getattr(self.model, "is_distributed_loading_by_transformers", False):
+            return ()
+
+        config = self.model.config.distributed_config
+        # Expert weights can use a separate mesh.
+        if config.ep_size > 1:
+            return ()
+
+        # Transformers versions before 5.23 support FSDP but do not have an HSDP replica dimension.
+        if getattr(config, "dp_replicate_size", 1) > 1:
+            mesh = self.model._mesh_manager.get_mesh(("dp_replicate", "fsdp"))
+        elif config.fsdp_size > 1:
+            mesh = self.model._device_mesh["fsdp"]
+        else:
+            return ()
+        return tuple(group for group in mesh.get_all_groups() if group.size() > 1)
+
     def _replace_module(self, parent, child_name, new_module, child):
         # override in LoraModel to handle quantized weights properly
 
@@ -657,12 +707,12 @@ class LoraModel(BaseTuner):
         for handle in hook_handles:
             handle.remove()
 
-    def _check_merge_allowed(self):
+    def _check_merge_allowed(self, adapter_names: Optional[list[str]] = None):
         """Verify that the configuration supports merging.
 
         Currently gptq quantization and replicated layers do not support merging.
         """
-        super()._check_merge_allowed()
+        super()._check_merge_allowed(adapter_names=adapter_names)
         if getattr(self.model, "quantization_method", None) == "gptq":
             raise ValueError("Cannot merge LORA layers when the model is gptq quantized")
         if self.peft_config.get("layer_replication"):
@@ -730,6 +780,19 @@ class LoraModel(BaseTuner):
             raise ValueError(
                 "Cannot add weighted adapters if they target the same module with modules_to_save, but found "
                 f"{len(problematic_wrappers)} such instance(s)."
+            )
+
+        trainable_token_configs = [
+            self.peft_config[adapter].trainable_token_indices
+            for adapter in adapters
+            if self.peft_config[adapter].trainable_token_indices is not None
+        ]
+        if len(trainable_token_configs) > 1:
+            # Note that this is overly conservative, technically it is possible to have trainable token layers that
+            # target different layers and it is also technically possible to have trainable token layers that target
+            # the same layer but different indices but this is simply not yet implemented.
+            raise ValueError(
+                "Cannot add weighted adapters when more than one source adapter has trainable_token_indices"
             )
 
         # if there is only one adapter, we can only use linear merging
@@ -876,6 +939,12 @@ class LoraModel(BaseTuner):
                 f"svd_lowrank_q ({svd_lowrank_q}) must be at least the rank of the merged adapter ({new_rank})."
             )
 
+        trainable_token_configs = [
+            self.peft_config[adapter].trainable_token_indices
+            for adapter in adapters
+            if self.peft_config[adapter].trainable_token_indices is not None
+        ]
+        modules_to_save = [name for adapter in adapters for name in self.peft_config[adapter].modules_to_save or []]
         # The scaling of each source adapter is already folded into the combined lora_A/lora_B weights below, so the
         # new adapter must have a scaling of exactly 1. With lora_alpha == r this only holds when use_rslora=False
         # (otherwise scaling would be r / sqrt(r) = sqrt(r)), so don't inherit use_rslora from adapters[0].
@@ -886,10 +955,24 @@ class LoraModel(BaseTuner):
             use_rslora=False,
             lora_bias=any(self.peft_config[adapter].lora_bias for adapter in adapters),
             target_modules=new_target_modules,
+            modules_to_save=list(dict.fromkeys(modules_to_save)) or None,
+            trainable_token_indices=trainable_token_configs[0] if trainable_token_configs else None,
             alpha_pattern={},
             rank_pattern={},
         )
         self.inject_adapter(self.model, adapter_name)
+
+        # Give the new adapter the trained modules_to_save / trainable tokens of the source adapter that has them
+        for module in self.model.modules():
+            if isinstance(module, AuxiliaryTrainingWrapper):
+                source = next((adapter for adapter in adapters if adapter in module._adapters), None)
+                if source is not None:
+                    # the load map is empty if the new adapter has no copy in this wrapper
+                    load_map = module.adapter_state_dict_load_map(adapter_name)
+                    state_dict = module.adapter_state_dict(source, module.state_dict())
+                    module.load_state_dict(
+                        {load_map[k]: v for k, v in state_dict.items() if k in load_map}, strict=False
+                    )
 
         # Do we really need that?
         _freeze_adapter(self.model, adapter_name)

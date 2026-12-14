@@ -24,6 +24,7 @@ import huggingface_hub
 import torch
 from huggingface_hub import file_exists, hf_hub_download
 from huggingface_hub.errors import EntryNotFoundError, LocalEntryNotFoundError
+from safetensors import SafetensorError
 from safetensors.torch import load_file as safe_load_file
 from transformers.utils import http_user_agent
 
@@ -682,7 +683,7 @@ def set_peft_model_state_dict(
     # can introduce the base model prefix, but when loading the state_dict directly into the model (i.e. no PeftModel,
     # e.g. when using set_peft_model_state_dict), there is no prefix.
     prefix = "base_model.model."
-    requires_prefix = any(n.startswith(prefix) for n, _ in model.named_parameters())
+    requires_prefix = any(remove_torch_wrapper_names(n).startswith(prefix) for n, _ in model.named_parameters())
     if not requires_prefix:
         peft_model_state_dict = {k.removeprefix(prefix): v for k, v in peft_model_state_dict.items()}
 
@@ -717,6 +718,8 @@ def set_peft_model_state_dict(
         for module in model.modules():
             if hasattr(module, "_move_adapter_to_device_of_base_layer"):
                 module._move_adapter_to_device_of_base_layer(adapter_name)
+            if hasattr(module, "_sync_fsdp_lora_weights"):
+                module._sync_fsdp_lora_weights(adapter_name)
     else:
         load_result = model.load_state_dict(peft_model_state_dict, strict=False)
 
@@ -833,7 +836,19 @@ def load_peft_weights(
         if hasattr(torch.backends, "mps") and (device == torch.device("mps")):
             adapters_weights = safe_load_file(filename, device="cpu")
         else:
-            adapters_weights = safe_load_file(filename, device=device)
+            try:
+                adapters_weights = safe_load_file(filename, device=device)
+            except SafetensorError as exc:
+                # safetensors raises "device <device> is invalid" for device types it doesn't support, e.g. out-of-tree
+                # accelerators like "neuron" or "tpu" returned by `infer_device` (see safetensors#988). It doesn't
+                # expose the supported types, so instead of hard-coding a list that would go out of date, load to CPU
+                # only when safetensors rejects the device; `set_peft_model_state_dict` then moves the weights to the
+                # adapter layers' device, as for MPS. Other errors (e.g. a corrupt file) are raised. Needed even once
+                # safetensors supports these devices, for older safetensors versions.
+                message = str(exc)
+                if not (message.startswith("device ") and message.endswith(" is invalid")):
+                    raise
+                adapters_weights = safe_load_file(filename, device="cpu")
     else:
         adapters_weights = torch.load(filename, map_location=torch.device(device), weights_only=True)
 

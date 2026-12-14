@@ -915,7 +915,7 @@ To demonstrate the above behaviors when using caching, we're using [DynamicCache
 ```
 from transformers import DynamicCache
 ...
-cache = DynamicCache()
+cache = DynamicCache(config=model_alora.config)
 inputs_base = tokenizer(prompt_base, return_tensors="pt")
 # Generate from base model and save cache
 with model_alora.disable_adapter():
@@ -938,7 +938,7 @@ output_text_alora = tokenizer.decode(output[0])
 from transformers import DynamicCache
 import copy
 ...
-cache = DynamicCache()
+cache = DynamicCache(config=model_alora.config)
 inputs_shared = tokenizer(prompt_shared, return_tensors="pt").to(device)
 
 # Prefill from base model and save cache

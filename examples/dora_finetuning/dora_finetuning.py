@@ -85,7 +85,7 @@ def train_model(
     # get the peft model with LoRa config
     model = get_peft_model(model, lora_config)
 
-    model.to(device)  # MODEL TO GPU/CUDA
+    model.to(device)  # MODEL TO ACCELERATOR
     tokenizer.pad_token = tokenizer.eos_token
 
     # Load the dataset

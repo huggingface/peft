@@ -523,8 +523,8 @@ class TestTorchCompileCausalLM:
 
         # we need at least 3 samples for this to work!
         sample = {
-            "input_ids": torch.arange(12).reshape(3, 4).to("cuda"),
-            "attention_mask": torch.ones(3, 4).long().to("cuda"),
+            "input_ids": torch.arange(12).reshape(3, 4).to(model.device),
+            "attention_mask": torch.ones(3, 4).long().to(model.device),
         }
 
         with torch.inference_mode():
