@@ -13,6 +13,8 @@
 # limitations under the License.
 
 import copy
+import platform
+import warnings
 from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import patch
