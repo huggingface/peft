@@ -13,14 +13,36 @@
 # limitations under the License.
 
 import re
+import warnings
 
 import pytest
 import torch
 import transformers
+from safetensors.torch import load_file as safe_load_file
+from safetensors.torch import save_file as safe_save_file
 from torch import nn
-from transformers import AutoModelForCausalLM, AutoModelForImageTextToText
+from transformers import (
+    AutoModelForCausalLM,
+    AutoModelForImageTextToText,
+    CLIPTextConfig,
+    CLIPTextModel,
+    CLIPTextModelWithProjection,
+    LlavaConfig,
+    LlavaForConditionalGeneration,
+    Qwen2_5_VLConfig,
+    Qwen2_5_VLForConditionalGeneration,
+    Qwen2VLConfig,
+    Qwen2VLForConditionalGeneration,
+)
 
-from peft import LoraConfig, PeftModel, get_peft_model
+from peft import (
+    LoraConfig,
+    PeftModel,
+    get_peft_model,
+    get_peft_model_state_dict,
+    inject_adapter_in_model,
+    set_peft_model_state_dict,
+)
 from peft.tuners import lora
 from peft.utils import infer_device
 from peft.utils.integrations import init_empty_weights, skip_init_on_device
@@ -565,3 +587,267 @@ class TestTransformersV5:
 
         assert torch.allclose(logits_before, logits_after, atol=1e-5, rtol=1e-5)
         assert set(reloaded.targeted_parameter_names) == set(peft_model.targeted_parameter_names)
+
+    @staticmethod
+    def _make_tiny_qwen_vl(model_type: str):
+        torch.manual_seed(0)
+        if model_type == "qwen2_vl":
+            cfg = Qwen2VLConfig(
+                vocab_size=256,
+                hidden_size=32,
+                intermediate_size=64,
+                num_hidden_layers=1,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                bos_token_id=1,
+                eos_token_id=2,
+                vision_config={
+                    "depth": 1,
+                    "embed_dim": 32,
+                    "mlp_ratio": 2,
+                    "num_heads": 4,
+                    "in_chans": 3,
+                    "hidden_size": 32,
+                    "patch_size": 14,
+                    "spatial_merge_size": 2,
+                    "temporal_patch_size": 2,
+                },
+                rope_scaling={"type": "default", "mrope_section": [2, 1, 1]},
+            )
+            return Qwen2VLForConditionalGeneration(cfg).eval()
+        if model_type == "qwen2_5_vl":
+            cfg = Qwen2_5_VLConfig(
+                vocab_size=256,
+                hidden_size=32,
+                intermediate_size=64,
+                num_hidden_layers=1,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                bos_token_id=1,
+                eos_token_id=2,
+                vision_config={
+                    "depth": 1,
+                    "hidden_size": 32,
+                    "intermediate_size": 64,
+                    "out_hidden_size": 32,
+                    "num_heads": 4,
+                    "in_chans": 3,
+                    "patch_size": 14,
+                    "spatial_merge_size": 2,
+                    "temporal_patch_size": 2,
+                    "window_size": 28,
+                    "fullatt_block_indexes": [0],
+                    "tokens_per_second": 2,
+                },
+                rope_scaling={"type": "default", "mrope_section": [2, 1, 1]},
+            )
+            return Qwen2_5_VLForConditionalGeneration(cfg).eval()
+        raise ValueError(f"Unsupported model_type: {model_type}")
+
+    @staticmethod
+    def _fill_deterministic_lora_weights(model: nn.Module) -> None:
+        gen = torch.Generator().manual_seed(42)
+        with torch.no_grad():
+            for name, param in model.named_parameters():
+                if "lora_" in name:
+                    param.copy_(torch.randn(param.shape, generator=gen, dtype=param.dtype) * 0.25)
+
+    @pytest.mark.parametrize("model_type", ["qwen2_vl", "qwen2_5_vl"])
+    @pytest.mark.parametrize("adapter_name", ["default", "custom"])
+    @pytest.mark.parametrize("low_cpu_mem_usage", [False, True])
+    def test_qwen_vl_pre_452_lora_weight_conversion(self, model_type, adapter_name, low_cpu_mem_usage, tmp_path):
+        # Regression test for https://github.com/huggingface/peft/issues/4290:
+        # 1) Since transformers >= 5.9 (transformers#45661), Qwen2-VL / Qwen2.5-VL register conversion rules by class
+        #    name rather than `model_type`, so short-circuiting on `get_checkpoint_conversion_mapping(model_type)`
+        #    skipped conversion completely.
+        # 2) The undo-renaming heuristic checked `adapter_state_dict` instead of target model keys, undoing valid
+        #    renames whose target was a suffix of the original key (e.g. `base_model.model.visual.*` ->
+        #    `model.visual.*`).
+        base_model = self._make_tiny_qwen_vl(model_type)
+        lora_config = LoraConfig(r=4, lora_alpha=8, target_modules=["q_proj", "v_proj", "qkv", "proj"])
+        peft_model = get_peft_model(base_model, lora_config)
+        self._fill_deterministic_lora_weights(peft_model)
+
+        # Save in current layout, then rewrite safetensors keys to pre-transformers-4.52 layout.
+        ckpt_dir = tmp_path / "pre_452_adapter"
+        peft_model.save_pretrained(ckpt_dir)
+        weights_path = ckpt_dir / "adapter_model.safetensors"
+        expected_v5_sd = safe_load_file(weights_path)
+        pre_452_sd = {}
+        for k, v in expected_v5_sd.items():
+            if k.startswith("base_model.model.model.language_model."):
+                nk = k.replace("base_model.model.model.language_model.", "base_model.model.model.", 1)
+            elif k.startswith("base_model.model.model.visual."):
+                nk = k.replace("base_model.model.model.visual.", "base_model.model.visual.", 1)
+            else:
+                nk = k
+            pre_452_sd[nk] = v
+        safe_save_file(pre_452_sd, weights_path)
+
+        inputs = torch.tensor([[1, 2, 3, 4]])
+        with torch.inference_mode():
+            logits_base = self._make_tiny_qwen_vl(model_type)(input_ids=inputs).logits
+
+        # Reference: transformers' own load_adapter path.
+        tf_model = self._make_tiny_qwen_vl(model_type)
+        tf_model.load_adapter(str(ckpt_dir), adapter_name=adapter_name)
+        with torch.inference_mode():
+            logits_tf = tf_model(input_ids=inputs).logits
+
+        # Path under test: PeftModel.from_pretrained.
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            loaded = PeftModel.from_pretrained(
+                self._make_tiny_qwen_vl(model_type),
+                ckpt_dir,
+                adapter_name=adapter_name,
+                low_cpu_mem_usage=low_cpu_mem_usage,
+            )
+
+        load_warnings = [
+            str(w.message)
+            for w in caught
+            if "Found missing adapter keys" in str(w.message) or "unexpected adapter keys" in str(w.message)
+        ]
+        assert not load_warnings, f"Unexpected adapter load warnings: {load_warnings}"
+
+        # Every lora_B (both vision and language) must have been loaded (non-zero) and match the expected weights.
+        lora_b_params = [(n, p) for n, p in loaded.named_parameters() if "lora_B" in n]
+        assert len(lora_b_params) == 5
+        assert all(p.abs().sum().item() > 0 for _, p in lora_b_params)
+        assert any(".model.visual." in n for n, _ in lora_b_params)
+        assert any(".model.language_model." in n for n, _ in lora_b_params)
+
+        with torch.inference_mode():
+            logits_peft = loaded(input_ids=inputs).logits
+
+        assert not torch.allclose(logits_peft, logits_base, atol=1e-4)
+        assert torch.allclose(logits_peft, logits_tf, atol=1e-5, rtol=1e-5)
+
+        # Save/reload roundtrip must stay idempotent once converted to v5 layout.
+        roundtrip_dir = tmp_path / "roundtrip_adapter"
+        loaded.save_pretrained(roundtrip_dir)
+        saved_adapter_dir = roundtrip_dir if adapter_name == "default" else roundtrip_dir / adapter_name
+        roundtrip_sd = safe_load_file(saved_adapter_dir / "adapter_model.safetensors")
+        assert set(roundtrip_sd.keys()) == set(expected_v5_sd.keys())
+        for k in expected_v5_sd:
+            assert torch.allclose(roundtrip_sd[k], expected_v5_sd[k], atol=1e-6)
+
+        reloaded = PeftModel.from_pretrained(self._make_tiny_qwen_vl(model_type), saved_adapter_dir)
+        with torch.inference_mode():
+            logits_reloaded = reloaded(input_ids=inputs).logits
+        assert torch.allclose(logits_reloaded, logits_tf, atol=1e-5, rtol=1e-5)
+
+    def test_llava_old_layout_lora_suffix_rename_not_undone(self, tmp_path):
+        # Regression test for https://github.com/huggingface/peft/issues/4290:
+        # Old-layout LLaVA checkpoints map `base_model.model.language_model.lm_head.*` -> `lm_head.*` and
+        # `base_model.model.vision_tower.*` -> `model.vision_tower.*`. Both renamed keys are suffixes of their
+        # original keys, which used to trigger the buggy undo-renaming check.
+        def _make_tiny_llava():
+            torch.manual_seed(0)
+            cfg = LlavaConfig(
+                text_config={
+                    "model_type": "llama",
+                    "vocab_size": 256,
+                    "hidden_size": 32,
+                    "intermediate_size": 64,
+                    "num_hidden_layers": 1,
+                    "num_attention_heads": 4,
+                    "num_key_value_heads": 2,
+                    "bos_token_id": 1,
+                    "eos_token_id": 2,
+                },
+                vision_config={
+                    "model_type": "clip_vision_model",
+                    "hidden_size": 32,
+                    "intermediate_size": 64,
+                    "num_hidden_layers": 1,
+                    "num_attention_heads": 4,
+                    "image_size": 28,
+                    "patch_size": 14,
+                },
+            )
+            return LlavaForConditionalGeneration(cfg).eval()
+
+        peft_model = get_peft_model(
+            _make_tiny_llava(), LoraConfig(r=4, lora_alpha=8, target_modules=["q_proj", "lm_head"])
+        )
+        self._fill_deterministic_lora_weights(peft_model)
+
+        ckpt_dir = tmp_path / "old_llava_adapter"
+        peft_model.save_pretrained(ckpt_dir, save_embedding_layers=False)
+        weights_path = ckpt_dir / "adapter_model.safetensors"
+        sd = safe_load_file(weights_path)
+        old_sd = {}
+        for k, v in sd.items():
+            if k.startswith("base_model.model.lm_head."):
+                nk = k.replace("base_model.model.lm_head.", "base_model.model.language_model.lm_head.", 1)
+            elif k.startswith("base_model.model.model.language_model."):
+                nk = k.replace("base_model.model.model.language_model.", "base_model.model.language_model.model.", 1)
+            elif k.startswith("base_model.model.model.vision_tower."):
+                nk = k.replace("base_model.model.model.vision_tower.", "base_model.model.vision_tower.", 1)
+            else:
+                nk = k
+            old_sd[nk] = v
+        safe_save_file(old_sd, weights_path)
+
+        inputs = torch.tensor([[1, 2, 3, 4]])
+        tf_model = _make_tiny_llava()
+        tf_model.load_adapter(str(ckpt_dir))
+        with torch.inference_mode():
+            logits_tf = tf_model(input_ids=inputs).logits
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            loaded = PeftModel.from_pretrained(_make_tiny_llava(), ckpt_dir)
+
+        load_warnings = [
+            str(w.message)
+            for w in caught
+            if "Found missing adapter keys" in str(w.message) or "unexpected adapter keys" in str(w.message)
+        ]
+        assert not load_warnings, f"Unexpected adapter load warnings: {load_warnings}"
+
+        lora_b_params = [(n, p) for n, p in loaded.named_parameters() if "lora_B" in n]
+        assert len(lora_b_params) == 3
+        assert all(p.abs().sum().item() > 0 for _, p in lora_b_params)
+
+        with torch.inference_mode():
+            logits_peft = loaded(input_ids=inputs).logits
+        assert torch.allclose(logits_peft, logits_tf, atol=1e-5, rtol=1e-5)
+
+    def test_clip_prefix_removal_applied_and_undone_by_target_model_keys(self, tmp_path):
+        # Verify both directions of the prefix-removal undo check:
+        # 1) On CLIPTextModelWithProjection (`text_model.` exists on the target model), removing `text_model.` must be
+        #    undone for both `inject_adapter_in_model` and `PeftModel.from_pretrained`.
+        # 2) On CLIPTextModel (`text_model.` does NOT exist on the target model), removing `text_model.` from an old
+        #    checkpoint must be kept rather than erroneously undone.
+        cfg = CLIPTextConfig(
+            vocab_size=64,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=1,
+            num_attention_heads=4,
+            bos_token_id=1,
+            eos_token_id=2,
+        )
+
+        # Case 1: CLIPTextModelWithProjection preserves `text_model.`
+        proj_model = CLIPTextModelWithProjection(cfg).eval()
+        inject_adapter_in_model(LoraConfig(target_modules=["q_proj", "v_proj"]), proj_model)
+        sd_proj = {k: torch.ones_like(v) * 5.0 for k, v in get_peft_model_state_dict(proj_model).items()}
+        res_proj = set_peft_model_state_dict(proj_model, sd_proj)
+        assert not res_proj.unexpected_keys
+        assert not any("lora" in k for k in res_proj.missing_keys)
+        assert (proj_model.text_model.encoder.layers[0].self_attn.v_proj.lora_B.default.weight == 5.0).all()
+
+        # Case 2: CLIPTextModel strips `text_model.` from an old-prefix checkpoint
+        text_model = CLIPTextModel(cfg).eval()
+        inject_adapter_in_model(LoraConfig(target_modules=["q_proj", "v_proj"]), text_model)
+        sd_old_prefix = {
+            f"text_model.{k}": torch.ones_like(v) * 7.0 for k, v in get_peft_model_state_dict(text_model).items()
+        }
+        res_text = set_peft_model_state_dict(text_model, sd_old_prefix)
+        assert not res_text.unexpected_keys
+        assert not any("lora" in k for k in res_text.missing_keys)
+        assert (text_model.encoder.layers[0].self_attn.v_proj.lora_B.default.weight == 7.0).all()
