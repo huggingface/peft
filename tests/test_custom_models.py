@@ -21,6 +21,7 @@ import shutil
 import tempfile
 import time
 from contextlib import contextmanager
+from dataclasses import fields
 from functools import partial
 from unittest.mock import MagicMock, patch
 
@@ -97,6 +98,7 @@ from peft import (
 from peft.tuners import lora
 from peft.tuners.lora.config import BdLoraConfig
 from peft.tuners.lora.monteclora import MontecloraSampler
+from peft.tuners.oft.layer import MultiplicativeDropoutLayer
 from peft.tuners.tuners_utils import BaseTunerLayer
 from peft.utils import AuxiliaryTrainingWrapper, infer_device
 
@@ -2870,6 +2872,70 @@ class TestPeftCustomModel(PeftCommonTester):
                 )
 
     @pytest.mark.parametrize("test_name, model_id, config_cls, config_kwargs", TEST_CASES)
+    def test_dropout_is_applied_in_train_mode(self, test_name, model_id, config_cls, config_kwargs):
+        # Test for https://github.com/huggingface/peft/issues/3830: the dropout arguments of a PEFT config must
+        # change the output in train mode and must have no effect in eval mode. The dropout arguments are not named
+        # uniformly (`lora_dropout`, `rank_dropout`, `module_dropout`, ...), so all fields of the config class ending in
+        # "dropout" are set to 0.5, also in test cases that don't set them. At 0.5, the block-wise multiplicative dropout
+        # of OFT and BOFT replaces at least one block of every layer that has more than one block.
+        dropout_kwargs = [field.name for field in fields(config_cls) if field.name.endswith("dropout")]
+        if not dropout_kwargs:
+            pytest.skip(f"{config_cls.__name__} has no dropout argument.")
+        # test cases in which the dropout cannot change the output
+        if config_kwargs.get("target_parameters"):
+            pytest.skip("Dropout is not supported with target_parameters.")
+        if config_kwargs.get("target_modules") == ["emb"]:
+            pytest.skip("Dropout is not applied to nn.Embedding layers.")
+        if config_kwargs.get("target_modules") == ["mha"]:
+            # TODO: LoRA ignores lora_dropout for nn.MultiheadAttention, which is a bug, see
+            # https://github.com/huggingface/peft/issues/4293
+            pytest.skip("Dropout is not applied to nn.MultiheadAttention layers.")
+        if config_kwargs.get("block_share") or (test_name in ("Conv2d 1 BOFT", "Conv2d 2 BOFT")):
+            pytest.skip("OFT and BOFT don't drop the only block of a layer.")
+        if config_kwargs.get("para"):
+            pytest.skip("DeFT applies the dropout to the injection term, which PaRa doesn't have.")
+        if config_kwargs.get("init_weights") == "bat":
+            pytest.skip("MiSS with init_weights='bat' is an identity transform at initialization.")
+        if (config_cls is SupertuningConfig) and (config_kwargs.get("r") is None):
+            pytest.skip("Supertuning ignores lora_dropout when r is None.")
+        config_kwargs = set_init_weights_false(config_cls, config_kwargs)
+        config_kwargs = {**config_kwargs, **dict.fromkeys(dropout_kwargs, 0.5)}
+
+        with hub_online_once(model_id, is_custom_model=True):
+            base = self.transformers_class.from_pretrained(model_id)
+            # disable the dropout of the base model (e.g. MLP.drop), so that only the PEFT dropout can be the source of
+            # randomness
+            for module in base.modules():
+                if isinstance(module, nn.Dropout):
+                    module.p = 0.0
+            config = config_cls(base_model_name_or_path=model_id, **config_kwargs)
+            model = get_peft_model(base, config).to(self.torch_device)
+            inputs = self.prepare_inputs_for_testing()
+
+            model.eval()
+            with torch.no_grad():
+                output_eval = model(**inputs)
+                assert torch.allclose(output_eval, model(**inputs))
+
+            # Compare with the eval output rather than between the train outputs: some dropouts have only two outcomes
+            # (e.g. module_dropout on a layer with a single output channel), so a few train outputs can all be equal
+            model.train()
+            torch.manual_seed(0)
+            with torch.no_grad():
+                outputs = [model(**inputs) for _ in range(5)]
+            assert any(not torch.allclose(output_eval, output) for output in outputs), (
+                f"{', '.join(dropout_kwargs)} had no effect in train mode for {test_name}"
+            )
+
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+    def test_oft_module_dropout_keeps_adapter_dtype(self, dtype):
+        # The module_dropout of OFT replaces blocks of the rotation with identity blocks, which must have the dtype of
+        # the rotation, otherwise the forward pass fails in train mode with adapter weights in float16 or bfloat16.
+        dropout = MultiplicativeDropoutLayer(p=0.5).train()
+        rotation_blocks = torch.rand(4, 3, 3, dtype=dtype, device=self.torch_device)
+        assert dropout(rotation_blocks).dtype == dtype
+
+    @pytest.mark.parametrize("test_name, model_id, config_cls, config_kwargs", TEST_CASES)
     def test_safe_merge(self, test_name, model_id, config_cls, config_kwargs):
         _skip_if_merging_not_supported(model_id, config_cls, config_kwargs)
 
@@ -4807,24 +4873,38 @@ class TestPeftCustomModel(PeftCommonTester):
         model.set_adapter("other")
         model(**inputs)
 
-    def test_multiple_adapters_mixed_modules_to_save_merging_adapters(self):
+    @pytest.mark.parametrize("config_cls", [IA3Config, LoraConfig])
+    @pytest.mark.parametrize("source_first", [True, False])
+    def test_multiple_adapters_mixed_modules_to_save_merging_adapters(self, config_cls, source_first):
         # See issue 1574
         # This test is similar to test_multiple_adapters_mixed_modules_to_save, but it also checks that merging adapter
         # weights works when one adapter has a modules_to_save and the other hasn't
-        config0 = LoraConfig(target_modules=["lin0"], modules_to_save=["lin1"])
-        config1 = LoraConfig(target_modules=["lin0"])
+        if config_cls == IA3Config:
+            # IA³ scales the input of feedforward modules and the output of the others; which of the two is used
+            # doesn't matter for modules_to_save, so only the feedforward case is tested
+            config_cls = partial(config_cls, feedforward_modules=["lin0"])
+        config0 = config_cls(target_modules=["lin0"], modules_to_save=["lin1"])
+        config1 = config_cls(target_modules=["lin0"])
         model = MLP()
         model = get_peft_model(model, config0).to(self.torch_device)
         model.add_adapter("other", config1)
+        lin1 = model.base_model.model.lin1
+        # simulate training of the modules_to_save copy
+        with torch.no_grad():
+            lin1.modules_to_save["default"].weight.add_(1.0)
 
         # check that this does not raise
-        model.add_weighted_adapter(["default", "other"], weights=[1.0, 1.0], adapter_name="merged")
+        adapters = ["default", "other"] if source_first else ["other", "default"]
+        model.add_weighted_adapter(adapters, weights=[1.0, 1.0], adapter_name="merged")
 
         # since one of the adapters that was merged has a modules_to_save, that one should be used for the merged
         # adapter
-        assert "default" in model.base_model.model.lin1.modules_to_save
-        assert "other" not in model.base_model.model.lin1.modules_to_save
-        assert "merged" in model.base_model.model.lin1.modules_to_save
+        assert "default" in lin1.modules_to_save
+        assert "other" not in lin1.modules_to_save
+        assert "merged" in lin1.modules_to_save
+        assert torch.equal(lin1.modules_to_save["merged"].weight, lin1.modules_to_save["default"].weight)
+        assert lin1.modules_to_save["merged"].weight is not lin1.modules_to_save["default"].weight
+        assert model.peft_config["merged"].modules_to_save == ["lin1"]
 
         # check that using the merged adapter does not raise
         model.set_adapter("merged")
@@ -4846,6 +4926,41 @@ class TestPeftCustomModel(PeftCommonTester):
             "Cannot add weighted adapters if they target the same module with modules_to_save, but found 1 such "
             "instance(s)."
         )
+        with pytest.raises(ValueError, match=msg):
+            model.add_weighted_adapter(["default", "other"], weights=[1.0, 1.0], adapter_name="merged")
+
+    @pytest.mark.parametrize("source_first", [True, False])
+    def test_add_weighted_adapter_copies_trainable_token_indices(self, source_first):
+        model = ModelEmbConv1D()
+        config0 = LoraConfig(target_modules=["lin0"], trainable_token_indices={"emb": [0, 1]})
+        config1 = LoraConfig(target_modules=["lin0"])
+        model = get_peft_model(model, config0, adapter_name="source")
+        model.add_adapter("other", config1)
+
+        trainable_tokens = model.base_model.model.emb.token_adapter
+        with torch.no_grad():
+            trainable_tokens.trainable_tokens_delta["source"].add_(1.0)
+
+        adapters = ["source", "other"] if source_first else ["other", "source"]
+        model.add_weighted_adapter(adapters, weights=[1.0, 1.0], adapter_name="merged", combination_type="cat")
+
+        assert model.peft_config["merged"].trainable_token_indices == {"emb": [0, 1]}
+        assert trainable_tokens.token_indices["merged"] == trainable_tokens.token_indices["source"]
+        assert torch.equal(
+            trainable_tokens.trainable_tokens_delta["merged"], trainable_tokens.trainable_tokens_delta["source"]
+        )
+        assert (
+            trainable_tokens.trainable_tokens_delta["merged"] is not trainable_tokens.trainable_tokens_delta["source"]
+        )
+
+    def test_add_weighted_adapter_with_multiple_trainable_token_indices_raises(self):
+        model = ModelEmbConv1D()
+        config0 = LoraConfig(target_modules=["lin0"], trainable_token_indices={"emb": [0]})
+        config1 = LoraConfig(target_modules=["lin0"], trainable_token_indices={"emb": [1]})
+        model = get_peft_model(model, config0, adapter_name="default")
+        model.add_adapter("other", config1)
+
+        msg = "Cannot add weighted adapters when more than one source adapter has trainable_token_indices"
         with pytest.raises(ValueError, match=msg):
             model.add_weighted_adapter(["default", "other"], weights=[1.0, 1.0], adapter_name="merged")
 
