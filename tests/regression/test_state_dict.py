@@ -44,6 +44,10 @@
 # leaving the other artifacts on the Hub untouched. This is also the way to go when a change to PEFT intentionally
 # alters the saved state dict of a method (e.g. a bug fix that removes keys that were never needed): once the new
 # format is considered correct, re-create the artifacts of the affected cases.
+#
+# Some artifacts can't be created with the installed versions, e.g. checkpoints in the layout of an older Transformers
+# version. Their cases use variant="external": they are skipped in creation mode, and their notes say how the artifact
+# was created.
 
 import json
 import os
