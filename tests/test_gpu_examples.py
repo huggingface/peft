@@ -32,7 +32,7 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 import torch.nn.functional as F
-from accelerate import infer_auto_device_map
+from accelerate import dispatch_model, infer_auto_device_map
 from accelerate.test_utils.testing import get_backend, run_command
 from accelerate.utils import patch_environment
 from accelerate.utils.imports import is_bf16_available
@@ -50,6 +50,8 @@ from transformers import (
     BitsAndBytesConfig,
     DataCollatorForLanguageModeling,
     FineGrainedFP8Config,
+    Qwen2Config,
+    Qwen2ForCausalLM,
     Seq2SeqTrainer,
     Seq2SeqTrainingArguments,
     TorchAoConfig,
@@ -80,6 +82,7 @@ from peft import (
     RandLoraConfig,
     RoadConfig,
     TaskType,
+    TrainableTokensConfig,
     VeraConfig,
     create_arrow_model,
     get_eva_state_dict,
@@ -7631,3 +7634,56 @@ class TestKappaTune:
         # loose bound. Without dequantization, the condition numbers would be off by a much larger factor.
         for name, kappa_fp in kappas_fp.items():
             assert 0.5 < kappas_8bit[name] / kappa_fp < 2
+
+
+@require_non_cpu
+@pytest.mark.single_gpu_tests
+class TestTrainableTokens:
+    @pytest.fixture
+    def model(self):
+        config = Qwen2Config(
+            num_hidden_layers=2,
+            hidden_size=32,
+            intermediate_size=64,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            vocab_size=32,
+            tie_word_embeddings=True,
+        )
+        device_map = {
+            "model.embed_tokens": "cpu",
+            "model.rotary_emb": torch_device,
+            "model.layers": torch_device,
+            "model.norm": torch_device,
+            "lm_head": "cpu",
+        }
+        # Execute the tied head on CPU instead of offloading its weights onto the GPU.
+        model = dispatch_model(Qwen2ForCausalLM(config).eval(), device_map=device_map, main_device="cpu")
+        assert model.model.norm.weight.device != model.lm_head.weight.device
+        return model
+
+    @pytest.fixture(params=[True, False], ids=["standalone", "lora"])
+    def peft_config(self, request):
+        if request.param:
+            return TrainableTokensConfig(token_indices=[7, 8])
+        return LoraConfig(target_modules=["q_proj"], trainable_token_indices=[7, 8])
+
+    def test_embedding_cross_device(self, model, peft_config):
+        # Regression for the embedding path of https://github.com/huggingface/peft/issues/4278.
+        inputs = torch.tensor([[6, 7, 8]], device=torch_device)
+        with torch.inference_mode():
+            model.get_input_embeddings()(inputs)
+
+        model = get_peft_model(model, peft_config).eval()
+        with torch.inference_mode():
+            model.get_input_embeddings()(inputs)
+
+    def test_lm_head_cross_device(self, model, peft_config):
+        # Regression for https://github.com/huggingface/peft/issues/4278.
+        inputs = torch.tensor([[6, 7, 8]])
+        with torch.inference_mode():
+            model(inputs)
+
+        model = get_peft_model(model, peft_config).eval()
+        with torch.inference_mode():
+            model(inputs)
