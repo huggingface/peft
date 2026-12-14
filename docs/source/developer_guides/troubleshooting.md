@@ -97,6 +97,8 @@ When targeting tied layers like `embed_tokens` and `lm_head` with `ensure_weight
 
 If you load an adapter that was trained this way, PEFT warns that the LoRA weights of `lm_head` "have diverged" from those of `embed_tokens`. To reproduce the outputs of the trained adapter, these weights are then loaded untied. If you need them to be tied, train the adapter again with a recent PEFT version.
 
+The loaded weights are identical to the trained ones, but the logits can still differ in the last digits: the untied `lm_head` LoRA weights of the trained model are transposed views of the `embed_tokens` LoRA weights, while loading them from the checkpoint gives contiguous tensors. The different memory layout changes the order in which the matmul accumulates, which is enough to move individual float32 logits by about one unit in the last place.
+
 Please note the following limitations of LoRA weight tying:
 
 - Since the LoRA weights of `lm_head` are views of the LoRA weights of `embed_tokens`, they are separate `nn.Parameter`s that share the same storage. Optimizers that keep a state per parameter, like Adam or AdamW, therefore keep two states for the same weights and update them twice per step. As a result, training is not exactly equivalent to training a single tied weight. Optimizers without state, like plain SGD, are not affected.

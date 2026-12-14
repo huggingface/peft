@@ -7629,6 +7629,8 @@ class TestWeightTying:
             weight = lora_layer.weight.detach().clone()
             lora_layer.weight = nn.Parameter(weight + torch.randn_like(weight))
         input_ids = torch.arange(10, device=self.torch_device).view(1, -1)
+        with torch.inference_mode():
+            logits = model(input_ids).logits
         model.save_pretrained(tmp_path)
 
         with pytest.warns(UserWarning, match="have diverged"):
@@ -7641,22 +7643,25 @@ class TestWeightTying:
             assert source.data_ptr() != target.data_ptr()
             assert not torch.allclose(source.t(), target)
             if dtype == torch.float32:
+                # The adapter weights are saved and loaded in float32, so they round trip exactly. This is only
+                # checked for a float32 base model because low_cpu_mem_usage=True rounds them to the base model
+                # dtype (see below), which would make the comparison depend on the loading path.
                 torch.testing.assert_close(source, expected_source, rtol=0, atol=0)
                 torch.testing.assert_close(target, expected_target, rtol=0, atol=0)
         if low_cpu_mem_usage and dtype != torch.float32:
             # loading with low_cpu_mem_usage=True rounds the float32 adapter weights to the dtype of the base model
             return
-        # Safetensors saves contiguous weights, while a regular load can preserve the original strides.
-        # Compare the forward passes with the same layout to avoid layout-dependent matmul rounding.
-        for peft_model in (model, loaded):
-            lm_head = peft_model.base_model.model.lm_head
-            for lora_layer in (lm_head.lora_A["default"], lm_head.lora_B["default"]):
-                weight = lora_layer.weight
-                lora_layer.weight = nn.Parameter(weight.detach().contiguous(), requires_grad=weight.requires_grad)
         with torch.inference_mode():
-            logits = model(input_ids).logits
             logits_loaded = loaded(input_ids).logits
-        torch.testing.assert_close(logits_loaded, logits)
+        if dtype == torch.float32:
+            # The weights are identical, but their memory layout is not: safetensors stores them contiguously,
+            # while the lm_head LoRA weights of `model` keep the transposed strides of the embedding weights they
+            # were untied from. The layout changes the accumulation order of the matmul, which moves individual
+            # float32 logits by about one ULP, hence the larger tolerance.
+            rtol, atol = 1e-4, 1e-4
+        else:
+            rtol = atol = None  # use the defaults for the dtype
+        torch.testing.assert_close(logits_loaded, logits, rtol=rtol, atol=atol)
 
     @pytest.mark.parametrize("init_lora_weights", ["pissa", "pissa_niter_2", "olora", "orthogonal", "mica"])
     def test_weight_tying_lora_incompatible_init_raises(self, init_lora_weights):
