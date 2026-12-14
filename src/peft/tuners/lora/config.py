@@ -532,7 +532,9 @@ class LoraConfig(PeftConfig):
             When passing a list of strings, either an exact match will be performed or it is checked if the name of the
             module ends with any of the passed strings.
         lora_alpha (`int`):
-            The alpha parameter for Lora scaling.
+            The alpha parameter for Lora scaling. For experimentation you will probably not experience errors when
+            passing floats here but note that this is in violation of the type signature, not expected and may break
+            with other tools in the ecosystem.
         lora_dropout (`float`):
             The dropout probability for Lora layers.
         fan_in_fan_out (`bool`):
