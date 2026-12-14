@@ -7613,55 +7613,46 @@ class TestWeightTying:
             logits_loaded = loaded(input_ids).logits
         torch.testing.assert_close(logits_loaded, logits)
 
-    @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
     @pytest.mark.parametrize("low_cpu_mem_usage", [False, True])
     def test_weight_tying_lora_load_diverged_checkpoint(self, tmp_path, dtype, low_cpu_mem_usage):
-        # Before #3929 was fixed, training with ensure_weight_tying=True on a float16/bfloat16 model untied the LoRA
-        # weights, so these checkpoints contain lm_head LoRA weights that differ from the embedding LoRA weights.
-        # Loading them tied would silently change the outputs, so they are loaded untied with a warning.
+        # The old bug only untied the LoRA weights when upcasting adapters on an fp16 or bf16 base model.
+        # The normal, still-tied fp32 checkpoint is covered by test_weight_tying_lora_save_load.
         config = LoraConfig(
             target_modules=["embed_tokens", "lm_head"], ensure_weight_tying=True, init_lora_weights=False
         )
         model = get_peft_model(self.get_tied_model(dtype), config)
         head = model.base_model.model.lm_head
-        # simulate such a checkpoint by untying and perturbing the lm_head LoRA weights
+        # Simulate separate optimizer updates to the accidentally untied head weights.
         for lora_layer in (head.lora_A["default"], head.lora_B["default"]):
             weight = lora_layer.weight.detach().clone()
-            lora_layer.weight = nn.Parameter(weight + torch.randn_like(weight))
+            lora_layer.weight = nn.Parameter(weight + 0.125)
+        expected_pairs = self.get_lora_tied_pairs(model)
+
         input_ids = torch.arange(10, device=self.torch_device).view(1, -1)
-        with torch.inference_mode():
-            logits = model(input_ids).logits
+        if not low_cpu_mem_usage:
+            with torch.inference_mode():
+                logits = model(input_ids).logits
         model.save_pretrained(tmp_path)
 
         with pytest.warns(UserWarning, match="have diverged"):
             loaded = PeftModel.from_pretrained(
                 self.get_tied_model(dtype), tmp_path, is_trainable=True, low_cpu_mem_usage=low_cpu_mem_usage
             )
+        # Low-memory loading rounds through the base dtype before the adapters are upcast again.
+        checkpoint_dtype = dtype if low_cpu_mem_usage else torch.float32
         for (expected_source, expected_target), (source, target) in zip(
-            self.get_lora_tied_pairs(model), self.get_lora_tied_pairs(loaded), strict=True
+            expected_pairs, self.get_lora_tied_pairs(loaded), strict=True
         ):
             assert source.data_ptr() != target.data_ptr()
             assert not torch.allclose(source.t(), target)
-            if dtype == torch.float32:
-                # The adapter weights are saved and loaded in float32, so they round trip exactly. This is only
-                # checked for a float32 base model because low_cpu_mem_usage=True rounds them to the base model
-                # dtype (see below), which would make the comparison depend on the loading path.
-                torch.testing.assert_close(source, expected_source, rtol=0, atol=0)
-                torch.testing.assert_close(target, expected_target, rtol=0, atol=0)
-        if low_cpu_mem_usage and dtype != torch.float32:
-            # loading with low_cpu_mem_usage=True rounds the float32 adapter weights to the dtype of the base model
-            return
-        with torch.inference_mode():
-            logits_loaded = loaded(input_ids).logits
-        if dtype == torch.float32:
-            # The weights are identical, but their memory layout is not: safetensors stores them contiguously,
-            # while the lm_head LoRA weights of `model` keep the transposed strides of the embedding weights they
-            # were untied from. The layout changes the accumulation order of the matmul, which moves individual
-            # float32 logits by about one ULP, hence the larger tolerance.
-            rtol, atol = 1e-4, 1e-4
-        else:
-            rtol = atol = None  # use the defaults for the dtype
-        torch.testing.assert_close(logits_loaded, logits, rtol=rtol, atol=atol)
+            torch.testing.assert_close(source, expected_source.to(checkpoint_dtype).float(), rtol=0, atol=0)
+            torch.testing.assert_close(target, expected_target.to(checkpoint_dtype).float(), rtol=0, atol=0)
+
+        if not low_cpu_mem_usage:
+            with torch.inference_mode():
+                logits_loaded = loaded(input_ids).logits
+            torch.testing.assert_close(logits_loaded, logits)
 
     @pytest.mark.parametrize("init_lora_weights", ["pissa", "pissa_niter_2", "olora", "orthogonal", "mica"])
     def test_weight_tying_lora_incompatible_init_raises(self, init_lora_weights):

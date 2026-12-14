@@ -97,7 +97,7 @@ When targeting tied layers like `embed_tokens` and `lm_head` with `ensure_weight
 
 If you load an adapter that was trained this way, PEFT warns that the LoRA weights of `lm_head` "have diverged" from those of `embed_tokens`. To reproduce the outputs of the trained adapter, these weights are then loaded untied. If you need them to be tied, train the adapter again with a recent PEFT version.
 
-The loaded weights are identical to the trained ones, but the logits can still differ in the last digits: the untied `lm_head` LoRA weights of the trained model are transposed views of the `embed_tokens` LoRA weights, while loading them from the checkpoint gives contiguous tensors. The different memory layout changes the order in which the matmul accumulates, which is enough to move individual float32 logits by about one unit in the last place.
+Untied weights do not necessarily round-trip to bitwise-identical logits. For example, a weight may retain transposed strides after it stops sharing storage, whereas safetensors stores it contiguously. Different layouts can change floating-point rounding even when the weight values are the same. Low-memory loading can also round adapter weights through the base model's dtype before upcasting them again.
 
 Please note the following limitations of LoRA weight tying:
 
