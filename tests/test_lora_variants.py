@@ -500,6 +500,25 @@ class TestActivatedLora:
                     assert module.lora_A.weight.grad is not None
                     assert module.lora_B.weight.grad is not None
 
+    def test_runtime_check_warns_about_zero_gradient(self):
+        model_id = "peft-internal-testing/tiny-random-LlamaForCausalLM"
+
+        with hub_online_once(model_id):
+            base_model = AutoModelForCausalLM.from_pretrained(model_id)
+            cfg = LoraConfig(task_type=TaskType.CAUSAL_LM, target_modules="all-linear", alora_invocation_tokens=[0])
+            lora_model = get_peft_model(base_model, cfg, runtime_checks="raise")
+            lora_model.train()
+
+            inputs_ok = {"input_ids": torch.tensor([[0]])}
+            inputs_breaking = {"input_ids": torch.tensor([[1]])}
+
+            for _ in range(25):
+                lora_model(**inputs_ok)
+
+            with pytest.raises(RuntimeError, match="Activated LoRA layers were called without activation offsets"):
+                for _ in range(25):
+                    lora_model(**inputs_breaking)
+
 
 class TestKasaRegularization:
     """Tests for the KaSA auxiliary regularization loss (LoraModel._get_kasa_loss)."""

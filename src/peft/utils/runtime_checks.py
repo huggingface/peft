@@ -228,8 +228,62 @@ class ZeroEmbeddingCheck(RuntimeCheck):
             )
 
 
+class AloraZeroGradientCheck(RuntimeCheck):
+    """
+    Forward hook on ActivatedLoraLinear that checks if the invocation token is missing for an unusually
+    high number of cases (and therefore no parameters being trained in that adapter).
+    """
+
+    def __init__(self, mode: Literal["warn", "raise"], model: nn.Module):
+        super().__init__(mode)
+        self.model = model
+        self.num_no_offsets = 0
+        self.threshold = 20
+
+    @staticmethod
+    def get_target_module(model: nn.Module) -> nn.Module | None:
+        # Returns the first LoraLayer that has a AloraLinearVariant as its LoRA variant.
+        from peft.tuners.lora import LoraLayer
+        from peft.tuners.lora.variants import ALoraLinearVariant
+
+        for name, module in model.named_modules():
+            if not isinstance(module, LoraLayer):
+                continue
+            if not hasattr(module, "lora_variant"):
+                continue
+            for variant in module.lora_variant.values():
+                if isinstance(variant, ALoraLinearVariant):
+                    return module
+        return None
+
+    @classmethod
+    def create(cls, model: nn.Module, mode: Literal["warn", "raise"]) -> "AloraZeroGradientCheck":
+        return cls(mode=mode, model=model)
+
+    def __call__(self, module: nn.Module, args: tuple, kwargs: dict, output) -> None:
+        # this check is only relevant to training, inference without invocation sequence / offsets
+        # is totally fine and expected.
+        if not module.training:
+            return
+
+        if (
+            "alora_offsets" not in kwargs
+            or kwargs["alora_offsets"] is None
+            or all(x is None for x in kwargs["alora_offsets"])
+        ):
+            self.num_no_offsets += 1
+
+        if self.num_no_offsets >= self.threshold:
+            self.remove()
+            self.report(
+                f"Activated LoRA layers were called without activation offsets for {self.num_no_offsets} times. "
+                "This means that these layer's parameters did not receive gradients and were not trained. "
+                "While this can be fine, make sure that your dataset contains the invocation tokens."
+            )
+
+
 # All checks attached by `attach_runtime_checks`. A new check only needs to subclass `RuntimeCheck` and be added here.
-RUNTIME_CHECKS: tuple[type[RuntimeCheck], ...] = (ZeroEmbeddingCheck,)
+RUNTIME_CHECKS: tuple[type[RuntimeCheck], ...] = (AloraZeroGradientCheck, ZeroEmbeddingCheck)
 
 
 def _find_runtime_checks(model: nn.Module) -> list[RuntimeCheck]:
