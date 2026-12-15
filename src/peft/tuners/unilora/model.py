@@ -36,22 +36,6 @@ class UniLoraModel(BaseTuner):
     tuner_layer_cls = UniLoraLayer
     target_module_mapping = TRANSFORMERS_MODELS_TO_UNILORA_TARGET_MODULES_MAPPING
 
-    def __init__(
-        self,
-        model,
-        config,
-        adapter_name,
-        low_cpu_mem_usage: bool = False,
-        state_dict: dict[str, torch.Tensor] | None = None,
-    ) -> None:
-        super().__init__(
-            model,
-            config,
-            adapter_name,
-            low_cpu_mem_usage=low_cpu_mem_usage,
-            state_dict=state_dict,
-        )
-
     def _ensure_unilora_theta_d(self) -> None:
         if not hasattr(self, "unilora_theta_d"):
             self.unilora_theta_d = nn.ParameterDict({})
@@ -60,18 +44,14 @@ class UniLoraModel(BaseTuner):
         self,
         model: nn.Module,
         adapter_name: str,
-        autocast_adapter_dtype: bool = True,
-        low_cpu_mem_usage: bool = False,
-        state_dict: dict[str, torch.Tensor] | None = None,
+        **kwargs,
     ) -> None:
         self._ensure_unilora_theta_d()
         self._init_unilora_theta_d(self.peft_config[adapter_name], adapter_name)
         super().inject_adapter(
             model,
             adapter_name,
-            autocast_adapter_dtype=autocast_adapter_dtype,
-            low_cpu_mem_usage=low_cpu_mem_usage,
-            state_dict=state_dict,
+            **kwargs,
         )
         self._assign_unilora_indices_and_scales(adapter_name)
 

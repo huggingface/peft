@@ -18,23 +18,6 @@ class OSFModel(BaseTuner):
     tuner_layer_cls = OSFLayer
     target_module_mapping = TRANSFORMERS_MODELS_TO_OSF_TARGET_MODULES_MAPPING
 
-    def __init__(
-        self,
-        model,
-        config,
-        adapter_name,
-        low_cpu_mem_usage: bool = False,
-        state_dict: dict[str, torch.Tensor] | None = None,
-    ):
-        # Pass state_dict through for compatibility with BaseTuner
-        super().__init__(
-            model,
-            config,
-            adapter_name,
-            low_cpu_mem_usage=low_cpu_mem_usage,
-            state_dict=state_dict,
-        )
-
     def __getattr__(self, name: str):
         """Forward missing attributes to the wrapped base model.
 
