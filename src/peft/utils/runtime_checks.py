@@ -238,7 +238,7 @@ class AloraZeroGradientCheck(RuntimeCheck):
         super().__init__(mode)
         self.model = model
         self.num_no_offsets = 0
-        self.threshold = 20
+        self.threshold = MAX_CHECKED_BATCHES
 
     @staticmethod
     def get_target_module(model: nn.Module) -> nn.Module | None:
@@ -263,7 +263,10 @@ class AloraZeroGradientCheck(RuntimeCheck):
     def __call__(self, module: nn.Module, args: tuple, kwargs: dict, output) -> None:
         # this check is only relevant to training, inference without invocation sequence / offsets
         # is totally fine and expected.
-        if not module.training:
+        if not (module.training and torch.is_grad_enabled()):
+            return
+
+        if getattr(module, "disable_adapters", False) or getattr(self.model, "_adapters_disabled", False):
             return
 
         if (
@@ -272,6 +275,8 @@ class AloraZeroGradientCheck(RuntimeCheck):
             or all(x is None for x in kwargs["alora_offsets"])
         ):
             self.num_no_offsets += 1
+        else:
+            self.remove()
 
         if self.num_no_offsets >= self.threshold:
             self.remove()

@@ -39,6 +39,7 @@ from peft.tuners.lora.variants import (
     get_alora_offsets_for_generate,
 )
 from peft.utils import activation_checkpointing_enable
+from peft.utils.runtime_checks import MAX_CHECKED_BATCHES
 
 from .testing_common import hub_online_once
 
@@ -500,7 +501,15 @@ class TestActivatedLora:
                     assert module.lora_A.weight.grad is not None
                     assert module.lora_B.weight.grad is not None
 
-    def test_runtime_check_warns_about_zero_gradient(self):
+    @pytest.mark.parametrize("scenario", ["all-good", "bad-then-good", "all-bad"])
+    def test_runtime_check_warns_about_zero_gradient(self, scenario):
+        # Test the "no ALoRA offset found in forward" runtime check.
+        #
+        # ALoRA is conditionally activated, that means depending on the input the adapter is active or not.
+        # This means that there can be the case during training where the user doesn't pass the invocation
+        # sequence. ALoRA doesn't regard this as an error because it is possible that this is the intended
+        # way of training (e.g., two adapters in training with different invocation sequences). We provide
+        # a runtime check that raises after MAX_CHECKED_BATCHES forwards without invocation sequence.
         model_id = "peft-internal-testing/tiny-random-LlamaForCausalLM"
 
         with hub_online_once(model_id):
@@ -512,12 +521,26 @@ class TestActivatedLora:
             inputs_ok = {"input_ids": torch.tensor([[0]])}
             inputs_breaking = {"input_ids": torch.tensor([[1]])}
 
-            for _ in range(25):
-                lora_model(**inputs_ok)
+            if scenario == "all-good":
+                # exceeding the reporting threshold with good batches should obviously work.
+                for _ in range(MAX_CHECKED_BATCHES + 1):
+                    lora_model(**inputs_ok)
 
-            with pytest.raises(RuntimeError, match="Activated LoRA layers were called without activation offsets"):
-                for _ in range(25):
+            elif scenario == "bad-then-good":
+                # a few missing ones but then a good one is still healthy behavior, e.g. the
+                # user has mixed on/off data.
+                for _ in range(MAX_CHECKED_BATCHES - 1):
                     lora_model(**inputs_breaking)
+                lora_model(**inputs_ok)
+                for _ in range(MAX_CHECKED_BATCHES + 1):
+                    lora_model(**inputs_breaking)
+
+            elif scenario == "all-bad":
+                # no adapter activations measured within the threshold should raise and inform
+                # the user that their training setup might be broken.
+                with pytest.raises(RuntimeError, match="Activated LoRA layers were called without activation offsets"):
+                    for _ in range(MAX_CHECKED_BATCHES + 1):
+                        lora_model(**inputs_breaking)
 
 
 class TestKasaRegularization:
