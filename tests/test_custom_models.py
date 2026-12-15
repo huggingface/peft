@@ -2798,12 +2798,26 @@ class TestPeftCustomModel(PeftCommonTester):
         ],
     )
     def test_lokr_conv_delta_weight_matches_kron(self, conv, kron_einsum, r, use_effective_conv2d):
-        # The LoKr delta weight must be the Kronecker product of the two factors, taken axis by axis. For Conv1d,
-        # w2 has shape (out, in, kernel_size), but make_kron only padded w1 when w2 was 4D. torch.kron then
-        # right-aligned the shapes, which mixed the kernel dimension into the channel dimensions, so the delta
-        # weight was a scrambled Kronecker product. The same code raised for r=1 with use_effective_conv2d,
+        # The delta weight of a LoKr layer must be the Kronecker product of the two factors, taken axis by axis.
+        # For Conv1d, w2 has shape (out, in, kernel_size), but make_kron only padded w1 when w2 was 4D. torch.kron
+        # then right-aligned the shapes, which mixed the kernel dimension into the channel dimensions, so the
+        # delta weight was a scrambled Kronecker product. The same code raised for r=1 with use_effective_conv2d,
         # because the einsum in make_weight_cp returns non-standard strides in its trailing size-1 dimension,
         # which torch.kron cannot handle.
+        #
+        # The expected delta weight is computed with an einsum instead of torch.kron, so that the check does not
+        # inherit the shape and stride handling of the function under test. The einsum equation is a parameter
+        # because it depends on the rank of the weight: Conv1d weights are 3D ("ab,cdk->acbdk", i.e. shape
+        # (out1, out2, in1, in2, kernel_size)), Conv2d weights are 4D.
+        #
+        # The parametrization covers:
+        # - r=4, and r=2 for the layers whose channels factorize into two equal parts, store w2 as a full tensor,
+        #   i.e. the scrambled delta weight. At r=1 with use_effective_conv2d=False, w2 is a product of two
+        #   matrices for all layers here, which was already correct and serves as a control.
+        # - use_effective_conv2d=True with r=1 makes w2 the einsum output of make_weight_cp, i.e. a tensor with a
+        #   trailing size-1 dimension, which is the RuntimeError. Conv1d with kernel size 1 does not take this
+        #   path, since use_effective_conv2d is disabled for it; Conv2d reaches it at r=1.
+        # - Conv2d with a kernel size of (3, 1) exercises the 4D branch of make_kron, which was already correct.
         torch.manual_seed(0)
         model = get_peft_model(
             nn.Sequential(conv),
@@ -2824,7 +2838,8 @@ class TestPeftCustomModel(PeftCommonTester):
 
         delta = layer.get_delta_weight("default")
         assert delta.shape == conv.weight.shape
-        # guard against a vacuous check, e.g. if the factors were initialized to all zeros
+        # the factors are random (init_weights=False), so the delta weight must be non-zero. An all-zero delta
+        # weight would match an all-zero reference and the comparison would prove nothing.
         assert delta.abs().max() > 0
         assert torch.allclose(delta, expected, atol=1e-6)
 
