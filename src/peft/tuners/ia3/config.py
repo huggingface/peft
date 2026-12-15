@@ -21,6 +21,10 @@ from peft.config import PeftConfig
 from peft.utils import PeftType
 
 
+def _is_module_name_match(name_a: str, name_b: str) -> bool:
+    return name_a == name_b or name_a.endswith(f".{name_b}") or name_b.endswith(f".{name_a}")
+
+
 @dataclass
 class IA3Config(PeftConfig):
     """
@@ -108,5 +112,8 @@ class IA3Config(PeftConfig):
 
         # check if feedforward_modules is a subset of target_modules. run the check only if both are sets
         if isinstance(self.feedforward_modules, set) and isinstance(self.target_modules, set):
-            if not self.feedforward_modules.issubset(self.target_modules):
+            unmatched = self.feedforward_modules - self.target_modules
+            if unmatched and not all(
+                any(_is_module_name_match(ff, target) for target in self.target_modules) for ff in unmatched
+            ):
                 raise ValueError("`feedforward_modules` should be a subset of `target_modules`")

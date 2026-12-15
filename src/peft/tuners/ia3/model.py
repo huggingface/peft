@@ -30,6 +30,7 @@ from peft.utils import (
     _get_submodules,
 )
 
+from .config import _is_module_name_match
 from .layer import Conv2d, Conv3d, IA3Layer, Linear
 
 
@@ -203,9 +204,17 @@ class IA3Model(BaseTuner):
         if peft_config.feedforward_modules is None:
             if model_config["model_type"] not in TRANSFORMERS_MODELS_TO_IA3_FEEDFORWARD_MODULES_MAPPING:
                 raise ValueError("Please specify `feedforward_modules` in `peft_config`")
-            peft_config.feedforward_modules = set(
+            default_feedforward_modules = set(
                 TRANSFORMERS_MODELS_TO_IA3_FEEDFORWARD_MODULES_MAPPING[model_config["model_type"]]
             )
+            if isinstance(peft_config.target_modules, (set, list)):
+                peft_config.feedforward_modules = {
+                    ff
+                    for ff in default_feedforward_modules
+                    if any(_is_module_name_match(ff, target) for target in peft_config.target_modules)
+                }
+            else:
+                peft_config.feedforward_modules = default_feedforward_modules
         return peft_config
 
     def _unload_and_optionally_merge(self, *args, **kwargs):

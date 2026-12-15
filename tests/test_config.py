@@ -419,14 +419,18 @@ class TestPeftConfig:
         # should run without errors
         LoraConfig(**valid_config)
 
-    def test_ia3_is_feedforward_subset_invalid_config(self):
+    @pytest.mark.parametrize(
+        "invalid_config",
+        [
+            {"target_modules": ["k", "v"], "feedforward_modules": ["q"]},
+            {"target_modules": ["q_proj", "v_proj"], "feedforward_modules": ["proj"]},
+            {"target_modules": ["attn.c_proj"], "feedforward_modules": ["mlp.c_proj"]},
+        ],
+    )
+    def test_ia3_is_feedforward_subset_invalid_config(self, invalid_config):
         # This test checks that the IA3 config raises a value error if the feedforward_modules argument
         # is not a subset of the target_modules argument
-
-        # an example invalid config
-        invalid_config = {"target_modules": ["k", "v"], "feedforward_modules": ["q"]}
-
-        with pytest.raises(ValueError, match="^`feedforward_modules` should be a subset of `target_modules`$"):
+        with pytest.raises(ValueError, match=r"^`feedforward_modules` should be a subset of `target_modules`$"):
             IA3Config(**invalid_config)
 
     def test_ia3_is_feedforward_subset_valid_config(self):
@@ -440,10 +444,26 @@ class TestPeftConfig:
         }
         # an example valid config with module lists.
         valid_config_list = {"target_modules": ["k", "v", "wo"], "feedforward_modules": ["wo"]}
+        # dotted-suffix matches in either direction (e.g. GPT-2 or expanded all-linear / qualified targets)
+        valid_config_more_specific_ff = {
+            "target_modules": ["c_attn", "c_proj"],
+            "feedforward_modules": ["mlp.c_proj"],
+        }
+        valid_config_more_specific_target = {
+            "target_modules": ["q_proj", "mlp.down_proj"],
+            "feedforward_modules": ["down_proj"],
+        }
+        valid_config_expanded_target = {
+            "target_modules": ["model.layers.0.self_attn.q_proj", "model.layers.0.mlp.down_proj"],
+            "feedforward_modules": ["down_proj"],
+        }
 
         # should run without errors
         IA3Config(**valid_config_regex_exp)
         IA3Config(**valid_config_list)
+        IA3Config(**valid_config_more_specific_ff)
+        IA3Config(**valid_config_more_specific_target)
+        IA3Config(**valid_config_expanded_target)
 
     def test_adalora_config_r_warning(self):
         # This test checks that a warning is raised when r is set other than default in AdaLoraConfig

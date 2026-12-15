@@ -38,6 +38,8 @@ from torch.distributed.tensor import DTensor
 from transformers import (
     AutoModelForCausalLM,
     AutoModelForSequenceClassification,
+    GPT2Config,
+    GPT2LMHeadModel,
     LlamaConfig,
     LlamaForCausalLM,
     LlamaModel,
@@ -9283,6 +9285,68 @@ class TestDefaultTargetModules:
         model = get_peft_model(model, config)
         assert model.targeted_module_names == ["lin0", "lin1"]
         assert model.peft_config["default"].target_modules == {"lin0", "lin1"}
+
+    @pytest.mark.parametrize(
+        "model_kind, target_modules, expected_ff, expected_is_ff_suffixes",
+        [
+            ("llama", ["q_proj", "v_proj"], set(), set()),
+            ("llama", "all-linear", {"down_proj"}, {"mlp.down_proj"}),
+            ("llama", ["q_proj", "mlp.down_proj"], {"down_proj"}, {"mlp.down_proj"}),
+            ("gpt2", ["c_attn", "c_proj"], {"mlp.c_proj"}, {"mlp.c_proj"}),
+            ("gpt2", ["c_attn", "attn.c_proj"], set(), set()),
+        ],
+    )
+    def test_ia3_custom_target_modules_save_and_load(
+        self, tmp_path, model_kind, target_modules, expected_ff, expected_is_ff_suffixes
+    ):
+        # See #4327: saving and reloading an IA3 adapter with custom target_modules and unset feedforward_modules
+        # used to fail with ValueError because model-type default feedforward_modules were filled in unconditionally
+        # and IA3Config checked literal set membership.
+        device = infer_device()
+
+        def make_base():
+            torch.manual_seed(0)
+            if model_kind == "llama":
+                return LlamaForCausalLM(
+                    LlamaConfig(
+                        vocab_size=128,
+                        hidden_size=32,
+                        intermediate_size=64,
+                        num_hidden_layers=2,
+                        num_attention_heads=4,
+                    )
+                ).to(device)
+            return GPT2LMHeadModel(
+                GPT2Config(
+                    vocab_size=128,
+                    n_embd=32,
+                    n_layer=2,
+                    n_head=4,
+                    bos_token_id=1,
+                    eos_token_id=2,
+                )
+            ).to(device)
+
+        config = IA3Config(task_type="CAUSAL_LM", target_modules=target_modules, init_ia3_weights=False)
+        model = get_peft_model(make_base(), config).eval()
+        assert model.peft_config["default"].feedforward_modules == expected_ff
+
+        input_ids = torch.tensor([[1, 2, 3, 4]], device=device)
+        with torch.no_grad():
+            expected_logits = model(input_ids=input_ids).logits
+
+        model.save_pretrained(tmp_path)
+        reloaded = PeftModel.from_pretrained(make_base(), tmp_path).eval()
+
+        assert reloaded.peft_config["default"].feedforward_modules == expected_ff
+        for name, module in reloaded.named_modules():
+            if hasattr(module, "is_feedforward"):
+                expected_flag = any(name.endswith(f".{suffix}") for suffix in expected_is_ff_suffixes)
+                assert module.is_feedforward is expected_flag, name
+
+        with torch.no_grad():
+            reloaded_logits = reloaded(input_ids=input_ids).logits
+        assert torch.allclose(reloaded_logits, expected_logits, atol=1e-5, rtol=1e-5)
 
 
 def get_tiny_llama():
