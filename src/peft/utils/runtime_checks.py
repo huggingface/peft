@@ -230,8 +230,8 @@ class ZeroEmbeddingCheck(RuntimeCheck):
 
 class AloraZeroGradientCheck(RuntimeCheck):
     """
-    Forward hook on ActivatedLoraLinear that checks if the invocation token is missing for an unusually
-    high number of cases (and therefore no parameters being trained in that adapter).
+    Forward hook on ActivatedLoraLinear that checks if the invocation token is missing for an unusually high number of
+    cases (and therefore no parameters being trained in that adapter).
     """
 
     def __init__(self, mode: Literal["warn", "raise"], model: nn.Module):
