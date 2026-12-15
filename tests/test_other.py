@@ -28,7 +28,16 @@ from transformers import (
     AutoModelForSeq2SeqLM,
     AutoModelForSequenceClassification,
     AutoModelForTokenClassification,
+    BertConfig,
+    BertForQuestionAnswering,
+    BertForSequenceClassification,
+    BertForTokenClassification,
+    BertModel,
+    GPT2Config,
+    GPT2LMHeadModel,
     LlavaForConditionalGeneration,
+    T5Config,
+    T5ForConditionalGeneration,
 )
 
 from peft import (
@@ -37,7 +46,11 @@ from peft import (
     IA3Config,
     LoHaConfig,
     LoraConfig,
+    MultitaskPromptTuningConfig,
     PeftModel,
+    PrefixTuningConfig,
+    PromptEncoderConfig,
+    PromptTuningConfig,
     TrainableTokensConfig,
     VeraConfig,
     get_peft_model,
@@ -1280,3 +1293,202 @@ class TestInferDevice:
         with pytest.raises(type(error), match=str(error)):
             load_peft_weights(str(tmp_path), device="cuda")
         assert devices == ["cuda"]
+
+
+class TestPromptLearningTaskIdsAndDisableAdapter:
+    """Regression tests for #4309: prompt learning task_ids forwarding and disable_adapter() across task types."""
+
+    torch_device = infer_device()
+
+    def _bert_config(self, **kwargs):
+        return BertConfig(
+            vocab_size=100,
+            hidden_size=32,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            intermediate_size=37,
+            **kwargs,
+        )
+
+    def test_feature_extraction_multitask_prompt_tuning_forwards_task_ids(self):
+        torch.manual_seed(0)
+        base_model = BertModel(self._bert_config()).eval().to(self.torch_device)
+        config = MultitaskPromptTuningConfig(task_type="FEATURE_EXTRACTION", num_virtual_tokens=4, num_tasks=2)
+        model = get_peft_model(base_model, config).eval().to(self.torch_device)
+        # Perturb task-specific weights so task 0 and task 1 produce distinct outputs
+        with torch.no_grad():
+            model.prompt_encoder["default"].prefix_task_cols.normal_(std=1.0)
+            model.prompt_encoder["default"].prefix_task_rows.normal_(std=1.0)
+
+        input_ids = torch.randint(5, 100, (2, 10), device=self.torch_device)
+        with torch.inference_mode():
+            out_0 = model(input_ids=input_ids, task_ids=torch.tensor([0, 0], device=self.torch_device))
+            out_1 = model(input_ids=input_ids, task_ids=torch.tensor([1, 1], device=self.torch_device))
+        assert out_0.last_hidden_state.shape == (2, 14, 32)
+        assert not torch.allclose(out_0.last_hidden_state, out_1.last_hidden_state)
+
+    @pytest.mark.parametrize(
+        "task_type,model_cls,config_kwargs,output_attr",
+        [
+            ("SEQ_CLS", BertForSequenceClassification, {"num_labels": 3}, "logits"),
+            ("TOKEN_CLS", BertForTokenClassification, {"num_labels": 3}, "logits"),
+            ("QUESTION_ANS", BertForQuestionAnswering, {}, "start_logits"),
+            ("FEATURE_EXTRACTION", BertModel, {}, "pooler_output"),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "peft_cls,extra_kwargs",
+        [
+            (PromptTuningConfig, {}),
+            (PromptEncoderConfig, {"encoder_hidden_size": 32}),
+            (PrefixTuningConfig, {}),
+        ],
+    )
+    def test_disable_adapter_encoder_tasks_and_modules_to_save(
+        self, task_type, model_cls, config_kwargs, output_attr, peft_cls, extra_kwargs
+    ):
+        torch.manual_seed(0)
+        base_model = model_cls(self._bert_config(**config_kwargs)).eval().to(self.torch_device)
+        input_ids = torch.randint(5, 100, (2, 8), device=self.torch_device)
+
+        with torch.inference_mode():
+            base_out = getattr(base_model(input_ids=input_ids), output_attr)
+
+        peft_config = peft_cls(task_type=task_type, num_virtual_tokens=4, **extra_kwargs)
+        if task_type == "FEATURE_EXTRACTION":
+            peft_config.modules_to_save = ["pooler"]
+        model = get_peft_model(base_model, peft_config).eval().to(self.torch_device)
+
+        # Perturb both prompt encoder and modules_to_save adapter copies so neither matches base weights
+        with torch.no_grad():
+            for p in model.prompt_encoder.parameters():
+                p.add_(0.5)
+            for m in model.modules():
+                if isinstance(m, ModulesToSaveWrapper):
+                    for p in m.modules_to_save["default"].parameters():
+                        p.add_(1.0)
+
+        with torch.inference_mode():
+            peft_out = getattr(model(input_ids=input_ids), output_attr)
+            if peft_out.shape == base_out.shape:
+                assert not torch.allclose(peft_out, base_out)
+
+            with model.disable_adapter():
+                disabled_out = getattr(model(input_ids=input_ids), output_attr)
+            assert torch.allclose(disabled_out, base_out, atol=1e-6, rtol=1e-6)
+
+            restored_out = getattr(model(input_ids=input_ids), output_attr)
+            assert torch.allclose(restored_out, peft_out, atol=1e-6, rtol=1e-6)
+
+        assert "forward" not in model.__dict__
+
+    @pytest.mark.parametrize(
+        "peft_cls,extra_kwargs",
+        [
+            (PromptTuningConfig, {}),
+            (PromptEncoderConfig, {"encoder_hidden_size": 32}),
+            (MultitaskPromptTuningConfig, {"num_tasks": 2}),
+            (PrefixTuningConfig, {}),
+        ],
+    )
+    def test_disable_adapter_seq2seq_generate_and_modules_to_save(self, peft_cls, extra_kwargs):
+        torch.manual_seed(0)
+        cfg = T5Config(
+            vocab_size=100,
+            d_model=32,
+            d_kv=16,
+            d_ff=64,
+            num_layers=2,
+            num_heads=2,
+            decoder_start_token_id=0,
+            tie_word_embeddings=False,
+        )
+        base_model = T5ForConditionalGeneration(cfg).eval().to(self.torch_device)
+        input_ids = torch.randint(5, 100, (2, 6), device=self.torch_device)
+
+        with torch.inference_mode():
+            base_scores = base_model.generate(
+                input_ids=input_ids, max_new_tokens=1, return_dict_in_generate=True, output_scores=True
+            ).scores[0]
+
+        peft_config = peft_cls(
+            task_type="SEQ_2_SEQ_LM", num_virtual_tokens=4, modules_to_save=["lm_head"], **extra_kwargs
+        )
+        model = get_peft_model(base_model, peft_config).eval().to(self.torch_device)
+        with torch.no_grad():
+            for p in model.prompt_encoder.parameters():
+                p.add_(1.0)
+            for p in model.base_model.lm_head.modules_to_save["default"].parameters():
+                p.add_(1.0)
+
+        gen_kwargs = {
+            "input_ids": input_ids,
+            "max_new_tokens": 1,
+            "return_dict_in_generate": True,
+            "output_scores": True,
+        }
+        peft_gen_kwargs = dict(gen_kwargs)
+        if peft_cls is MultitaskPromptTuningConfig:
+            peft_gen_kwargs["task_ids"] = torch.tensor([0, 1], device=self.torch_device)
+
+        with torch.inference_mode():
+            peft_scores = model.generate(**peft_gen_kwargs).scores[0]
+            assert not torch.allclose(peft_scores, base_scores)
+
+            with model.disable_adapter():
+                disabled_scores = model.generate(**gen_kwargs).scores[0]
+            assert torch.allclose(disabled_scores, base_scores, atol=1e-6, rtol=1e-6)
+
+            restored_scores = model.generate(**peft_gen_kwargs).scores[0]
+            assert torch.allclose(restored_scores, peft_scores, atol=1e-6, rtol=1e-6)
+
+        assert "forward" not in model.__dict__
+        assert "generate" not in model.__dict__
+        assert "prepare_inputs_for_generation" not in model.__dict__
+
+    def test_disable_adapter_causal_lm_modules_to_save_and_nesting(self):
+        torch.manual_seed(0)
+        cfg = GPT2Config(
+            vocab_size=100, n_embd=32, n_layer=2, n_head=4, bos_token_id=0, eos_token_id=0, tie_word_embeddings=False
+        )
+        base_model = GPT2LMHeadModel(cfg).eval().to(self.torch_device)
+        input_ids = torch.randint(5, 100, (2, 6), device=self.torch_device)
+
+        with torch.inference_mode():
+            base_logits = base_model(input_ids=input_ids).logits
+
+        peft_config = PromptTuningConfig(task_type="CAUSAL_LM", num_virtual_tokens=4, modules_to_save=["lm_head"])
+        model = get_peft_model(base_model, peft_config).eval().to(self.torch_device)
+        with torch.no_grad():
+            for p in model.prompt_encoder.parameters():
+                p.add_(1.0)
+            for p in model.base_model.lm_head.modules_to_save["default"].parameters():
+                p.add_(1.0)
+
+        with torch.inference_mode():
+            peft_logits = model(input_ids=input_ids).logits
+
+            # Nested disable_adapter must keep adapters disabled until outer context exits
+            with model.disable_adapter():
+                assert model._adapters_disabled
+                assert model.base_model.lm_head.disable_adapters
+                with model.disable_adapter():
+                    inner_logits = model(input_ids=input_ids).logits
+                    assert torch.allclose(inner_logits, base_logits, atol=1e-6, rtol=1e-6)
+                assert model._adapters_disabled
+                assert model.base_model.lm_head.disable_adapters
+                outer_logits = model(input_ids=input_ids).logits
+                assert torch.allclose(outer_logits, base_logits, atol=1e-6, rtol=1e-6)
+
+            # Exception cleanup must restore full adapter state
+            def _raise_inside_disable():
+                with model.disable_adapter():
+                    raise RuntimeError("boom")
+
+            with pytest.raises(RuntimeError, match="boom"):
+                _raise_inside_disable()
+
+            assert not model._adapters_disabled
+            assert not model.base_model.lm_head.disable_adapters
+            restored_logits = model(input_ids=input_ids).logits
+            assert torch.allclose(restored_logits, peft_logits, atol=1e-6, rtol=1e-6)

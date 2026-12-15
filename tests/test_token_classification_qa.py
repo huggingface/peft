@@ -13,14 +13,26 @@
 
 import pytest
 import torch
+from torch.nn.functional import cross_entropy
 from transformers import (
     AutoModelForQuestionAnswering,
     AutoModelForTokenClassification,
     BertConfig,
     BertForQuestionAnswering,
+    BertForTokenClassification,
 )
 
-from peft import BOFTConfig, IA3Config, LoraConfig, PrefixTuningConfig, PromptTuningConfig, VeraConfig, get_peft_model
+from peft import (
+    BOFTConfig,
+    IA3Config,
+    LoraConfig,
+    MultitaskPromptTuningConfig,
+    PrefixTuningConfig,
+    PromptEncoderConfig,
+    PromptTuningConfig,
+    VeraConfig,
+    get_peft_model,
+)
 
 from .testing_common import PeftCommonTester
 from .testing_utils import hub_online_once
@@ -67,6 +79,48 @@ class TestTokenClassificationModels(PeftCommonTester):
     @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
     def test_add_adapter_no_autocast_adapter_dtype(self, model_id, config_cls, config_kwargs, dtype):
         self._test_add_adapter_no_autocast_adapter_dtype(model_id, config_cls, config_kwargs.copy(), dtype=dtype)
+
+    @pytest.mark.parametrize(
+        "config_cls,extra_kwargs",
+        [
+            (PromptTuningConfig, {}),
+            (PromptEncoderConfig, {"encoder_hidden_size": 32}),
+            (MultitaskPromptTuningConfig, {"num_tasks": 2}),
+        ],
+    )
+    def test_prompt_learning_forward_with_labels(self, config_cls, extra_kwargs):
+        num_virtual_tokens = 4
+        num_labels = 3
+        torch.manual_seed(0)
+        cfg = BertConfig(
+            vocab_size=100,
+            hidden_size=32,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            intermediate_size=37,
+            num_labels=num_labels,
+        )
+        base_model = BertForTokenClassification(cfg).eval().to(self.torch_device)
+        peft_config = config_cls(task_type="TOKEN_CLS", num_virtual_tokens=num_virtual_tokens, **extra_kwargs)
+        model = get_peft_model(base_model, peft_config).eval().to(self.torch_device)
+
+        input_ids = torch.randint(5, 100, (2, 10), device=self.torch_device)
+        labels = torch.randint(0, num_labels, (2, 10), device=self.torch_device)
+        labels[0, 0] = -100
+        fwd_kwargs = {"labels": labels}
+        if config_cls is MultitaskPromptTuningConfig:
+            fwd_kwargs["task_ids"] = torch.tensor([0, 1], device=self.torch_device)
+
+        with torch.inference_mode():
+            out = model(input_ids=input_ids, **fwd_kwargs)
+            expected_loss = cross_entropy(
+                out.logits[:, num_virtual_tokens:].reshape(-1, num_labels), labels.reshape(-1), ignore_index=-100
+            )
+            assert torch.allclose(out.loss, expected_loss, atol=1e-6, rtol=1e-6)
+
+            inputs_embeds = model.get_input_embeddings()(input_ids)
+            out_embeds = model(inputs_embeds=inputs_embeds, **fwd_kwargs)
+            assert torch.allclose(out_embeds.loss, out.loss, atol=1e-6, rtol=1e-6)
 
 
 class TestQuestionAnsweringModels(PeftCommonTester):
@@ -142,6 +196,60 @@ class TestQuestionAnsweringModels(PeftCommonTester):
             output_with = model(**kwargs, token_type_ids=inputs["token_type_ids"]).start_logits
             output_without = model(**kwargs).start_logits
         assert not torch.allclose(output_with, output_without)
+
+    @pytest.mark.parametrize(
+        "config_cls,extra_kwargs",
+        [
+            (PromptTuningConfig, {}),
+            (PromptEncoderConfig, {"encoder_hidden_size": 32}),
+            (MultitaskPromptTuningConfig, {"num_tasks": 2}),
+        ],
+    )
+    def test_prompt_learning_shifts_positions(self, config_cls, extra_kwargs):
+        num_virtual_tokens = 4
+        model = self.get_bert_qa_model()
+        inputs = self.get_bert_qa_inputs()
+        peft_config = config_cls(task_type="QUESTION_ANS", num_virtual_tokens=num_virtual_tokens, **extra_kwargs)
+        model = get_peft_model(model, peft_config).eval().to(self.torch_device)
+
+        start = torch.tensor([2, 7], device=self.torch_device)
+        end = torch.tensor([4, 9], device=self.torch_device)
+        start_orig = start.clone()
+        end_orig = end.clone()
+        fwd_kwargs = {"input_ids": inputs["input_ids"], "start_positions": start, "end_positions": end}
+        if config_cls is MultitaskPromptTuningConfig:
+            fwd_kwargs["task_ids"] = torch.tensor([0, 1], device=self.torch_device)
+
+        with torch.inference_mode():
+            out = model(**fwd_kwargs)
+            expected_loss = (
+                cross_entropy(out.start_logits, start + num_virtual_tokens)
+                + cross_entropy(out.end_logits, end + num_virtual_tokens)
+            ) / 2
+            assert torch.allclose(out.loss, expected_loss, atol=1e-6, rtol=1e-6)
+            assert torch.equal(start, start_orig)
+            assert torch.equal(end, end_orig)
+
+            # Out-of-range positions: >= seq_len ignored, < 0 clamped to token 0 (offset by num_virtual_tokens)
+            seq_len = inputs["input_ids"].shape[1]
+            oob_start = torch.tensor([-1, seq_len + 5], device=self.torch_device)
+            oob_end = torch.tensor([3, seq_len], device=self.torch_device)
+            oob_kwargs = {**fwd_kwargs, "start_positions": oob_start, "end_positions": oob_end}
+            out_oob = model(**oob_kwargs)
+            ignored_index = seq_len + num_virtual_tokens
+            expected_oob = (
+                cross_entropy(
+                    out_oob.start_logits,
+                    torch.tensor([num_virtual_tokens, ignored_index], device=self.torch_device),
+                    ignore_index=ignored_index,
+                )
+                + cross_entropy(
+                    out_oob.end_logits,
+                    torch.tensor([3 + num_virtual_tokens, ignored_index], device=self.torch_device),
+                    ignore_index=ignored_index,
+                )
+            ) / 2
+            assert torch.allclose(out_oob.loss, expected_oob, atol=1e-6, rtol=1e-6)
 
 
 class TestPrefixTuning:

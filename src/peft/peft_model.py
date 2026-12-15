@@ -1030,18 +1030,29 @@ class PeftModel(PushToHubMixin, torch.nn.Module):
         """
         was_disabled = self._adapters_disabled
         if self.peft_config[self.active_adapter].is_prompt_learning:
+            _sentinel = object()
+            patched = []
+            aux_modules = [(m, m.disable_adapters) for m in self.modules() if isinstance(m, AuxiliaryTrainingWrapper)]
             try:
                 # TODO: consider replacing this patching of methods with a more robust mechanism: setting a flag and
                 # letting the underlying methods deal with it, same as how LoRA does it.
-                old_forward = self.forward
-                self.forward = self.base_model.forward
-                old_prepare_inputs_for_generation = self.prepare_inputs_for_generation
-                self.prepare_inputs_for_generation = self.base_model.prepare_inputs_for_generation
+                for attr in ("forward", "generate", "prepare_inputs_for_generation"):
+                    if hasattr(self.base_model, attr):
+                        prev = self.__dict__.get(attr, _sentinel)
+                        setattr(self, attr, getattr(self.base_model, attr))
+                        patched.append((attr, prev))
+                for m, _ in aux_modules:
+                    m.enable_adapters(False)
                 self._adapters_disabled = True
                 yield
             finally:
-                self.forward = old_forward
-                self.prepare_inputs_for_generation = old_prepare_inputs_for_generation
+                for attr, prev in patched:
+                    if prev is _sentinel:
+                        self.__dict__.pop(attr, None)
+                    else:
+                        setattr(self, attr, prev)
+                for m, prev_disabled in aux_modules:
+                    m.enable_adapters(not prev_disabled)
                 self._adapters_disabled = was_disabled
 
         elif self.peft_config[self.active_adapter].is_adaption_prompt:
@@ -3031,6 +3042,11 @@ class PeftModelForTokenClassification(PeftModel):
                 ).long()
             if inputs_embeds is None:
                 inputs_embeds = self.word_embeddings(input_ids)
+            if labels is not None:
+                prefix_labels = torch.full(
+                    (batch_size, peft_config.num_virtual_tokens), -100, dtype=labels.dtype, device=labels.device
+                )
+                kwargs["labels"] = torch.cat((prefix_labels, labels), dim=1)
             prompts = self.get_prompt(batch_size=batch_size, task_ids=task_ids)
             prompts = prompts.to(inputs_embeds.dtype)
             inputs_embeds = torch.cat((prompts, inputs_embeds), dim=1)
@@ -3271,7 +3287,12 @@ class PeftModelForQuestionAnswering(PeftModel):
                 ).long()
             if inputs_embeds is None:
                 inputs_embeds = self.word_embeddings(input_ids)
-            prompts = self.get_prompt(batch_size=batch_size)
+            seq_len = inputs_embeds.shape[1]
+            if start_positions is not None:
+                kwargs["start_positions"] = start_positions.clamp(0, seq_len) + peft_config.num_virtual_tokens
+            if end_positions is not None:
+                kwargs["end_positions"] = end_positions.clamp(0, seq_len) + peft_config.num_virtual_tokens
+            prompts = self.get_prompt(batch_size=batch_size, task_ids=task_ids)
             prompts = prompts.to(inputs_embeds.dtype)
             inputs_embeds = torch.cat((prompts, inputs_embeds), dim=1)
             return self.base_model(inputs_embeds=inputs_embeds, **kwargs)
@@ -3442,7 +3463,7 @@ class PeftModelForFeatureExtraction(PeftModel):
         else:
             if inputs_embeds is None:
                 inputs_embeds = self.word_embeddings(input_ids)
-            prompts = self.get_prompt(batch_size=batch_size)
+            prompts = self.get_prompt(batch_size=batch_size, task_ids=task_ids)
             prompts = prompts.to(inputs_embeds.dtype)
             inputs_embeds = torch.cat((prompts, inputs_embeds), dim=1)
             return self.base_model(inputs_embeds=inputs_embeds, **kwargs)

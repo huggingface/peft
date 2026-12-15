@@ -56,7 +56,6 @@ from peft import (
     PrefixTuningConfig,
     PromptEncoderConfig,
     PromptLearningConfig,
-    PromptTuningConfig,
     PsoftConfig,
     PveraConfig,
     RoadConfig,
@@ -2361,10 +2360,6 @@ class PeftCommonTester:
             model.add_weighted_adapter(["adapter_1", "adapter_2"], [0.5, 1.5], "combined")
 
     def _test_disable_adapter(self, model_id, config_cls, config_kwargs):
-        task_type = config_kwargs.get("task_type")
-        if (task_type == "SEQ_2_SEQ_LM") and (config_cls in (PromptTuningConfig, PromptEncoderConfig)):
-            pytest.skip("Seq2Seq + prompt tuning/prompt encoder does not work with disabling adapters")
-
         def get_output(model):
             # helper function that works with different model types
             torch.manual_seed(0)
