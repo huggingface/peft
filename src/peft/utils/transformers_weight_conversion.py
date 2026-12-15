@@ -650,10 +650,8 @@ def convert_peft_adapter_state_dict_for_transformers(
     pattern_to_converter = {k: converter for converter in converters for k in converter.source_patterns}
 
     param_name_to_load: dict[str, WeightRenaming | WeightConverter] = {}
-    # the renamed keys have no "base_model.model." prefix, so remove it from the module names
-    module_names = {
-        remove_torch_wrapper_names(name).removeprefix("base_model.model.") for name, _ in model.named_modules()
-    }
+    # the renamed keys are relative to the base model
+    module_names = {remove_torch_wrapper_names(name) for name, _ in base_model.named_modules()}
 
     def str_rreplace(s, old, new, count=-1):
         # this is the same as str.replace(...) but counting from the right side instead of left side
