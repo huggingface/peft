@@ -486,6 +486,10 @@ def make_weight_cp(t, wa, wb):
 def make_kron(w1, w2, scale=1.0):
     if len(w2.shape) == 4:
         w1 = w1.unsqueeze(2).unsqueeze(2)
+    elif len(w2.shape) == 3:
+        # Conv1d: w2 has shape (out, in, kernel_size). Without the extra dimension, torch.kron
+        # right-aligns the shapes and mixes the kernel dimension into the channel dimensions.
+        w1 = w1.unsqueeze(2)
     # torch.kron requires standard strides, but .contiguous() is a no-op for tensors whose
     # non-standard strides are all in size-1 dimensions, which is what einsum can return (see
     # make_weight_cp). Flattening and reshaping normalizes the strides without copying the data.
