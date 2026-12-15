@@ -145,8 +145,7 @@ class TestEnableProbabilisticSampling:
                 assert not torch.allclose(model(X), model(X))
             with enable_probabilistic_sampling(model, adapter_names=["default", "other"]):
                 assert not torch.allclose(model(X), model(X))
-        # Not the main point of this test, but the contexts above enabled different subsets of the adapters, so also
-        # check that every flag of every adapter was reset when they exited.
+        # Not the main point of this test: also check that all sampling flags are reset after the contexts exit.
         for layer in self.get_layers(model):
             assert not any(layer.probabilistic_sampling.values())
 
