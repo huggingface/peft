@@ -486,6 +486,8 @@ def make_weight_cp(t, wa, wb):
 def make_kron(w1, w2, scale=1.0):
     if len(w2.shape) == 4:
         w1 = w1.unsqueeze(2).unsqueeze(2)
+    elif len(w2.shape) == 3:
+        w1 = w1.unsqueeze(2)
     w2 = w2.contiguous()
     rebuild = torch.kron(w1, w2)
 

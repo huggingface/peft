@@ -95,6 +95,7 @@ from peft import (
     set_peft_model_state_dict,
 )
 from peft.tuners import lora
+from peft.tuners.lokr.layer import make_kron
 from peft.tuners.lora.config import BdLoraConfig
 from peft.tuners.lora.monteclora import MontecloraSampler
 from peft.tuners.oft.layer import MultiplicativeDropoutLayer
@@ -5899,6 +5900,67 @@ class TestPeftCustomModel(PeftCommonTester):
         )
         peft_model.set_adapter("combined")
         assert torch.allclose(peft_model(**X), merged_output, atol=1e-4, rtol=1e-4)
+
+    def test_lokr_make_kron_conv1d(self):
+        # See #4346: 2D w1 must be unsqueezed along axis 2 for 3D Conv1d w2 so channels are not scrambled across taps.
+        w1 = torch.tensor([[2.0, 0.0], [0.0, 3.0]], device=self.torch_device)
+        w2_3d = torch.arange(1, 13, dtype=torch.float32, device=self.torch_device).reshape(2, 2, 3)
+
+        kron_3d = make_kron(w1, w2_3d, scale=0.5)
+        expected_3d = torch.kron(w1.unsqueeze(2), w2_3d) * 0.5
+        assert kron_3d.shape == (4, 4, 3)
+        assert torch.allclose(kron_3d, expected_3d)
+
+        # Sanity check 2D Linear and 4D Conv2d paths
+        w2_2d = torch.arange(1, 5, dtype=torch.float32, device=self.torch_device).reshape(2, 2)
+        assert torch.allclose(make_kron(w1, w2_2d), torch.kron(w1, w2_2d))
+        w2_4d = torch.arange(1, 17, dtype=torch.float32, device=self.torch_device).reshape(2, 2, 2, 2)
+        assert torch.allclose(make_kron(w1, w2_4d), torch.kron(w1.unsqueeze(2).unsqueeze(2), w2_4d))
+
+    @pytest.mark.parametrize(
+        "in_channels, out_channels, kernel_size, groups",
+        [
+            (4, 4, 3, 1),
+            (4, 4, 1, 1),
+            (8, 8, 3, 2),
+        ],
+    )
+    def test_lokr_conv1d_delta_weight_matches_kronecker(self, in_channels, out_channels, kernel_size, groups):
+        # See #4346: end-to-end LoKr Conv1d with full w1/w2 (3D lokr_w2) must preserve block Kronecker structure.
+        torch.manual_seed(0)
+
+        class SimpleConv1d(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.conv = nn.Conv1d(in_channels, out_channels, kernel_size, groups=groups)
+
+            def forward(self, x):
+                return self.conv(x)
+
+        base_model = SimpleConv1d().to(self.torch_device)
+        base_weight = base_model.conv.weight.detach().clone()
+        base_bias = base_model.conv.bias.detach().clone()
+
+        config = LoKrConfig(target_modules=["conv"], r=4, alpha=8, init_weights=False)
+        model = get_peft_model(base_model, config).eval()
+        lokr_conv = model.base_model.model.conv
+
+        assert "default" in lokr_conv.lokr_w1
+        assert "default" in lokr_conv.lokr_w2
+        w1 = lokr_conv.lokr_w1["default"]
+        w2 = lokr_conv.lokr_w2["default"]
+        assert w1.ndim == 2 and w2.ndim == 3
+
+        expected_delta = torch.kron(w1.unsqueeze(2), w2) * lokr_conv.scaling["default"]
+        actual_delta = lokr_conv.get_delta_weight("default")
+        assert actual_delta.shape == base_weight.shape
+        assert torch.allclose(actual_delta, expected_delta, atol=1e-6, rtol=1e-6)
+
+        x = torch.randn(2, in_channels, 5, device=self.torch_device)
+        with torch.no_grad():
+            actual_out = model(x)
+            expected_out = torch.nn.functional.conv1d(x, base_weight + expected_delta, base_bias, groups=groups)
+        assert torch.allclose(actual_out, expected_out, atol=1e-5, rtol=1e-5)
 
 
 class TestMultiRankAdapter:
