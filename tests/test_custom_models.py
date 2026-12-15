@@ -4903,12 +4903,37 @@ class TestPeftCustomModel(PeftCommonTester):
         assert "merged" in lin1.modules_to_save
         assert torch.equal(lin1.modules_to_save["merged"].weight, lin1.modules_to_save["default"].weight)
         assert lin1.modules_to_save["merged"].weight is not lin1.modules_to_save["default"].weight
+
         assert model.peft_config["merged"].modules_to_save == ["lin1"]
 
         # check that using the merged adapter does not raise
         model.set_adapter("merged")
         inputs = self.prepare_inputs_for_testing()
         model(**inputs)
+
+    def test_ia3_weighted_adapter_keeps_layers_the_other_adapter_does_not_target(self):
+        # See issue 4336: merging IA³ adapters zeroed a layer that one of the sources did not target, because a
+        # missing source was counted as a scale of 0 instead of the identity scale of 1.
+        base = nn.Sequential(nn.Linear(2, 2, bias=False), nn.Linear(2, 2, bias=False))
+        for layer in base:
+            nn.init.eye_(layer.weight)
+        model = get_peft_model(base, IA3Config(target_modules=["0"], feedforward_modules=[]))
+        model.add_adapter("other", IA3Config(target_modules=["1"], feedforward_modules=[]))
+        x = torch.ones(1, 2)
+
+        model.set_adapter("default")
+        default_out = model(x)
+        model.set_adapter("other")
+        other_out = model(x)
+
+        for name, weights, expected in [
+            ("first", [1.0, 0.0], default_out),
+            ("second", [0.0, 1.0], other_out),
+            ("avg", [0.5, 0.5], default_out),
+        ]:
+            model.add_weighted_adapter(["default", "other"], weights, name)
+            model.set_adapter(name)
+            assert torch.allclose(model(x), expected), name
 
     def test_multiple_adapters_same_modules_to_save_merging_adapters_raises(self):
         # See issue 1574

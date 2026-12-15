@@ -327,6 +327,13 @@ class IA3Model(BaseTuner):
                 else:
                     continue
 
+                # The identity of an IA3 scale is 1, not 0. An adapter that does not
+                # target this layer leaves it at that identity, so its weight has to be
+                # added back instead of counting as a zero scale, which would zero the
+                # layer in the merged adapter.
+                identity_weight = sum(
+                    weight for adapter, weight in zip(adapters, weights) if adapter not in target.ia3_l
+                )
                 target_ia3_l.data = target_ia3_l.data.zero_()
                 for adapter, weight in zip(adapters, weights):
                     if adapter in target.ia3_l:
@@ -334,3 +341,4 @@ class IA3Model(BaseTuner):
                     else:
                         continue
                     target_ia3_l.data += current_adapter_ia3_l.data * weight
+                target_ia3_l.data += identity_weight
