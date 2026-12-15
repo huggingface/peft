@@ -1349,8 +1349,8 @@ class LoraModel(BaseTuner):
         if isinstance(adapter_names, str):
             adapter_names = [adapter_names]
 
-        # (layer, adapter name) pairs that support probabilistic sampling
-        targets = []
+        # (adapter name, layer) pairs that support probabilistic sampling
+        named_targets = []
         for module in self.modules():
             if not isinstance(module, LoraLayer):
                 continue
@@ -1358,30 +1358,34 @@ class LoraModel(BaseTuner):
                 if variant.supports_probabilistic_sampling() and (
                     adapter_names is None or adapter_name in adapter_names
                 ):
-                    targets.append((module, adapter_name))
+                    named_targets.append((adapter_name, module))
 
         if adapter_names is not None:
-            unsupported = sorted(set(adapter_names) - {adapter_name for _, adapter_name in targets})
+            unsupported = sorted(set(adapter_names) - {adapter_name for adapter_name, _ in named_targets})
             if unsupported:
                 raise ValueError(
                     f"Adapter(s) {unsupported} do not exist or do not support probabilistic sampling. Currently, only "
                     "Bayesian-LoRA (`LoraConfig(bayesian_lora_config=...)`) is supported."
                 )
-        if not targets:
+        if not named_targets:
             raise ValueError(
                 "No layers supporting probabilistic sampling found. Currently, only Bayesian-LoRA "
                 "(`LoraConfig(bayesian_lora_config=...)`) is supported."
             )
-        if any(adapter_name in layer.merged_adapters for layer, adapter_name in targets):
-            warnings.warn("Some probabilistic LoRA adapters are merged; their output stays deterministic.")
+        # a layer with a merged adapter only runs its base layer, so none of its adapters is sampled
+        if any(layer.merged for _, layer in named_targets):
+            warnings.warn(
+                "Some layers with probabilistic LoRA adapters are merged; their output stays deterministic. Unmerge "
+                "the adapters to sample their weights."
+            )
 
-        previous = [layer.probabilistic_sampling[adapter_name] for layer, adapter_name in targets]
-        for layer, adapter_name in targets:
+        previous = [layer.probabilistic_sampling[adapter_name] for adapter_name, layer in named_targets]
+        for adapter_name, layer in named_targets:
             layer.probabilistic_sampling[adapter_name] = True
         try:
             yield
         finally:
-            for (layer, adapter_name), value in zip(targets, previous):
+            for (adapter_name, layer), value in zip(named_targets, previous):
                 # the adapter could have been deleted in the meantime
                 if adapter_name in layer.probabilistic_sampling:
                     layer.probabilistic_sampling[adapter_name] = value

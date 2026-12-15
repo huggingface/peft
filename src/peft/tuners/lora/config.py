@@ -549,14 +549,23 @@ class BayesianLoraConfig:
         prior_sd (`float`, defaults to 1.0):
             Standard deviation of the prior over the adapter weights. It scales the adapter weights: with larger
             values, the adapter changes the output of the base model faster during training, similar to a larger
-            learning rate; with smaller values, the adapter stays closer to the base model. The default lets the
-            adapter train at a similar pace to LoRA. Note that the experiments of the paper used 0.1 together with
-            `sqrt_width_scaling=True` and a random initialization of both factors; with the default zero initialization
-            of B, these values keep the adapter nearly frozen, so they are not recommended here.
+            learning rate; with smaller values, the adapter stays closer to the base model.
+
+            The recommended setting is the default of 1.0 together with `sqrt_width_scaling=False` (also the default)
+            and the default initialization of PEFT (`init_lora_weights=True`, i.e. the adapter does not change the
+            output at initialization). In our tests, the adapter then trains at a similar pace to LoRA and gives good
+            accuracy and calibration.
+
+            The experiments of the paper used a different setting: `prior_sd=0.1` together with
+            `sqrt_width_scaling=True` and a random initialization of both factors (`init_lora_weights=False`). To
+            replicate it, set all three. Do not combine these values of `prior_sd` and `sqrt_width_scaling` with the
+            default initialization, as the adapter then stays nearly frozen. Note that this setting is provided for
+            reproducibility; in a quick test with the recipe of the PEFT example, it performed worse than the
+            defaults.
         sqrt_width_scaling (`bool`, defaults to `False`):
             Whether to divide `prior_sd` by the square root of the input dimension of each factor, as is common for
-            priors of Bayesian neural networks. If you enable this, increase `prior_sd` accordingly, as the effective
-            standard deviation becomes much smaller.
+            priors of Bayesian neural networks. The default of `False` is recommended, see `prior_sd`. If you enable
+            this, the effective standard deviation becomes much smaller.
         max_lambda (`Optional[float]`, defaults to 0.03):
             Upper bound of lambda, the scale of the noise of the weights that is not explained by the inducing weights.
             Lambda is learned and starts at a small value. A larger bound allows for noisier weights, i.e. more
