@@ -127,7 +127,7 @@ class ExemplaryLayer(BaseTunerLayer):
             raise ValueError(msg)
 
     def _mixed_adapter_forward_single(self, x: torch.Tensor, adapter_name: str) -> torch.Tensor:
-        # Implemented by subclasses; computes the forward for a single adapter with on a subset of the input
+        # Implemented by subclasses; computes the forward for a single adapter on a subset of the input
         # batch as part of a mixed adapter batch forward. Theoretically it is possible to use this in forward
         # but this is not done explicitly to keep both code paths explicit.
         raise NotImplementedError
