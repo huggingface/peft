@@ -19,6 +19,7 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from accelerate.hooks import ModelHook, add_hook_to_module, remove_hook_from_submodules
 from safetensors.torch import load_file as safe_load_file
 from transformers import AutoModelForCausalLM, AutoModelForSeq2SeqLM, AutoTokenizer, BartConfig, BartModel
 
@@ -149,7 +150,10 @@ class TestTrainableTokens:
                 trainable_token_indices={"lm_head": [1, 4]},
             )
 
-        peft_model = get_peft_model(copy.deepcopy(base_model), config).eval()
+        model = copy.deepcopy(base_model)
+        lm_head = model.lm_head
+        peft_model = get_peft_model(model, config).eval()
+        assert peft_model.base_model.model.lm_head.bias is lm_head.bias
         torch.testing.assert_close(peft_model(inputs), expected)
 
         with peft_model.disable_adapter():
@@ -1568,3 +1572,45 @@ class TestTrainableTokens:
         for adapter_name in ("default", "adapter2"):
             peft_model.set_adapter(adapter_name)
             peft_model(input_ids=torch.tensor([[1, 2, 3, 4, 5, 6]], device=peft_model.device))
+
+    def test_wrapper_forwards_attributes_of_wrapped_module(self, model_weight_tied):
+        # Regression test for #4311: attributes of the wrapped module other than `weight` must be accessible while the
+        # adapter is active, e.g. `lm_head.bias`, which TRL's fused LM head reads.
+        embed_tokens = model_weight_tied.get_input_embeddings()
+        lm_head = model_weight_tied.get_output_embeddings()
+        peft_config = LoraConfig(target_modules=["q_proj"], trainable_token_indices=[0, 1])
+        peft_model = get_peft_model(model_weight_tied, peft_config)
+
+        embed_wrapper = peft_model.get_input_embeddings()
+        head_wrapper = peft_model.get_output_embeddings()
+        assert isinstance(embed_wrapper, TrainableTokensWrapper)
+        assert isinstance(head_wrapper, TrainableTokensWrapper)
+
+        assert embed_wrapper.num_embeddings == embed_tokens.num_embeddings
+        assert embed_wrapper.padding_idx == embed_tokens.padding_idx
+        assert head_wrapper.out_features == lm_head.out_features
+        assert head_wrapper.bias is lm_head.bias
+        # attributes that the wrapped module does not have still raise an AttributeError
+        assert not hasattr(head_wrapper, "does_not_exist")
+
+    def test_wrapper_does_not_forward_private_attributes(self, model_weight_tied):
+        # The wrapped module can carry private attributes, e.g. an accelerate hook when the model is dispatched across
+        # devices or offloaded. They must not be forwarded, otherwise adding a hook to the wrapper would replace its
+        # forward with the one of the wrapped module, silently ignoring the trainable tokens.
+        add_hook_to_module(model_weight_tied.get_input_embeddings(), ModelHook())
+        peft_config = LoraConfig(target_modules=["q_proj"], trainable_token_indices=[0, 1])
+        peft_model = get_peft_model(model_weight_tied, peft_config)
+        embed_wrapper = peft_model.get_input_embeddings()
+        self.simulate_training(embed_wrapper.token_adapter)
+
+        input_ids = torch.tensor([[0, 1, 2]])
+        expected = embed_wrapper(input_ids)
+        # the trainable tokens change the output, so the comparisons below detect them being dropped
+        assert not torch.allclose(expected, embed_wrapper.token_adapter.base_layer(input_ids))
+        assert not hasattr(embed_wrapper, "_hf_hook")
+
+        add_hook_to_module(embed_wrapper, ModelHook())
+        torch.testing.assert_close(embed_wrapper(input_ids), expected)
+
+        remove_hook_from_submodules(peft_model)
+        torch.testing.assert_close(embed_wrapper(input_ids), expected)
