@@ -474,10 +474,13 @@ def _convert_peft_config_moe(peft_config: PeftConfig, model: torch.nn.Module) ->
     peft_config.target_modules = set(peft_config.target_modules or [])
 
     new_target_parameters = peft_config.target_parameters.copy()
+    converted_target_parameters: set[str] = set()
     remaining_target_modules = set()
-    # Track fused targets per concrete target path `(new_target_name, mapped_new_name)` so partial fusion across
-    # different layers (e.g. gate_proj on layer 0 + up_proj on layer 1) is caught per layer rather than merged.
+    # Track fused targets per resolved model parameter path `(param_name, mapped_new_name)` so partial fusion across
+    # different layers (e.g. gate_proj on layer 1 + up_proj on layer 2) is caught per layer, while mixed suffix and
+    # scoped targets that resolve to the same fused parameter (e.g. bare `gate_proj` + `...experts.up_proj`) combine.
     matched_fused_targets: dict[tuple[str, str], set[str]] = {}
+    fused_target_keys: dict[tuple[str, str], set[str]] = {}
 
     named_modules = list(model.named_modules())
     existing_adapter_prefixes = tuple(f"{name}." for name, mod in named_modules if isinstance(mod, BaseTunerLayer))
@@ -533,42 +536,64 @@ def _convert_peft_config_moe(peft_config: PeftConfig, model: torch.nn.Module) ->
             isinstance(module.get_base_layer() if isinstance(module, BaseTunerLayer) else module, torch.nn.Linear)
             for module in matching_modules
         )
+        matching_non_linear_params = [
+            name
+            for name in non_linear_param_names
+            if (name == new_target_name) or name.endswith(f".{new_target_name}")
+        ]
         if matching_modules and all_matching_modules_are_linear:
             remaining_target_modules.add(target)
-            if not any(
-                (name == new_target_name) or name.endswith(f".{new_target_name}") for name in non_linear_param_names
-            ):
+            if not matching_non_linear_params:
                 continue
 
-        new_target_parameters.add(new_target_name)
+        converted_target_parameters.add(new_target_name)
 
         # check if the parameter is fused
         if mapped_new_name in fused_targets and mapped_old_name is not None:
-            matched_fused_targets.setdefault((new_target_name, mapped_new_name), set()).add(mapped_old_name)
+            resolved_params = matching_non_linear_params or [new_target_name]
+            for param_name in resolved_params:
+                key = (param_name, mapped_new_name)
+                matched_fused_targets.setdefault(key, set()).add(mapped_old_name)
+                fused_target_keys.setdefault(key, set()).add(new_target_name)
 
-    for (new_target_name, mapped_new_name), present_targets in sorted(matched_fused_targets.items()):
+    fused_pattern_keys: dict[str, int] = {}
+    for (param_name, mapped_new_name), present_targets in sorted(matched_fused_targets.items()):
         required_old_targets = fused_targets[mapped_new_name]
+        source_keys = fused_target_keys[(param_name, mapped_new_name)]
         if 0 < len(present_targets) < len(required_old_targets):
             missing = ", ".join(sorted(set(required_old_targets) - present_targets))
             present = ", ".join(sorted(present_targets))
+            display_name = mapped_new_name if source_keys == {mapped_new_name} else param_name
             raise ValueError(
                 f"Cannot convert PEFT target(s) {present} without also targeting {missing} because they are fused "
-                f"into {new_target_name}."
+                f"into {display_name}."
             )
 
         if len(present_targets) == len(required_old_targets) and len(required_old_targets) > 1:
-            # TODO: if there is already a rank or alpha pattern for this module, we should update that instead, but
-            # it's not trivial to detect a match here
-            pattern_key = (
-                rf".*\.{re.escape(new_target_name)}"
-                if new_target_name == mapped_new_name
-                else re.escape(new_target_name)
-            )
-            peft_config.rank_pattern[pattern_key] = peft_config.r * len(required_old_targets)
-            # Preserve per-branch LoRA scaling after fusion.
-            # Example: w1 + w3 => r doubles, so alpha must also double to keep alpha/r unchanged.
-            peft_config.alpha_pattern[pattern_key] = peft_config.lora_alpha * len(required_old_targets)
+            if mapped_new_name in source_keys:
+                pattern_key = rf".*\.{re.escape(mapped_new_name)}"
+            elif len(source_keys) == 1:
+                pattern_key = re.escape(next(iter(source_keys)))
+            else:
+                pattern_key = re.escape(param_name)
+            fused_pattern_keys[pattern_key] = len(required_old_targets)
 
+    for pattern_key, factor in fused_pattern_keys.items():
+        # TODO: if there is already a rank or alpha pattern for this module, we should update that instead, but
+        # it's not trivial to detect a match here
+        peft_config.rank_pattern[pattern_key] = peft_config.r * factor
+        # Preserve per-branch LoRA scaling after fusion.
+        # Example: w1 + w3 => r doubles, so alpha must also double to keep alpha/r unchanged.
+        peft_config.alpha_pattern[pattern_key] = peft_config.lora_alpha * factor
+
+    # Drop redundant converted dotted paths already covered by a broader converted suffix (e.g. `gate_up_proj`
+    # covers `model.layers.1.mlp.experts.gate_up_proj` when mixing broad and scoped regexes).
+    converted_target_parameters = {
+        param
+        for param in converted_target_parameters
+        if not any(other != param and param.endswith(f".{other}") for other in converted_target_parameters)
+    }
+    new_target_parameters.update(converted_target_parameters)
     peft_config.target_parameters = new_target_parameters
     peft_config.target_modules = remaining_target_modules
 

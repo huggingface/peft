@@ -1218,14 +1218,45 @@ class TestTargetParameters:
         [
             r"model\.layers\.1\.mlp\.experts\.gate_proj|model\.layers\.2\.mlp\.experts\.up_proj",
             ["model.layers.1.mlp.experts.gate_proj", "model.layers.2.mlp.experts.up_proj"],
+            r".*\.gate_proj|model\.layers\.1\.mlp\.experts\.up_proj",
         ],
-        ids=["regex", "list"],
+        ids=["regex", "list", "broad-gate-single-layer-up"],
     )
     def test_qwen_cross_layer_partial_fusion_raises(self, qwen_model, target_modules):
-        # Partial fusion must be validated per layer: gate_proj on layer 1 + up_proj on layer 2 cannot satisfy fusion.
+        # Partial fusion must be validated per resolved parameter: gate_proj on layer 1 + up_proj on layer 2 (or
+        # broad gate_proj with up_proj on only one MoE layer) cannot satisfy fusion on every matched expert.
         config = LoraConfig(r=2, lora_alpha=2, target_modules=target_modules)
         with pytest.raises(ValueError, match="Cannot convert PEFT target\\(s\\) .* because they are fused into"):
             get_peft_model(qwen_model, config)
+
+    @pytest.mark.parametrize(
+        "target_modules",
+        [
+            r".*\.gate_proj|.*\.experts\.up_proj",
+            ["gate_proj", "model.layers.1.mlp.experts.up_proj", "model.layers.2.mlp.experts.up_proj"],
+        ],
+        ids=["regex", "list"],
+    )
+    def test_qwen_mixed_suffix_and_scoped_targets_satisfy_fusion(self, qwen_model, target_modules):
+        # Selecting gate_proj across all layers (dense layer 0 + MoE layers 1-2) while scoping up_proj to MoE experts
+        # satisfies fusion on every MoE layer even though gate_proj collapses to a suffix and up_proj stays scoped.
+        config = LoraConfig(r=2, lora_alpha=2, target_modules=target_modules)
+        model = get_peft_model(qwen_model, config)
+
+        assert config.target_modules == {"gate_proj"}
+        assert set(config.target_parameters) == {"gate_up_proj"}
+        assert config.rank_pattern == {r".*\.gate_up_proj": 4}
+        assert config.alpha_pattern == {r".*\.gate_up_proj": 4}
+
+        layers = model.get_base_model().model.layers
+        assert isinstance(layers[0].mlp.gate_proj, Linear)
+        assert not isinstance(layers[0].mlp.up_proj, LoraLayer)
+        for idx in (1, 2):
+            assert isinstance(layers[idx].mlp.experts, ParamWrapper)
+            assert layers[idx].mlp.experts.parameter_name == "gate_up_proj"
+            assert layers[idx].mlp.experts.r["default"] == 4
+            assert layers[idx].mlp.experts.lora_alpha["default"] == 4
+        assert len([module for module in model.modules() if isinstance(module, LoraLayer)]) == 3
 
     def test_qwen_layer_scoped_regex_save_load_roundtrip(self, qwen_model, tmp_path):
         # Saving and reloading a layer-scoped regex MoE adapter must preserve layer scoping, fused rank/alpha, and
