@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
 import re
 
 import pytest
@@ -249,6 +250,64 @@ class TestTransformersV5:
         # sanity check
         expected_num_lora_layers = 12  # 2 layers with 6 lora layers each
         assert num_lora_layers == expected_num_lora_layers
+
+    def test_fresh_mixtral_v5_roundtrip_works(self, tmp_path):
+        # get_peft_model does not convert the config because it assumes that no, potentially old,
+        # checkpoint load is happening. Make sure that no conversion is done and that the checkpoint
+        # can be saved and loaded without modifying the config.
+        model_id = "hf-internal-testing/Mixtral-tiny"
+
+        with hub_online_once(model_id):
+            # all-linear because this would have targeted the gate up and down projections
+            # of the MoE layers in transformers v4 and is therefore a target for conversion
+            # if conversions were active. If conversions were active we would find that
+            # layer gate_up_proj has rank 2r instead. See also: #4189
+            config = LoraConfig(
+                target_modules="all-linear",
+                target_parameters=["gate_up_proj"],
+                r=2,
+            )
+
+            reference_config = copy.deepcopy(config)  # keep a reference so that we can detect conversions
+
+            base_model = AutoModelForCausalLM.from_pretrained(model_id)
+            peft_model = get_peft_model(base_model, config)
+
+            # make sure that the adapters for gate_up_proj weights have rank r, not 2r.
+            # note that targeted parameters will assume the targeted weights to be MoE layers and
+            # therefore the lora weights will be r * num_experts, so we have to make sure
+            # that it is not 2 * r * num_experts.
+            params_checked = 0
+            for name, param in peft_model.named_parameters():
+                if ".experts." in name and "lora_A" in name:
+                    params_checked += 1
+                    assert param.shape[0] == reference_config.r * base_model.config.num_local_experts
+            assert params_checked > 0
+
+            assert config.rank_pattern == reference_config.rank_pattern
+            assert config.alpha_pattern == reference_config.alpha_pattern
+
+            save_path = tmp_path / "adapter"
+            peft_model.save_pretrained(save_path)
+
+            del peft_model
+            del base_model
+
+            base_model = AutoModelForCausalLM.from_pretrained(model_id)
+            peft_model = PeftModel.from_pretrained(base_model, save_path)
+
+            # after saving and loading the adapter, there should still be no changes
+            # to the ranks of the projections.
+            params_checked = 0
+            for name, param in peft_model.named_parameters():
+                if ".experts" in name and "lora_A" in name:
+                    params_checked += 1
+                    assert param.shape[0] == reference_config.r * base_model.config.num_local_experts
+            assert params_checked > 0
+
+            config = peft_model.peft_config["default"]
+            assert config.rank_pattern == reference_config.rank_pattern
+            assert config.alpha_pattern == reference_config.alpha_pattern
 
     def test_qwen_v4_lora_weight_conversion_peft_model_from_pretrained(self):
         # Load a PEFT adapter trained with transformers v4 on Qwen3 MoE, which now has converted weights (MoE), using

@@ -180,10 +180,9 @@ class PeftModel(PushToHubMixin, torch.nn.Module):
 
             > [!TIP] > Don't use `low_cpu_mem_usage=True` when creating a new PEFT adapter for training.
         weight_conversion (`bool`, `optional`, defaults to `True):
-            Whether to apply the weight conversion of checkpoints trained on older transformers
-            versions. Relevant to, for example, Mixture-of-Experts models trained on transformers < 5.0.
-            This parameter is used internally to exempt `get_peft_model`, usually used to create new adapters,
-            from the conversion.
+            Whether to apply the weight conversion of checkpoints trained on older transformers versions. Relevant to,
+            for example, Mixture-of-Experts models trained on transformers < 5.0. This parameter is used internally to
+            exempt `get_peft_model`, usually used to create new adapters, from the conversion.
 
     **Attributes**:
         - **base_model** ([`torch.nn.Module`]) -- The base transformer model used for Peft.
@@ -1140,10 +1139,9 @@ class PeftModel(PushToHubMixin, torch.nn.Module):
                 only affect select PEFT tuners. If set to `False`, the dtypes will stay the same as those of the
                 corresponding layer.
             weight_conversion (`bool`, `optional`, defaults to `True):
-                Whether to apply the weight conversion of checkpoints trained on older transformers
-                versions. Relevant to, for example, Mixture-of-Experts models trained on transformers < 5.0.
-                This parameter is used internally to exempt `get_peft_model`, usually used to create new adapters,
-                from the conversion.
+                Whether to apply the weight conversion of checkpoints trained on older transformers versions. Relevant
+                to, for example, Mixture-of-Experts models trained on transformers < 5.0. This parameter is used
+                internally to exempt `get_peft_model`, usually used to create new adapters, from the conversion.
         """
         if adapter_name in self.peft_config:
             raise ValueError(f"Adapter with name '{adapter_name}' already exists.")

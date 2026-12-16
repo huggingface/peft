@@ -352,8 +352,13 @@ class BaseTuner(nn.Module, ABC):
         self.active_adapter: str | list[str] = adapter_name
         self._pre_injection_hook(self.model, self.peft_config[adapter_name], adapter_name)
         if peft_config != PeftType.XLORA or peft_config[adapter_name] != PeftType.XLORA:
-            self.inject_adapter(self.model, adapter_name, low_cpu_mem_usage=low_cpu_mem_usage,
-                                state_dict=state_dict, weight_conversion=weight_conversion)
+            self.inject_adapter(
+                self.model,
+                adapter_name,
+                low_cpu_mem_usage=low_cpu_mem_usage,
+                state_dict=state_dict,
+                weight_conversion=weight_conversion,
+            )
 
         self._post_injection_hook(self.model, self.peft_config[adapter_name], adapter_name)
 
@@ -910,10 +915,9 @@ class BaseTuner(nn.Module, ABC):
                 the checkpoint was created without meta data. Note that the values from the state_dict are not used,
                 only the keys are used to determine the correct layers that should be adapted.
             weight_conversion (`bool`, `optional`, defaults to `True):
-                Whether to apply the weight conversion of checkpoints trained on older transformers
-                versions. Relevant to, for example, Mixture-of-Experts models trained on transformers < 5.0.
-                This parameter is used internally to exempt `get_peft_model`, usually used to create new adapters,
-                from the conversion.
+                Whether to apply the weight conversion of checkpoints trained on older transformers versions. Relevant
+                to, for example, Mixture-of-Experts models trained on transformers < 5.0. This parameter is used
+                internally to exempt `get_peft_model`, usually used to create new adapters, from the conversion.
         """
         ###################################
         # PREPARATION OF MODEL AND CONFIG #

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import re
 
-import torch
 from torch import nn
 
 from peft.tuners.tuners_utils import BaseTuner, BaseTunerLayer
