@@ -2145,6 +2145,7 @@ class PeftModelForSequenceClassification(PeftModel):
         peft_config: PeftConfig,
         low_cpu_mem_usage: bool = False,
         autocast_adapter_dtype: bool = True,
+        weight_conversion: bool = True,
     ) -> None:
         """
         Add an adapter to the model based on the passed configuration.
@@ -2169,6 +2170,10 @@ class PeftModelForSequenceClassification(PeftModel):
                 weights using float16 and bfloat16 to float32, as this is typically required for stable training, and
                 only affect select PEFT tuners. If set to `False`, the dtypes will stay the same as those of the
                 corresponding layer.
+            weight_conversion (`bool`, `optional`, defaults to `True):
+                Whether to apply the weight conversion of checkpoints trained on older transformers versions. Relevant
+                to, for example, Mixture-of-Experts models trained on transformers < 5.0. This parameter is used
+                internally to exempt `get_peft_model`, usually used to create new adapters, from the conversion.
         """
         # ensure that additional adapters also add the classifier layer to modules_to_save
         if hasattr(peft_config, "modules_to_save"):
@@ -2179,6 +2184,7 @@ class PeftModelForSequenceClassification(PeftModel):
             peft_config,
             low_cpu_mem_usage=low_cpu_mem_usage,
             autocast_adapter_dtype=autocast_adapter_dtype,
+            weight_conversion=weight_conversion,
         )
 
     def forward(
@@ -2957,6 +2963,7 @@ class PeftModelForTokenClassification(PeftModel):
         peft_config: PeftConfig,
         low_cpu_mem_usage: bool = False,
         autocast_adapter_dtype: bool = True,
+        weight_conversion: bool = True,
     ) -> None:
         """
         Add an adapter to the model based on the passed configuration.
@@ -2981,6 +2988,10 @@ class PeftModelForTokenClassification(PeftModel):
                 weights using float16 and bfloat16 to float32, as this is typically required for stable training, and
                 only affect select PEFT tuners. If set to `False`, the dtypes will stay the same as those of the
                 corresponding layer.
+            weight_conversion (`bool`, `optional`, defaults to `True):
+                Whether to apply the weight conversion of checkpoints trained on older transformers versions. Relevant
+                to, for example, Mixture-of-Experts models trained on transformers < 5.0. This parameter is used
+                internally to exempt `get_peft_model`, usually used to create new adapters, from the conversion.
 
         """
         # ensure that additional adapters also add the classifier layer to modules_to_save
@@ -3183,6 +3194,7 @@ class PeftModelForQuestionAnswering(PeftModel):
         peft_config: PeftConfig,
         low_cpu_mem_usage: bool = False,
         autocast_adapter_dtype: bool = True,
+        weight_conversion: bool = True,
     ) -> None:
         """
         Add an adapter to the model based on the passed configuration.
@@ -3207,6 +3219,10 @@ class PeftModelForQuestionAnswering(PeftModel):
                 weights using float16 and bfloat16 to float32, as this is typically required for stable training, and
                 only affect select PEFT tuners. If set to `False`, the dtypes will stay the same as those of the
                 corresponding layer.
+            weight_conversion (`bool`, `optional`, defaults to `True):
+                Whether to apply the weight conversion of checkpoints trained on older transformers versions. Relevant
+                to, for example, Mixture-of-Experts models trained on transformers < 5.0. This parameter is used
+                internally to exempt `get_peft_model`, usually used to create new adapters, from the conversion.
 
         """
         # ensure that additional adapters also add the classifier layer to modules_to_save
@@ -3219,6 +3235,7 @@ class PeftModelForQuestionAnswering(PeftModel):
             peft_config,
             low_cpu_mem_usage=low_cpu_mem_usage,
             autocast_adapter_dtype=autocast_adapter_dtype,
+            weight_conversion=weight_conversion,
         )
 
     def forward(
