@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
 import re
 
 import pytest
@@ -1164,6 +1165,63 @@ class TestTargetParameters:
         # same issue as above: should be only 4 targets -> xfail
         assert len([module for module in model.modules() if isinstance(module, LoraLayer)]) == 4
         assert all("other" in adapter.lora_A for adapter in adapters)
+
+    @pytest.mark.parametrize(
+        "target_modules",
+        [
+            r"model\.layers\.1\.self_attn\.(q_proj|v_proj)",
+            r"model\.layers\.1\.self_attn\.[qv]_proj.*",
+        ],
+        ids=["exact-projections", "trailing-wildcard-no-weight-leak"],
+    )
+    def test_qwen_layer_scoped_attention_regex_preserves_layer_scope(self, qwen_model, target_modules):
+        # Regression test for #4328: a layer-scoped regex on attention projections must not broaden to all layers
+        # or leak `.weight` parameter names / adapter internals into target_modules.
+        config = LoraConfig(r=2, lora_alpha=2, target_modules=target_modules)
+        model = get_peft_model(qwen_model, config)
+
+        assert config.target_modules == {"model.layers.1.self_attn.q_proj", "model.layers.1.self_attn.v_proj"}
+        assert not config.target_parameters
+
+        layers = model.get_base_model().model.layers
+        assert isinstance(layers[1].self_attn.q_proj, Linear)
+        assert isinstance(layers[1].self_attn.v_proj, Linear)
+        for idx in (0, 2):
+            assert not isinstance(layers[idx].self_attn.q_proj, LoraLayer)
+            assert not isinstance(layers[idx].self_attn.v_proj, LoraLayer)
+        adapters = [module for module in model.modules() if isinstance(module, LoraLayer)]
+        assert len(adapters) == 2
+
+        # Adding a second adapter with the same regex must not target adapter internals or broaden to other layers.
+        model.add_adapter("other", LoraConfig(r=2, lora_alpha=2, target_modules=target_modules))
+        assert len([module for module in model.modules() if isinstance(module, LoraLayer)]) == 2
+        assert all("other" in adapter.lora_A for adapter in adapters)
+
+    def test_qwen_layer_scoped_attention_regex_save_load_roundtrip(self, qwen_model, tmp_path):
+        # Saving and reloading a layer-scoped attention regex adapter on an MoE model must preserve layer scope
+        # and forward outputs idempotently.
+        regex = r"model\.layers\.1\.self_attn\.(q_proj|v_proj)"
+        fresh_base = copy.deepcopy(qwen_model)
+        inputs = torch.tensor([[1, 2, 3, 4]])
+
+        peft_model = get_peft_model(
+            qwen_model, LoraConfig(r=2, lora_alpha=2, target_modules=regex, init_lora_weights=False)
+        )
+        peft_model.eval()
+        with torch.inference_mode():
+            logits_before = peft_model(inputs).logits
+        peft_model.save_pretrained(tmp_path)
+
+        reloaded = PeftModel.from_pretrained(fresh_base, tmp_path)
+        reloaded.eval()
+        with torch.inference_mode():
+            logits_after = reloaded(inputs).logits
+
+        assert torch.allclose(logits_before, logits_after, atol=1e-5, rtol=1e-5)
+        reloaded_config = reloaded.peft_config["default"]
+        assert reloaded_config.target_modules == {"model.layers.1.self_attn.q_proj", "model.layers.1.self_attn.v_proj"}
+        assert not reloaded_config.target_parameters
+        assert len([module for module in reloaded.modules() if isinstance(module, LoraLayer)]) == 2
 
     @pytest.mark.parametrize("target_modules", [["down_proj"], r".*\.down_proj"], ids=["suffix", "regex"])
     @pytest.mark.xfail(strict=True, reason="Broad MoE targets are not scoped to layers in the converted config")
