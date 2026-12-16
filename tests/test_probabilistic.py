@@ -51,11 +51,6 @@ class TestEnableProbabilisticSampling:
         torch.manual_seed(0)
         return get_peft_model(MLP(), self.get_bayesian_lora_config(["lin0", "lin1"])).eval()
 
-    def get_layers(self, model):
-        layers = [module for module in model.modules() if hasattr(module, "probabilistic_sampling")]
-        assert layers
-        return layers
-
     def test_sampling_only_inside_context(self):
         model = self.get_model()
         X = torch.randn(4, 10)
@@ -76,12 +71,15 @@ class TestEnableProbabilisticSampling:
         with torch.no_grad(), enable_probabilistic_sampling(model.base_model):
             assert not torch.allclose(model(X), model(X))
 
-    def test_state_restored_after_exception(self):
+    def test_deterministic_after_exception(self):
         model = self.get_model()
+        X = torch.randn(4, 10)
         with pytest.raises(RuntimeError, match="boom"):
             with enable_probabilistic_sampling(model):
                 raise RuntimeError("boom")
-        assert not any(layer.probabilistic_sampling["default"] for layer in self.get_layers(model))
+        # after the error, the outputs are deterministic again
+        with torch.no_grad():
+            assert torch.allclose(model(X), model(X))
 
     def test_nested_context_keeps_sampling_enabled(self):
         model = self.get_model()
@@ -90,6 +88,33 @@ class TestEnableProbabilisticSampling:
             with enable_probabilistic_sampling(model):
                 pass
             # leaving the inner context must not disable the outer one
+            assert not torch.allclose(model(X), model(X))
+
+    def test_enabled_false_disables_sampling(self):
+        model = self.get_model()
+        X = torch.randn(4, 10)
+        with torch.no_grad():
+            out_before = model(X)
+            with enable_probabilistic_sampling(model):
+                with enable_probabilistic_sampling(model, enabled=False):
+                    # the point estimate is used, as outside of the contexts
+                    assert torch.allclose(model(X), out_before)
+                # leaving the inner context enables sampling again
+                assert not torch.allclose(model(X), model(X))
+            # outside of another context, enabled=False changes nothing
+            with enable_probabilistic_sampling(model, enabled=False):
+                assert torch.allclose(model(X), out_before)
+
+    def test_enabled_false_with_adapter_names(self):
+        # only the adapters passed as adapter_names are disabled, the other ones are still sampled
+        model = self.get_model()
+        model.add_adapter("other", self.get_bayesian_lora_config(["lin0"]))
+        X = torch.randn(4, 10)
+        with torch.no_grad(), enable_probabilistic_sampling(model):
+            with enable_probabilistic_sampling(model, adapter_names="other", enabled=False):
+                assert not torch.allclose(model(X), model(X))
+                model.set_adapter("other")
+                assert torch.allclose(model(X), model(X))
             assert not torch.allclose(model(X), model(X))
 
     def test_merged_adapter_warns(self):
@@ -145,9 +170,10 @@ class TestEnableProbabilisticSampling:
                 assert not torch.allclose(model(X), model(X))
             with enable_probabilistic_sampling(model, adapter_names=["default", "other"]):
                 assert not torch.allclose(model(X), model(X))
-        # Not the main point of this test: also check that all sampling flags are reset after the contexts exit.
-        for layer in self.get_layers(model):
-            assert not any(layer.probabilistic_sampling.values())
+            # Not the main point of this test: also check that both adapters are deterministic after the contexts exit.
+            assert torch.allclose(model(X), model(X))
+            model.set_adapter("other")
+            assert torch.allclose(model(X), model(X))
 
     @pytest.mark.parametrize(
         "adapter_names",
@@ -157,18 +183,27 @@ class TestEnableProbabilisticSampling:
         # all given adapters must exist and support sampling; "default" does, "plain" is a regular LoRA adapter
         model = self.get_model()
         model.add_adapter("plain", LoraConfig(target_modules=["lin0"]))
+        X = torch.randn(4, 10)
         with pytest.raises(ValueError, match="do not exist or do not support probabilistic sampling"):
             with enable_probabilistic_sampling(model, adapter_names=adapter_names):
                 pass
-        # nothing was enabled
-        assert not any(layer.probabilistic_sampling["default"] for layer in self.get_layers(model))
+        # sampling was not enabled for any adapter, so the outputs are still deterministic
+        with torch.no_grad():
+            assert torch.allclose(model(X), model(X))
 
     def test_delete_adapter(self):
-        # the per-adapter flag is removed together with the adapter
         model = self.get_model()
         model.add_adapter("other", self.get_bayesian_lora_config(["lin0"]))
-        model.delete_adapter("other")
-        assert all(list(layer.probabilistic_sampling) == ["default"] for layer in self.get_layers(model))
+        X = torch.randn(4, 10)
+        with torch.no_grad():
+            # deleting an adapter inside the context must not break leaving the context
+            with enable_probabilistic_sampling(model):
+                model.delete_adapter("other")
+            # the remaining adapter is deterministic again and can still be sampled
+            assert torch.allclose(model(X), model(X))
+            with enable_probabilistic_sampling(model):
+                assert not torch.allclose(model(X), model(X))
+        # the deleted adapter cannot be selected anymore
         with pytest.raises(ValueError, match="do not exist or do not support probabilistic sampling"):
             with enable_probabilistic_sampling(model, adapter_names="other"):
                 pass

@@ -226,7 +226,7 @@ def rescale_adapter_scale(model: nn.Module, multiplier: Union[float, int]) -> It
 
 @contextmanager
 def enable_probabilistic_sampling(
-    model: nn.Module, adapter_names: Optional[Union[str, list[str]]] = None
+    model: nn.Module, adapter_names: Optional[Union[str, list[str]]] = None, enabled: bool = True
 ) -> Iterator[None]:
     """
     Context manager that samples the weights of a probabilistic PEFT adapter in every forward pass, also in eval mode.
@@ -235,7 +235,10 @@ def enable_probabilistic_sampling(
     during training but use a deterministic point estimate in eval mode, so that they behave like a regular adapter
     and can be merged. Inside this context manager, the weights are sampled from the learned posterior in every forward
     pass instead, which allows to obtain Monte Carlo predictions by averaging the outputs of several forward passes.
-    The deterministic behavior is restored when the context manager exits.
+    The previous behavior is restored when the context manager exits.
+
+    With `enabled=False`, the context manager does the opposite: the deterministic point estimate is used, even inside
+    of another `enable_probabilistic_sampling` context.
 
     Currently, this is supported for LoRA with Bayesian-LoRA (`LoraConfig(bayesian_lora_config=...)`). Merged adapters
     are deterministic, so sampling requires unmerged adapters.
@@ -246,6 +249,10 @@ def enable_probabilistic_sampling(
         adapter_names (`str` or `list[str]`, *optional*):
             Name(s) of the adapter(s) whose weights should be sampled. If `None` (the default), all adapters that
             support probabilistic sampling are sampled. Adapters that are not active do not affect the output.
+        enabled (`bool`, *optional*, defaults to `True`):
+            Whether the weights are sampled inside the context manager. Pass `False` to temporarily disable sampling
+            inside of another `enable_probabilistic_sampling` context, e.g. to also compute the deterministic
+            prediction. This only concerns eval mode, in training mode the weights are always sampled.
 
     Raises:
         TypeError: If the PEFT method of the model does not support probabilistic sampling.
@@ -261,6 +268,8 @@ def enable_probabilistic_sampling(
     >>> model.eval()
     >>> with torch.no_grad(), enable_probabilistic_sampling(model):
     ...     probs = torch.stack([model(**inputs).logits.softmax(-1) for _ in range(10)]).mean(0)
+    ...     with enable_probabilistic_sampling(model, enabled=False):
+    ...         probs_deterministic = model(**inputs).logits.softmax(-1)
     ```
     """
     tuner = model.base_model if isinstance(model, PeftModel) else model
@@ -270,7 +279,7 @@ def enable_probabilistic_sampling(
             f"Probabilistic sampling is not supported for {type(tuner).__name__}. Currently, only LoRA with "
             "Bayesian-LoRA (`LoraConfig(bayesian_lora_config=...)`) is supported."
         )
-    with tuner._enable_probabilistic_sampling(adapter_names=adapter_names):
+    with tuner._enable_probabilistic_sampling(adapter_names=adapter_names, enabled=enabled):
         yield
 
 

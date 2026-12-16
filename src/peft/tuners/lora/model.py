@@ -1333,7 +1333,9 @@ class LoraModel(BaseTuner):
         return kl
 
     @contextmanager
-    def _enable_probabilistic_sampling(self, adapter_names: Optional[Union[str, list[str]]] = None):
+    def _enable_probabilistic_sampling(
+        self, adapter_names: Optional[Union[str, list[str]]] = None, enabled: bool = True
+    ):
         """
         Sample the weights of the probabilistic LoRA variants (currently Bayesian-LoRA) in every forward pass, also in
         eval mode. Use it through [`peft.helpers.enable_probabilistic_sampling`].
@@ -1345,6 +1347,9 @@ class LoraModel(BaseTuner):
             adapter_names (`str` or `list[str]`, *optional*):
                 Name(s) of the adapter(s) to sample. If `None` (the default), all adapters that support probabilistic
                 sampling are sampled.
+            enabled (`bool`, *optional*, defaults to `True`):
+                Value of the flags inside the context. With `False`, sampling is disabled instead, which allows to
+                switch it off inside of another context.
         """
         if isinstance(adapter_names, str):
             adapter_names = [adapter_names]
@@ -1373,7 +1378,7 @@ class LoraModel(BaseTuner):
                 "(`LoraConfig(bayesian_lora_config=...)`) is supported."
             )
         # a layer with a merged adapter only runs its base layer, so none of its adapters is sampled
-        if any(layer.merged for _, layer in named_targets):
+        if enabled and any(layer.merged for _, layer in named_targets):
             warnings.warn(
                 "Some layers with probabilistic LoRA adapters are merged; their output stays deterministic. Unmerge "
                 "the adapters to sample their weights."
@@ -1381,7 +1386,7 @@ class LoraModel(BaseTuner):
 
         previous = [layer.probabilistic_sampling[adapter_name] for adapter_name, layer in named_targets]
         for adapter_name, layer in named_targets:
-            layer.probabilistic_sampling[adapter_name] = True
+            layer.probabilistic_sampling[adapter_name] = enabled
         try:
             yield
         finally:

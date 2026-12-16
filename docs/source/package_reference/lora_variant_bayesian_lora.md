@@ -80,7 +80,7 @@ with torch.no_grad(), enable_probabilistic_sampling(peft_model):
     probs = torch.stack([peft_model(**batch).logits.softmax(-1) for _ in range(10)]).mean(0)
 ```
 
-Outside of the context manager, the model is deterministic again. Merged adapters are deterministic, so sampling requires unmerged adapters. If the model has several adapters, all adapters that support probabilistic sampling are sampled by default; pass `adapter_names` to restrict this to specific adapters.
+Outside of the context manager, the model is deterministic again. To get the deterministic prediction inside of the context manager, nest a second one with `enabled=False`. Merged adapters are deterministic, so sampling requires unmerged adapters. If the model has several adapters, all adapters that support probabilistic sampling are sampled by default; pass `adapter_names` to restrict this to specific adapters.
 
 Bayesian-LoRA supports `nn.Linear` layers, including bitsandbytes 4-bit and 8-bit quantized layers. `add_weighted_adapter` is not supported.
 
