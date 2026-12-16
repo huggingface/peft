@@ -103,7 +103,8 @@ class DeftLayer(BaseTunerLayer):
         self.deft_init_scale[adapter_name] = config.init_scale
         self.deft_para[adapter_name] = config.para
         # injection scaling (analogous to LoRA's alpha/r); 1.0 = no scaling (backward compatible)
-        self.deft_scaling[adapter_name] = (config.alpha / r) if getattr(config, "alpha", None) else 1.0
+        alpha = config.alpha if config.alpha is not None else r
+        self.deft_scaling[adapter_name] = alpha / r
 
         if config.deft_dropout > 0.0:
             self.deft_dropout[adapter_name] = nn.Dropout(p=config.deft_dropout)
