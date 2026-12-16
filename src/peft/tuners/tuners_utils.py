@@ -54,6 +54,7 @@ from peft.utils.other import (
 )
 from peft.utils.peft_types import PeftType, TaskType
 from peft.utils.quantization_utils import QuantizationBackend
+from peft.utils.runtime_checks import move_runtime_checks, remove_runtime_checks
 from peft.utils.warning import PeftWarning
 
 from ..config import PeftConfig
@@ -849,9 +850,11 @@ class BaseTuner(nn.Module, ABC):
         >>> merged_model = model.merge_and_unload()
         ```
         """
-        return self._unload_and_optionally_merge(
+        model = self._unload_and_optionally_merge(
             progressbar=progressbar, safe_merge=safe_merge, adapter_names=adapter_names
         )
+        remove_runtime_checks(self.model)
+        return model
 
     def unload(self) -> torch.nn.Module:
         """
@@ -859,7 +862,9 @@ class BaseTuner(nn.Module, ABC):
 
         It is important to assign the returned model to a variable and use it, this is not an in-place operation!
         """
-        return self._unload_and_optionally_merge(merge=False)
+        model = self._unload_and_optionally_merge(merge=False)
+        remove_runtime_checks(self.model)
+        return model
 
     def _check_target_module_compatiblity(self, peft_config: PeftConfig, model: nn.Module, target_name: str):
         """
@@ -1252,6 +1257,9 @@ class BaseTuner(nn.Module, ABC):
 
         for parameter, requires_grad in mapping_existing_parameter_requires_grad:
             parameter.requires_grad = requires_grad
+
+        # the new adapter may have wrapped a module that a runtime check observes, the check must see the outermost module
+        move_runtime_checks(model)
 
     def _inject_parameters(
         self, peft_config: PeftConfig, model: nn.Module, adapter_name: str, low_cpu_mem_usage: bool
@@ -2102,16 +2110,6 @@ class BaseTunerLayer(ABC):
         # use a property to ensure that active_adapter is not set directly, instead use the set_adapter method
         return self._active_adapter
 
-    def _get_available_adapters(self) -> set[str]:
-        """Return all adapter names that can be found on this module."""
-        adapters = set()
-        for layer_name in self.adapter_layer_names:
-            module = getattr(self, layer_name)
-            if not isinstance(module, (nn.ModuleDict, nn.ParameterDict)):
-                continue
-            adapters.update(set(module.keys()))
-        return adapters
-
     @property
     def active_adapters(self):
         if isinstance(self.active_adapter, str):
@@ -2216,7 +2214,9 @@ class BaseTunerLayer(ABC):
     def _all_available_adapter_names(self) -> list[str]:
         """Return a sorted list of all available adapter names"""
         adapter_names = set()
-        for name in self.adapter_layer_names + self.other_param_names:
+        # Shared dictionaries in `other_param_names`, such as VeRA's projections, can contain keys for another layers'
+        # adapters, so only search through `adapter_layer_names`.
+        for name in self.adapter_layer_names:
             # we check each possible attribute and if it's a dict or ModuleDict, we assume that the keys are the adapter
             # names
             attr = getattr(self, name)
@@ -2526,6 +2526,36 @@ class _ExcludedModule:
         return False
 
 
+def _match_layer_index(key: str, layers_pattern: Optional[Union[list[str], str]]) -> re.Match[str] | None:
+    """Match the layer index in a module name, i.e. its first numbered segment.
+
+    Args:
+        key (`str`):
+            The module name, e.g. `"model.layers.3.mlp.down_proj"`.
+        layers_pattern (`Optional[Union[List[str], str]]`):
+            The name(s) of the `nn.ModuleList` that holds the layers. If empty, any name is accepted.
+
+    Returns:
+        `re.Match[str]` | `None`:
+            A match whose group `idx` is the layer index and which ends with the dot after it (`"model.layers.3."` in
+            the example), or `None` if no layer index was found.
+    """
+    # TODO: It's still unclear how empty layers_pattern (None, [], or "") should behave
+    # For now, empty layers_pattern means any layer pattern is ok
+    if layers_pattern is None or len(layers_pattern) == 0:
+        # Lazy .*? matches the first numbered segment (the layer index), not the last one; a greedy .* would
+        # wrongly pick up nested indices such as the expert index in MoE models ("...layers.1.experts.0...").
+        return re.match(r".*?\.[^.]*\.(?P<idx>\d+)\.", key)
+
+    layers_pattern = [layers_pattern] if isinstance(layers_pattern, str) else layers_pattern
+    for pattern in layers_pattern:
+        # Again, ensure to match the first index, not the last
+        match = re.match(rf"(?:^|.*?\.){pattern}\.(?P<idx>\d+)\.", key)
+        if match is not None:
+            return match
+    return None
+
+
 def check_target_module_exists(config, key: str) -> bool | re.Match[str] | None:
     """A helper method to check if the passed module's key name matches any of the target modules in the adapter_config.
 
@@ -2575,20 +2605,7 @@ def check_target_module_exists(config, key: str) -> bool | re.Match[str] | None:
         )
         if is_using_layer_indexes and target_module_found:
             layer_index = None
-            # TODO: It's still unclear how empty layers_pattern (None, [], or "") should behave
-            # For now, empty layers_pattern means any layer pattern is ok
-            if layers_pattern is None or len(layers_pattern) == 0:
-                # Lazy .*? matches the first numbered segment (the layer index), not the last one; a greedy .* would
-                # wrongly pick up nested indices such as the expert index in MoE models ("...layers.1.experts.0...").
-                match = re.match(r".*?\.[^.]*\.(?P<idx>\d+)\.", key)
-            else:
-                layers_pattern = [layers_pattern] if isinstance(layers_pattern, str) else layers_pattern
-                for pattern in layers_pattern:
-                    # Again, ensure to match the first index, not the last
-                    match = re.match(rf"(?:^|.*?\.){pattern}\.(?P<idx>\d+)\.", key)
-                    if match is not None:
-                        break
-
+            match = _match_layer_index(key, layers_pattern)
             if match:
                 layer_index = match.groupdict().get("idx")
 
@@ -2879,22 +2896,33 @@ def delete_adapter(
             The class of the adapter layer. Defaults to `BaseTunerLayer`.
 
     Returns:
-        new_adapter (list[str] | None):
+        new_adapters (list[str] | None):
             The name of remaining adapter(s) after deletion, or `None` if there are no active adapters left. Use this
             to set the new active adapter of the model if necessary.
     """
-    new_adapter = None
+    new_adapters: list[str] | None = None
+    layers_switching_adapters = []
 
     for key, target in model.named_modules():
         if prefix in key:
             continue
         if isinstance(target, layer_cls):
+            if adapter_name in target.active_adapters:
+                layers_switching_adapters.append(target)
             target.delete_adapter(adapter_name)
-            if new_adapter is None:
-                new_adapter = target.active_adapters[:]
+            if not new_adapters:
+                new_adapters = target.active_adapters[:]
 
-    _delete_auxiliary_adapter(model, adapter_name=adapter_name, new_active_adapters=new_adapter)
-    return new_adapter
+    # A layer can lose its last local adapter while other layers still have the active adapters. Adapters that have all
+    # their active adapters removed need to be informed about other, still active adapters in order to not break the
+    # forward of these layers.
+    if new_adapters:
+        for layer in layers_switching_adapters:
+            if layer.active_adapters != new_adapters:
+                layer.set_adapter(new_adapters)
+
+    _delete_auxiliary_adapter(model, adapter_name=adapter_name, new_active_adapters=new_adapters)
+    return new_adapters
 
 
 def cast_adapter_dtype(model: nn.Module, adapter_name: str, autocast_adapter_dtype: bool = True) -> None:
@@ -2963,6 +2991,9 @@ def cast_adapter_dtype(model: nn.Module, adapter_name: str, autocast_adapter_dty
                             param_name,
                             nn.Parameter(param.data.to(torch.float32), requires_grad=param.requires_grad),
                         )
+
+        if hasattr(module, "_sync_fsdp_lora_weights"):
+            module._sync_fsdp_lora_weights(adapter_name)
 
 
 def set_requires_grad(model, adapter_names: str | Sequence[str], requires_grad: bool = True) -> None:

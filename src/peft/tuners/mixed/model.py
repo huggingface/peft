@@ -101,6 +101,10 @@ class MixedModel(BaseTuner):
 
         super()._check_new_adapter_config(config)
 
+    def _get_fsdp_replica_groups(self, *args, **kwargs):
+        # MixedModel does not support FSDP2
+        return ()
+
     def _create_and_replace(
         self,
         config: Configs,
