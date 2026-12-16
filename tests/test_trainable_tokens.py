@@ -633,6 +633,14 @@ class TestTrainableTokens:
         loaded.set_adapter("other")
         assert torch.allclose(loaded(x), output_other)
 
+        # A joint selection keeps both LoRA adapters, but only the adapter with tokens belongs in the embedding.
+        loaded.set_adapter(["default", "other"])
+        assert loaded.get_input_embeddings().active_adapters == ["default"]
+        assert loaded.base_model.model.lin0.active_adapters == ["default", "other"]
+        loaded.set_adapter(["other"])
+        assert loaded.get_input_embeddings().active_adapters == []
+        torch.testing.assert_close(loaded(x), output_other)
+
     def test_stand_alone_raises_target_layer_not_found(self, model):
         config = TrainableTokensConfig(target_modules=["doesnt_exist"], token_indices=[0, 1, 3])
         with pytest.raises(ValueError) as e:
@@ -673,6 +681,89 @@ class TestTrainableTokens:
         assert not torch.allclose(emb_image_orig[:, [0, 1]], emb_image_peft[:, [0, 1]])
         assert torch.allclose(emb_image_orig[:, [2]], emb_image_peft[:, [2]])
 
+    @pytest.mark.parametrize("other_indices, supported", [([1], False), ([2], True)])
+    def test_multiple_active_adapters_capability(self, other_indices, supported):
+        model = get_peft_model(ModelEmb(), TrainableTokensConfig(token_indices=[0, 1]))
+        model.add_adapter("other", TrainableTokensConfig(token_indices=other_indices))
+        assert model.base_model.supports_multiple_active_adapters(["default", "other"]) is supported
+        if supported:
+            model.set_adapter(["default", "other"])
+            assert torch.isfinite(model(torch.tensor([[0, 1, 2]]))).all()
+            model.merge_adapter()  # does not raise
+            model.unmerge_adapter()
+            model.merge_and_unload()  # merges active ones by default, does not raise
+        else:
+            with pytest.raises(ValueError, match="does not support"):
+                model.set_adapter(["default", "other"])
+            assert model.active_adapters == ["default"]
+            with pytest.raises(ValueError, match="Only disjunct token indices are currently supported"):
+                model.merge_adapter(["default", "other"])
+
+    @pytest.mark.parametrize("standalone", [True, False])
+    @pytest.mark.parametrize("active_adapters", [["default"], ["other"], ["default", "other"], ["other", "default"]])
+    @pytest.mark.parametrize("inference_mode", [False, True])
+    def test_multiple_active_adapters_same_embedding(self, standalone, active_adapters, inference_mode):
+        # Disjoint token sets on one embedding must all be applied and trained, including when LoRA owns the wrapper.
+        # Single-adapter selections also pin the behavior when an existing selection is replaced.
+        torch.manual_seed(0)
+        original_model = ModelEmb().eval()
+        token_indices = {"default": [1, 2], "other": [3, 4]}
+
+        def make_config(indices):
+            if standalone:
+                return TrainableTokensConfig(token_indices=indices)
+            return LoraConfig(target_modules=["lin0"], trainable_token_indices={"emb": indices})
+
+        model = get_peft_model(copy.deepcopy(original_model), make_config(token_indices["default"]))
+        model.add_adapter("other", make_config(token_indices["other"]))
+        embedding = model.get_input_embeddings()
+        token_adapter = embedding if standalone else embedding.token_adapter
+        for name in token_indices:
+            self.simulate_training(token_adapter, name)
+
+        model.set_adapter(["default", "other"])
+        model.set_adapter(active_adapters, inference_mode=inference_mode)
+        assert token_adapter.active_adapters == active_adapters
+        assert embedding.active_adapters == active_adapters
+
+        inputs = torch.tensor([[0, 1, 2, 3, 4, 5]])
+        expected_weight = original_model.emb.weight.detach().clone()
+        for name in active_adapters:
+            expected_weight[token_indices[name]] = token_adapter.trainable_tokens_delta[name].detach()
+        expected_embeddings = torch.nn.functional.embedding(inputs, expected_weight)
+        torch.testing.assert_close(embedding(inputs), expected_embeddings)
+
+        for name, parameter in token_adapter.trainable_tokens_delta.items():
+            assert parameter.requires_grad == (name in active_adapters and not inference_mode)
+        if not inference_mode:
+            model(inputs).sum().backward()
+            for name, parameter in token_adapter.trainable_tokens_delta.items():
+                if name in active_adapters:
+                    assert parameter.grad is not None
+                    assert parameter.grad.abs().sum() > 0
+                else:
+                    assert parameter.grad is None
+
+        with model.disable_adapter():
+            torch.testing.assert_close(embedding(inputs), original_model.emb(inputs))
+        torch.testing.assert_close(embedding(inputs), expected_embeddings)
+
+    def test_multiple_active_auxiliary_adapters_reject_overlap_without_mutation(self):
+        model = get_peft_model(ModelEmb(), LoraConfig(target_modules=["lin0"], trainable_token_indices=[1, 2]))
+        model.add_adapter("other", LoraConfig(target_modules=["lin0"], trainable_token_indices=[2, 3]))
+        model.set_adapter("default")
+        inputs = torch.tensor([[0, 1, 2, 3]])
+        expected_output = model(inputs).detach()
+        expected_trainability = {name: parameter.requires_grad for name, parameter in model.named_parameters()}
+
+        with pytest.raises(ValueError, match="Only disjunct token indices"):
+            model.set_adapter(["default", "other"])
+
+        assert model.active_adapters == ["default"]
+        assert model.get_input_embeddings().active_adapters == ["default"]
+        assert {name: parameter.requires_grad for name, parameter in model.named_parameters()} == expected_trainability
+        torch.testing.assert_close(model(inputs), expected_output)
+
     @pytest.fixture(params=[["default"], ["other"], ["default", "other"]])
     def disjoint_adapters(self, model_multi_embedding, request):
         active_adapters = request.param
@@ -682,7 +773,7 @@ class TestTrainableTokens:
         model.add_adapter("other", TrainableTokensConfig(target_modules=["emb_image"], token_indices=[0, 1]))
         self.simulate_training(model.model.emb_text)
         self.simulate_training(model.model.emb_image, "other")
-        model.base_model.set_adapter(active_adapters)
+        model.set_adapter(active_adapters)
 
         inputs = {"x_text": torch.tensor([[0, 1, 2]]), "x_image": torch.tensor([[0, 1, 2]])}
         return model, original_model, inputs
@@ -991,6 +1082,38 @@ class TestTrainableTokens:
 
         # make sure that deltas are applied to the embedding matrix
         assert torch.allclose(merged_model.model.embed_tokens.weight.data[token_indices], expected_changed_weights)
+
+    @pytest.mark.parametrize(
+        "active_adapter, adapter_names",
+        [
+            ("default", ["other"]),
+            ("default", []),
+            ("other", ["other", "default"]),
+        ],
+    )
+    def test_merge_and_unload_save_partial_selection(self, model, active_adapter, adapter_names):
+        # See #4085, which only treated modules_to_save
+        # Only "default" has trainable tokens. Unloading must follow adapter_names rather than the active adapter:
+        # ["other"] and [] restore the original embedding, while ["other", "default"] retains the trainable tokens..
+
+        original_emb = model.model.embed_tokens.weight.detach().clone()
+        peft_config = LoraConfig(trainable_token_indices={"embed_tokens": [0, 1, 3]})
+        model = get_peft_model(model, peft_config)
+        # perturb to get a difference to the base model
+        model.base_model.model.model.embed_tokens.token_adapter.trainable_tokens_delta.default.data.add_(10.0)
+        model.merge_adapter()
+        merged_emb = model.base_model.model.model.embed_tokens.weight.detach().clone()
+        # sanity check
+        atol, rtol = 1e-4, 1e-4
+        assert not torch.allclose(original_emb, merged_emb, atol=atol, rtol=rtol)
+
+        model.unmerge_adapter()
+        model.add_adapter("other", LoraConfig())
+
+        expected_emb = merged_emb if "default" in adapter_names else original_emb
+        model.set_adapter(active_adapter)
+        merged = model.merge_and_unload(adapter_names=adapter_names)
+        assert torch.allclose(merged.model.embed_tokens.weight, expected_emb, atol=atol, rtol=rtol)
 
     def test_original_module_not_in_state_dict(self, model):
         # Every AuxiliaryTrainingWrapper has an original_module attribute. Since the TrainableTokensWrapper is wrapping
