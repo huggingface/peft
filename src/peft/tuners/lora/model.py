@@ -18,7 +18,6 @@ import operator
 import os
 import re
 import warnings
-from contextlib import contextmanager
 from dataclasses import replace
 from functools import partial, reduce
 from typing import Literal, Optional, Union
@@ -38,13 +37,13 @@ from peft.import_utils import (
 from peft.tuners.tuners_utils import (
     BaseTuner,
     BaseTunerLayer,
+    _forward_kwargs_pre_forward_hook,
     find_parameter_name_by_module,
     get_device_map,
     replicate_layers,
 )
 from peft.utils import (
     TRANSFORMERS_MODELS_TO_LORA_TARGET_MODULES_MAPPING,
-    AuxiliaryTrainingWrapper,
     ModulesToSaveWrapper,
     _freeze_adapter,
     _get_submodules,
@@ -554,19 +553,14 @@ class LoraModel(BaseTuner):
 
         return new_module
 
-    @contextmanager
-    def _enable_peft_forward_hooks(self, *args, **kwargs):
-        # If adapter_names is passed as an argument, we inject it into the forward arguments.
-        adapter_names = kwargs.pop("adapter_names", None)
-        alora_offsets = kwargs.pop("alora_offsets", None)
+    def get_adapter_forward_kwargs(self):
+        keys = super().get_adapter_forward_kwargs()
+        return keys + ["alora_offsets"]
 
-        if adapter_names is None and alora_offsets is None:
-            # nothing to do
-            yield
-            return
-        hook_handles = []
+    def _process_adapter_forward_kwargs(self, forward_kwargs):
+        processed_kwargs = super()._process_adapter_forward_kwargs(forward_kwargs)
 
-        if alora_offsets is not None:
+        if "alora_offsets" in forward_kwargs and forward_kwargs["alora_offsets"] is not None:
             # TODO: remove once transformers 4.52 is no longer supported. Note that 4.52.0 is yanked, so 4.52.1
             # is the first 4.52 release.
             transformers_lt_4_52 = packaging.version.parse(transformers.__version__) < packaging.version.parse(
@@ -575,7 +569,22 @@ class LoraModel(BaseTuner):
             if transformers_lt_4_52:
                 raise ValueError("Using aLoRA requires transformers >= 4.52.1.")
 
+            num_beams = forward_kwargs.get("num_beams", None)
+            uses_beam_search = isinstance(num_beams, int) and (num_beams > 1)
+            if uses_beam_search:
+                raise ValueError("Beam search not yet supported for aLoRA.")
+
+            processed_kwargs["alora_offsets"] = forward_kwargs["alora_offsets"]
+
+        return processed_kwargs
+
+    def _register_peft_forward_hooks(self, forward_kwargs, adapter_forward_kwargs):
+        hook_handles = super()._register_peft_forward_hooks(forward_kwargs, adapter_forward_kwargs)
+
+        if "alora_offsets" in adapter_forward_kwargs:
             from transformers.modeling_layers import GradientCheckpointingLayer
+
+            alora_offsets = adapter_forward_kwargs["alora_offsets"]
 
             for n, layer in self.named_modules():
                 # gradient checkpointing layer are executed concurrently to the 'normal' forward call
@@ -612,65 +621,13 @@ class LoraModel(BaseTuner):
                     handle = layer.register_full_backward_hook(partial(backward_hook, n))
                     layer._peft_gradient_checkpointing_forward_hooks.append(handle)
                 if isinstance(layer, LoraLayer):
-                    pre_forward = partial(_alora_offsets_pre_forward_hook, alora_offsets=alora_offsets)
+                    pre_forward = partial(
+                        _forward_kwargs_pre_forward_hook, new_kwargs={"alora_offsets": alora_offsets}
+                    )
                     handle = layer.register_forward_pre_hook(pre_forward, with_kwargs=True)
                     hook_handles.append(handle)
-        num_beams = kwargs.get("num_beams", None)
-        uses_beam_search = isinstance(num_beams, int) and (num_beams > 1)
-        if uses_beam_search:
-            if alora_offsets is not None:
-                raise ValueError("Beam search not yet supported for aLoRA.")
-        if adapter_names is not None:
-            if self.training:
-                raise ValueError("Cannot pass `adapter_names` when the model is in training mode.")
 
-            # Check that users only passed actually existing adapters.
-            # Note: We cannot do this on the layer level, as each individual layer may not have each adapter. Still, we want
-            # to check that there is at least one layer with the given name, or else something like typos can easily slip.
-            expected_adapters = set()
-            for layer in self.modules():
-                if isinstance(layer, LoraLayer):
-                    expected_adapters |= layer.lora_A.keys()
-                    expected_adapters |= layer.lora_embedding_A.keys()
-            unique_adapters = {name for name in adapter_names if name != "__base__"}
-            unexpected_adapters = unique_adapters - expected_adapters
-            if unexpected_adapters:
-                raise ValueError(
-                    f"Trying to infer with non-existing adapter(s): {', '.join(sorted(unexpected_adapters))}"
-                )
-
-            # deal with beam search
-            original_adapter_names = adapter_names[:]
-            if uses_beam_search:
-                if not isinstance(adapter_names, (list, tuple)):
-                    raise TypeError(f"Got adapter names of type {type(adapter_names)}, expected a list of str.")
-                # When there is beam search, the inputs are repeated n times, thus we repeat each adapter name n times and
-                # then flatten the nested list. For encoder-decoder models, this extended list should not be applied to the
-                # encoder part. Further below, the original argument is thus restored for the encoder.
-                adapter_names = [n for n in adapter_names for _ in range(kwargs["num_beams"])]
-
-            for module in self.modules():
-                if isinstance(module, (LoraLayer, AuxiliaryTrainingWrapper)):
-                    pre_forward = partial(_adapter_names_pre_forward_hook, adapter_names=adapter_names)
-                    handle = module.register_forward_pre_hook(pre_forward, with_kwargs=True)
-                    hook_handles.append(handle)
-
-            encoder = _get_encoder(self.model)
-            if uses_beam_search and (encoder is not None):
-                # For encoder-decoder models, even when applying beam search, the encoder part of the model should not use
-                # the extended adapter_names. This is because the encoder still uses the original, non-extended samples.
-                for module in encoder.modules():
-                    if isinstance(module, (LoraLayer, AuxiliaryTrainingWrapper)):
-                        # Add another hook to overwrite the kwargs with the original adapter names -- this is easier than
-                        # trying to exclude the encoder.
-                        pre_forward = partial(_adapter_names_pre_forward_hook, adapter_names=original_adapter_names)
-                        handle = module.register_forward_pre_hook(pre_forward, with_kwargs=True)
-                        hook_handles.append(handle)
-
-        yield
-
-        for handle in hook_handles:
-            handle.remove()
+        return hook_handles
 
     def _check_merge_allowed(self):
         """Verify that the configuration supports merging.
