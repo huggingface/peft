@@ -20,6 +20,7 @@ If you plan to open an issue and propose a change, consider the following:
 - If you discovered a bug in one PEFT method, but other PEFT methods could exhibit the same bug, check all those methods too, then propose to fix all PEFT methods at once. Write a test that uncovers the bug in all PEFT methods, including new ones added to the test matrix in the future. An exception is when the change is very large, in which case it is better to focus on one PEFT method.
 - If the scope of the discovered issue is extremely narrow, most likely not affecting any real world users, refrain from opening an issue; focus on high impact changes.
 - Strive to _reduce_ the code complexity, not increase it. For example, cleaning up an inconsistent API or refactoring near duplicate code with a good abstraction is better than adding more special cases.
+- Issues about bugs should include information about how you discovered the bug in the first place. Feature requests should include information about the desired use-case.
 
 ## Before working on a PR
 
