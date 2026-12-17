@@ -31,7 +31,7 @@ class ExemplaryLayer(BaseTunerLayer):
     # the method ("exemplary_"), which is relied upon when filtering adapter weights from a state dict.
     adapter_layer_names = ("exemplary_A", "exemplary_B")
     # All names of other adapter-related attributes (no trainable parameters)
-    other_param_names = ("r", "scaling", "initial_scaling", "exemplary_dropout")
+    other_param_names = ("r", "scaling", "_initial_scaling", "exemplary_dropout")
 
     def __init__(self, base_layer: nn.Module, **kwargs) -> None:
         self.base_layer = base_layer
@@ -43,7 +43,10 @@ class ExemplaryLayer(BaseTunerLayer):
         self.exemplary_dropout = nn.ModuleDict({})
         self.r = {}
         self.scaling = {}
-        self.initial_scaling = {}
+
+        # the sole purpose for this is for `reset_scale()` to reset the scaling to the value as
+        # determined by the adapter's config after modifying the adapter's scaling using `set_scale()`.
+        self._initial_scaling = {}
 
         # Mark the weight as unmerged
         self._disable_adapters = False
@@ -76,12 +79,12 @@ class ExemplaryLayer(BaseTunerLayer):
         if r <= 0:
             raise ValueError(f"`r` should be a positive integer value but the value passed is {r}")
         self.r[adapter_name] = r
-        self.initial_scaling[adapter_name] = config.alpha / r
-        self.scaling[adapter_name] = self.initial_scaling[adapter_name]
+        self._initial_scaling[adapter_name] = config.alpha / r
+        self.scaling[adapter_name] = self._initial_scaling[adapter_name]
         self.exemplary_dropout[adapter_name] = nn.Dropout(p=config.dropout)
 
         self._create_adapter_modules(adapter_name, r, config)
-        self._init_adapter_weights(adapter_name, config)
+        self.reset_adapter_params(adapter_name, config)
 
         self._move_adapter_to_device_of_base_layer(adapter_name)
         self.set_adapter(self.active_adapters, inference_mode=inference_mode)
@@ -90,7 +93,7 @@ class ExemplaryLayer(BaseTunerLayer):
         # Implemented by subclasses; creates the low-rank update modules for the given adapter.
         raise NotImplementedError
 
-    def _init_adapter_weights(self, adapter_name: str, config: ExemplaryConfig) -> None:
+    def reset_adapter_params(self, adapter_name: str, config: ExemplaryConfig) -> None:
         """Initialize the adapter weights.
 
         With the default init_weights=True, one of the two factors is randomly initialized but the other is zero, so
@@ -168,7 +171,7 @@ class ExemplaryLayer(BaseTunerLayer):
         if adapter not in self.scaling:
             # Ignore the case where the adapter is not in the layer
             return
-        self.scaling[adapter] = self.initial_scaling[adapter]
+        self.scaling[adapter] = self._initial_scaling[adapter]
 
     def get_delta_weight(self, adapter: str) -> torch.Tensor:
         """
@@ -537,7 +540,7 @@ class Embedding(nn.Module, ExemplaryLayer):
         self.exemplary_A[adapter_name] = nn.Embedding(self.in_features, r)
         self.exemplary_B[adapter_name] = nn.Linear(r, self.out_features, bias=False)
 
-    def _init_adapter_weights(self, adapter_name: str, config: ExemplaryConfig) -> None:
+    def reset_adapter_params(self, adapter_name: str, config: ExemplaryConfig) -> None:
         r"""Initialize the adapter weights.
 
         The roles of A and B are swapped compared to the Linear layer: A (the embedding lookup) is initialized with
