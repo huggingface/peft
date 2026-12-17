@@ -31,14 +31,23 @@ from torch.distributed.tensor import DTensor
 from torch.distributed.tensor.parallel import ColwiseParallel, RowwiseParallel, parallelize_module
 from transformers import AutoModelForCausalLM, Qwen3Config
 
-from peft import IA3Config, LoraConfig, PeftModel, get_peft_model, get_peft_model_state_dict, set_peft_model_state_dict
+from peft import (
+    HiraConfig,
+    IA3Config,
+    LoraConfig,
+    PeftModel,
+    PeftWarning,
+    get_peft_model,
+    get_peft_model_state_dict,
+    set_peft_model_state_dict,
+)
 from peft.import_utils import is_transformers_dtensor_tp
 from peft.tuners.lora.layer import LoraLayer
 from peft.utils import infer_device
 from peft.utils.integrations import TpMeshDimRegistry
 from peft.utils.save_and_load import _gather_state_dict_for_save
 
-from .test_custom_models import MLP
+from .test_custom_models import MLP, get_tiny_llama
 from .testing_utils import set_init_weights_false
 
 
@@ -439,6 +448,62 @@ def test_gather_plain_state_dict_preserves_tensors():
 @pytest.mark.skipif(platform.system() != "Linux", reason="Run FSDP tests only on Linux")
 @pytest.mark.skipif(not dist.is_available() or not dist.is_gloo_available(), reason="Requires Gloo")
 class TestFsdp2StateDict:
+    @staticmethod
+    def _check_merged_embedding(config):
+        from torch.distributed.fsdp import fully_shard
+
+        torch.manual_seed(0)
+        base = get_tiny_llama()
+        original = base.get_input_embeddings().weight.detach().clone()
+        model = get_peft_model(base, config)
+        mesh = init_device_mesh("cpu", (2,))
+        layer = model.get_input_embeddings()
+        fully_shard(layer, mesh=mesh)
+        fully_shard(model, mesh=mesh)
+        model.merge_adapter()
+        weight = layer.weight
+        shard = weight.to_local().detach().clone()
+        key = "base_model.model.model.embed_tokens.base_layer.weight"
+        for state in (None, model.state_dict()):
+            saved = get_peft_model_state_dict(model, state_dict=state, save_embedding_layers=True)
+            actual = saved[key]
+            assert not isinstance(actual, DTensor)
+            torch.testing.assert_close(actual, original)
+            assert layer.weight is weight
+            assert torch.equal(weight.to_local(), shard)
+            assert layer.merged_adapters == ["default"]
+            assert isinstance(base.model.layers[0].self_attn.q_proj.weight, DTensor)
+
+        # A materialized caller snapshot has no storage relationship with the live sharded weight.
+        snapshot = model.state_dict()
+        snapshot[key] = torch.full_like(original, 42)
+        with pytest.warns(PeftWarning, match="unmerged.*state_dict"):
+            saved = get_peft_model_state_dict(model, state_dict=snapshot, save_embedding_layers=True)
+        assert torch.equal(saved[key], snapshot[key])
+
+    @staticmethod
+    def _save_merged_embedding(rank, root):
+        torch.set_num_threads(1)
+        dist.init_process_group(
+            "gloo",
+            init_method=Path(root, "rendezvous").as_uri(),
+            rank=rank,
+            world_size=2,
+            timeout=timedelta(seconds=60),
+        )
+        try:
+            for config in (
+                LoraConfig(target_modules=["embed_tokens"], r=2, lora_alpha=2, init_lora_weights=False),
+                LoraConfig(target_modules=["embed_tokens"], r=2, lora_alpha=2, init_lora_weights=False, use_dora=True),
+                HiraConfig(target_modules=["embed_tokens"], r=2, init_weights=False),
+            ):
+                TestFsdp2StateDict._check_merged_embedding(config)
+        finally:
+            dist.destroy_process_group()
+
+    def test_fsdp2_save_merged_embedding(self, tmp_path):
+        mp.spawn(self._save_merged_embedding, args=(str(tmp_path),), nprocs=2, join=True)
+
     @staticmethod
     def _save_load(rank, world_size, root, device_type, config_cls):
         from torch.distributed.fsdp import fully_shard

@@ -962,6 +962,32 @@ class PeftCommonTester:
             for name, tensor in state_dict.items():
                 assert torch.equal(loaded_state_dict[name], tensor), name
 
+    def _test_save_merged_embedding_layers(self, model_id, config_cls, config_kwargs):
+        # Regression test for #4215: saving the embedding layers while the adapter is merged must produce the same
+        # checkpoint as saving it unmerged. Otherwise, loading the checkpoint applies the adapter a second time.
+        _skip_if_merging_not_supported(model_id, config_cls, config_kwargs)
+
+        with hub_online_once(model_id):
+            base = self.transformers_class.from_pretrained(model_id).to(self.torch_device)
+        if not hasattr(base, "get_input_embeddings"):
+            # Embedding layers are only saved for models that provide the transformers embedding getters.
+            name = next(name for name, module in base.named_modules() if isinstance(module, torch.nn.Embedding))
+            base.get_input_embeddings = lambda: base.get_submodule(name)
+            base.get_output_embeddings = lambda: None
+        model = get_peft_model(base, config_cls(base_model_name_or_path=model_id, **config_kwargs)).eval()
+        # The returned tensors can alias the live parameters, which merging updates in place.
+        unmerged = copy.deepcopy(get_peft_model_state_dict(model, save_embedding_layers=True))
+
+        model.merge_adapter()
+        live = copy.deepcopy(model.state_dict())
+        # Ensure that merging changed a saved base weight, otherwise this test would be vacuous.
+        assert any(key in live and not torch.equal(live[key], value) for key, value in unmerged.items())
+        merged = get_peft_model_state_dict(model, save_embedding_layers=True)
+        assert merged.keys() == unmerged.keys()
+        torch.testing.assert_close(merged, unmerged)
+        # Saving must not change the merged model.
+        torch.testing.assert_close(model.state_dict(), live, rtol=0, atol=0)
+
     def _test_merge_layers_is_idempotent(self, model_id, config_cls, config_kwargs):
         _skip_if_merging_not_supported(model_id, config_cls, config_kwargs)
         _skip_if_conv1d_not_supported(model_id, config_cls, config_kwargs)

@@ -199,6 +199,73 @@ def _gather_state_dict_for_save(state_dict: dict[str, torch.Tensor]) -> dict[str
     return gathered
 
 
+def _shares_weight(tensor: torch.Tensor, weight: torch.Tensor) -> bool:
+    # DTensor does not implement is_set_to. Check the underlying local storage instead.
+    if hasattr(tensor, "to_local") != hasattr(weight, "to_local"):
+        return False
+    if hasattr(weight, "to_local"):
+        return (
+            tensor.device_mesh == weight.device_mesh
+            and tensor.placements == weight.placements
+            and tensor.shape == weight.shape
+            and tensor.to_local().is_set_to(weight.to_local())
+        )
+    return tensor.is_set_to(weight)
+
+
+def _copy_module_for_unmerge(module: torch.nn.Module | None, memo: dict) -> torch.nn.Module | None:
+    """Copy a module tree so that calling `unmerge()` on the copy leaves the original untouched.
+
+    Parameters are deep copied and buffers cloned. Passing the same `memo` for several modules keeps tied parameters
+    tied between the copies. Container attributes such as `merged_adapters` or tuner caches are shallow copied, so the
+    copy can pop from them, but tensors inside them are shared and must not be modified in place. Other attributes are
+    shared by reference.
+
+    `copy.deepcopy` of the module itself is not used: FSDP2 forbids it, and copying hooks can pull in the whole parent
+    model. The copy is created without running the class constructor and starts with empty hook registries.
+    """
+    if module is None or id(module) in memo:
+        return memo.get(id(module))
+    replica = object.__new__(type(module))
+    torch.nn.Module.__init__(replica)
+    memo[id(module)] = replica
+    for name, value in vars(module).items():
+        if name not in vars(replica):
+            vars(replica)[name] = value.copy() if isinstance(value, (dict, list, set)) else value
+    replica.training = module.training
+    replica._modules = {name: _copy_module_for_unmerge(child, memo) for name, child in module._modules.items()}
+    replica._parameters = copy.deepcopy(module._parameters, memo)
+    replica._buffers = {name: b.detach().clone() if b is not None else None for name, b in module._buffers.items()}
+    return replica
+
+
+@torch.no_grad()
+def _unmerge_embeddings_for_save(
+    model: torch.nn.Module, layers: dict[str, torch.nn.Module], state_dict: dict[str, torch.Tensor]
+) -> dict[str, torch.Tensor]:
+    # Unmerging the live layers and merging them again would round the weights differently, consume tuner caches,
+    # and leave the model half merged if a tuner raises. Unmerge copies instead.
+    memo = {}
+    # Undo the standard merge_adapter traversal in reverse. Arbitrary manual or interleaved cross-layer merges cannot
+    # be reconstructed from the per-layer adapter lists.
+    merged = {id(layer) for layer in layers.values() if getattr(layer, "merged", False)}
+    ordered = [module for module in model.modules() if id(module) in merged]
+    for layer in reversed(ordered):
+        _copy_module_for_unmerge(layer, memo).unmerge()
+
+    # A tied output head may share a merged weight without having merged its own adapter.
+    originals = {id(layer.weight): memo[id(layer)].weight.detach() for layer in ordered}
+    recovered = {}
+    for key, layer in layers.items():
+        if id(layer.weight) in originals:
+            recovered[key] = originals[id(layer.weight)]
+        # Merging can also update the base bias, e.g. LoRA with lora_bias=True.
+        bias_key = key.removesuffix("weight") + "bias"
+        if id(layer) in merged and bias_key in state_dict and _shares_weight(state_dict[bias_key], layer.bias):
+            recovered[bias_key] = memo[id(layer)].bias.detach()
+    return recovered
+
+
 def get_peft_model_state_dict(
     model,
     state_dict=None,
@@ -383,6 +450,7 @@ def get_peft_model_state_dict(
             save_embedding_layers = False
 
     if save_embedding_layers and hasattr(model, "get_input_embeddings"):
+        embedding_layers = {}
         for layer in [model.get_input_embeddings(), model.get_output_embeddings()]:
             # Either the layer is not targeted, then it must have been resized and needs saving. Or it is targeted and
             # therefore has a valid base layer, then we'll save it as well.
@@ -391,6 +459,40 @@ def get_peft_model_state_dict(
                 if embedding_module_name:
                     embedding_prefix = f"{remove_torch_wrapper_names(embedding_module_name)}."
                     to_return.update({k: v for k, v in state_dict.items() if k.startswith(embedding_prefix)})
+                    # Fully qualified targets can resolve to the wrapper instead of its base layer.
+                    key = embedding_prefix + "weight"
+                    if key not in to_return:
+                        key = embedding_prefix + "base_layer.weight"
+                    if key in to_return:
+                        embedding_layers[key] = layer
+
+        # A tied weight is merged if any of the layers sharing it is merged, so group the layers by weight.
+        merged_weights = {id(layer.weight) for layer in embedding_layers.values() if getattr(layer, "merged", False)}
+        merged_layers = {key: layer for key, layer in embedding_layers.items() if id(layer.weight) in merged_weights}
+        if merged_layers and tp_info is not None:
+            warnings.warn(
+                "Cannot recover merged embedding weights with legacy tensor parallelism. Keeping the gathered "
+                "weights unchanged may apply the adapter twice on reload. Call unmerge_adapter() before saving.",
+                PeftWarning,
+            )
+        elif merged_layers:
+            # A supplied state_dict that no longer aliases the live weight is an independent snapshot owned by the
+            # caller. It may already be unmerged, so keep it as is.
+            independent = set()
+            if not state_dict_was_inferred:
+                independent = {
+                    key for key, layer in merged_layers.items() if not _shares_weight(to_return[key], layer.weight)
+                }
+            if independent:
+                warnings.warn(
+                    f"Keeping independent embedding weights {sorted(independent)} from the supplied state_dict "
+                    "unchanged while adapters are merged. If these weights already include the adapter, loading "
+                    "will apply it twice. Supply unmerged weights or omit state_dict to recover them from the model.",
+                    PeftWarning,
+                )
+            if len(independent) < len(merged_layers):
+                recovered = _unmerge_embeddings_for_save(model, merged_layers, to_return)
+                to_return.update({key: value for key, value in recovered.items() if key not in independent})
     elif save_embedding_layers:
         warnings.warn("Could not identify embedding layer(s) because the model is not a 🤗 transformers model.")
 
