@@ -60,7 +60,8 @@ def train_model(
     hf_token = os.getenv("HF_TOKEN") or None
 
     # --- Device Setup ---
-    device = infer_device()
+    if device == "auto":
+        device = infer_device()
     print(f"Using device: {device}")
 
     # --- Load Tokenizer ---
@@ -173,7 +174,7 @@ if __name__ == "__main__":
         "--learning_rate", type=float, default=2e-4, help="Learning rate"
     )  # Higher LR for PEFT is common
     parser.add_argument("--max_length", type=int, default=128, help="Max sequence length")
-    parser.add_argument("--device", type=str, default="auto", help="Device (cuda/cpu/auto)")
+    parser.add_argument("--device", type=str, default="auto", help="Device (cuda/xpu/cpu/auto)")
 
     # MonteCLoRA specific args
     parser.add_argument("--rank", type=int, default=8, help="LoRA Rank")

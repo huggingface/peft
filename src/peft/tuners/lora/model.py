@@ -19,20 +19,18 @@ import os
 import re
 import warnings
 from contextlib import contextmanager
-from dataclasses import replace
-from functools import partial, reduce
+from dataclasses import dataclass, replace
+from functools import cached_property, partial, reduce
 from typing import Literal, Optional, Union
 
 import packaging.version
 import torch
-import transformers
 from torch import nn
 
 from peft.import_utils import (
     is_bnb_4bit_available,
     is_bnb_available,
     is_transformers_dtensor_tp,
-    is_transformers_ge_v5_4_0,
     is_transformers_ge_v5_17_0,
 )
 from peft.tuners.tuners_utils import (
@@ -152,6 +150,124 @@ def add_lora_tp_hooks_dtensor(tp_module: nn.Module, tp_plan_name: str, device_me
     style.install_forward(tp_module, device_mesh)
 
 
+# Initializations that leave the LoRA weights of the tied layer in place and don't write its base weight, which is also
+# the base weight of the input embedding. Other initializations break the tie or modify the embedding, so they are
+# rejected; new initializations have to be checked before adding them here.
+_INIT_LORA_WEIGHTS_COMPATIBLE_WITH_TYING = (True, False, "gaussian", "nora")
+
+
+def _get_tied_lora_layers(model: nn.Module, peft_config: LoraConfig, adapter_name: str) -> list[tuple[str, LoraLayer]]:
+    if not getattr(peft_config, "target_modules_to_tie", None):
+        return []
+    return [
+        (name, module)
+        for name, module in model.named_modules()
+        if isinstance(module, LoraLayer)
+        and adapter_name in module.lora_A
+        and BaseTuner._check_tied_module_exists(peft_config, name)
+    ]
+
+
+@contextmanager
+def _retie_lora_layers(model: nn.Module, peft_config: LoraConfig, adapter_name: str):
+    """
+    Context manager to restore the tying of LoRA weights to the LoRA weights of the input embedding after operations
+    that replace the adapter parameters, like casting them to another dtype. Only layers whose LoRA weights are equal
+    to the embedding LoRA weights when entering the context are re-tied, so that adapters with diverged weights that
+    were deliberately loaded untied stay untied.
+    """
+    tied_layers = _get_tied_lora_layers(model, peft_config, adapter_name)
+    if not tied_layers:
+        yield
+        return
+
+    # the lora_A/lora_B weights of the tied layer are transposed views of the LoRA weights of the input embedding
+    embedding = model.get_input_embeddings()
+
+    def is_tied(module):
+        for lora_A_or_B, embedding_weight in (
+            (module.lora_A, embedding.lora_embedding_B),
+            (module.lora_B, embedding.lora_embedding_A),
+        ):
+            weight = lora_A_or_B[adapter_name].weight
+            if weight.is_meta:
+                continue
+            tied_weight = embedding_weight[adapter_name].t()
+            if (weight.dtype != tied_weight.dtype) or not torch.equal(weight, tied_weight):
+                return False
+        return True
+
+    layers_to_retie = [module for _, module in tied_layers if is_tied(module)]
+    yield
+    for module in layers_to_retie:
+        for lora_A_or_B, embedding_weight in (
+            (module.lora_A, embedding.lora_embedding_B),
+            (module.lora_B, embedding.lora_embedding_A),
+        ):
+            lora_module = lora_A_or_B[adapter_name]
+            lora_module.weight = nn.Parameter(
+                embedding_weight[adapter_name].t(), requires_grad=lora_module.weight.requires_grad
+            )
+
+
+def _prepare_tied_lora_state_dict_for_load(
+    model: nn.Module, peft_config: LoraConfig, adapter_name: str, state_dict: dict[str, torch.Tensor]
+) -> None:
+    """
+    Check that the checkpoint weights of tied LoRA layers match the (transposed) LoRA weights of the input embedding.
+    If they do, the entries are replaced by views of the embedding weights, so that they stay tied even when the
+    weights are assigned instead of copied (low_cpu_mem_usage=True). If they don't, e.g. because the adapter was
+    trained on a float16/bfloat16 model with a PEFT version that untied the weights when upcasting them (see #3929),
+    the layer is untied so that the outputs of the trained adapter are reproduced.
+    """
+    tied_layers = _get_tied_lora_layers(model, peft_config, adapter_name)
+    if not tied_layers:
+        return
+
+    embedding = model.get_input_embeddings()
+    embedding_name = next(name for name, module in model.named_modules() if module is embedding)
+    embedding_key_A = f"{embedding_name}.lora_embedding_A.{adapter_name}"
+    embedding_key_B = f"{embedding_name}.lora_embedding_B.{adapter_name}"
+    if (embedding_key_A not in state_dict) or (embedding_key_B not in state_dict):
+        return
+
+    def is_close(tensor, other):
+        if tensor.shape != other.shape:
+            return False
+        tol = max(torch.finfo(tensor.dtype).eps, torch.finfo(other.dtype).eps)
+        return torch.allclose(tensor.float(), other.float(), rtol=tol, atol=tol)
+
+    for name, module in tied_layers:
+        key_A = f"{name}.lora_A.{adapter_name}.weight"
+        key_B = f"{name}.lora_B.{adapter_name}.weight"
+        if (key_A not in state_dict) or (key_B not in state_dict):
+            continue
+
+        tied_A = state_dict[embedding_key_B].t()
+        tied_B = state_dict[embedding_key_A].t()
+        if is_close(state_dict[key_A], tied_A) and is_close(state_dict[key_B], tied_B):
+            state_dict[key_A] = tied_A
+            state_dict[key_B] = tied_B
+            continue
+
+        warnings.warn(
+            f"The LoRA weights of '{name}' in adapter '{adapter_name}' have diverged from the LoRA weights of the "
+            f"input embedding '{embedding_name}' they should be tied to with `ensure_weight_tying=True`. This can "
+            "happen for adapters trained on a float16 or bfloat16 model with PEFT <= v0.22, which accidentally "
+            "untied the weights when upcasting them. To reproduce the outputs of the trained adapter, the weights are "
+            "loaded untied."
+        )
+        for lora_A_or_B in (module.lora_A, module.lora_B):
+            lora_module = lora_A_or_B[adapter_name]
+            weight = lora_module.weight
+            lora_module.weight = nn.Parameter(weight.detach().clone(), requires_grad=weight.requires_grad)
+
+
+@dataclass
+class _AdapterGradientSync:
+    enabled: bool = True
+
+
 class LoraModel(BaseTuner):
     """
     Creates Low Rank Adapter (LoRA) model from a pretrained transformers model.
@@ -160,7 +276,7 @@ class LoraModel(BaseTuner):
 
     Args:
         model ([`torch.nn.Module`]): The model to be adapted.
-        config ([`LoraConfig`]): The configuration of the Lora model.
+        peft_config ([`LoraConfig`]): The configuration of the Lora model.
         adapter_name (`str`): The name of the adapter, defaults to `"default"`.
         low_cpu_mem_usage (`bool`, `optional`, defaults to `False`):
             Create empty adapter weights on meta device. Useful to speed up the loading process.
@@ -229,6 +345,27 @@ class LoraModel(BaseTuner):
     tuner_layer_cls = LoraLayer
     target_module_mapping = TRANSFORMERS_MODELS_TO_LORA_TARGET_MODULES_MAPPING
 
+    @cached_property
+    def _adapter_gradient_sync(self):
+        return _AdapterGradientSync()
+
+    @contextmanager
+    def no_sync_adapter_gradients(self):
+        """
+        Accumulate LoRA gradients locally across microbatches when using FSDP2.
+
+        By default, each backward pass averages adapter gradients across replicas. To communicate once per optimizer
+        step, wrap all but the final backward pass in this context on every rank. Run the final backward outside the
+        context so it averages the accumulated gradients before gradient clipping or the optimizer step.
+        """
+        state = self._adapter_gradient_sync
+        previous = state.enabled
+        state.enabled = False
+        try:
+            yield
+        finally:
+            state.enabled = previous
+
     def _prepare_model(self, peft_config: LoraConfig, model: nn.Module):
         r"""
         A private method to modify the model structure before adapter is applied.
@@ -281,6 +418,12 @@ class LoraModel(BaseTuner):
                     f"{sorted(other_target_parameters)} for adapter '{adapter_name}'."
                 )
 
+    def _cast_adapter_dtype(self, adapter_name: str, autocast_adapter_dtype: bool = True) -> None:
+        # casting replaces the adapter parameters whose dtype changes, which would untie the LoRA weights tied to the
+        # input embedding
+        with _retie_lora_layers(self.model, self.peft_config[adapter_name], adapter_name):
+            super()._cast_adapter_dtype(adapter_name=adapter_name, autocast_adapter_dtype=autocast_adapter_dtype)
+
     def _create_and_replace(
         self,
         lora_config,
@@ -331,6 +474,7 @@ class LoraModel(BaseTuner):
         except AttributeError:
             pass
 
+        # TODO: Remove AQLM config handling in PEFT v1.2.
         quant_methods = ["gptq", "aqlm", "awq"]
         for quant_method in quant_methods:
             quantization_config = get_quantization_config(self.model, method=quant_method)
@@ -390,16 +534,8 @@ class LoraModel(BaseTuner):
 
         # If the module has a tp_plan, we add hooks to the LoRA layers to make sure they respect the plan
         if tp_plan is not None:
-            if not is_transformers_ge_v5_4_0:
-                raise RuntimeError(
-                    "The base model is tensor-parallel sharded but the installed version of Transformers does not "
-                    "support LoRA with Tensor Parallelism. Please upgrade to transformers >= 5.4.0."
-                )
-
             if not is_transformers_dtensor_tp:
-                from transformers.integrations.tensor_parallel import (
-                    add_tensor_parallel_hooks_to_module,
-                )
+                from transformers.integrations.tensor_parallel import add_tensor_parallel_hooks_to_module
 
             if tp_plan == "colwise_gather_output" and is_transformers_dtensor_tp:
                 # The input and output of the base layer (e.g. lm_head) are replicated, so the LoRA layers are
@@ -458,6 +594,30 @@ class LoraModel(BaseTuner):
                         tp_size=self.model._tp_size,
                     )
 
+        groups = self._get_fsdp_replica_groups()
+        if groups:
+            lora_module._lora_fsdp_replica_groups = groups
+            lora_module._adapter_gradient_sync = self._adapter_gradient_sync
+            lora_module._sync_fsdp_lora_weights(adapter_name)
+
+    def _get_fsdp_replica_groups(self):
+        if not getattr(self.model, "is_distributed_loading_by_transformers", False):
+            return ()
+
+        config = self.model.config.distributed_config
+        # Expert weights can use a separate mesh.
+        if config.ep_size > 1:
+            return ()
+
+        # Transformers versions before 5.23 support FSDP but do not have an HSDP replica dimension.
+        if getattr(config, "dp_replicate_size", 1) > 1:
+            mesh = self.model._mesh_manager.get_mesh(("dp_replicate", "fsdp"))
+        elif config.fsdp_size > 1:
+            mesh = self.model._device_mesh["fsdp"]
+        else:
+            return ()
+        return tuple(group for group in mesh.get_all_groups() if group.size() > 1)
+
     def _replace_module(self, parent, child_name, new_module, child):
         # override in LoraModel to handle quantized weights properly
 
@@ -476,6 +636,7 @@ class LoraModel(BaseTuner):
                 if hasattr(child, "qweight"):
                     weight = child.qweight
                 elif hasattr(child, "W_q"):
+                    # TODO: Remove HQQ device placement in PEFT v1.2.
                     weight = child.W_q
                 elif hasattr(child, "weight"):
                     weight = child.weight
@@ -523,6 +684,7 @@ class LoraModel(BaseTuner):
 
             dispatchers.append(dispatch_bnb_4bit)
 
+        # TODO: Remove the EETQ, AQLM, and HQQ LoRA dispatchers in PEFT v1.2.
         dispatchers.extend(
             [
                 dispatch_eetq,
@@ -567,14 +729,6 @@ class LoraModel(BaseTuner):
         hook_handles = []
 
         if alora_offsets is not None:
-            # TODO: remove once transformers 4.52 is no longer supported. Note that 4.52.0 is yanked, so 4.52.1
-            # is the first 4.52 release.
-            transformers_lt_4_52 = packaging.version.parse(transformers.__version__) < packaging.version.parse(
-                "4.52.1"
-            )
-            if transformers_lt_4_52:
-                raise ValueError("Using aLoRA requires transformers >= 4.52.1.")
-
             from transformers.modeling_layers import GradientCheckpointingLayer
 
             for n, layer in self.named_modules():
@@ -672,12 +826,12 @@ class LoraModel(BaseTuner):
         for handle in hook_handles:
             handle.remove()
 
-    def _check_merge_allowed(self):
+    def _check_merge_allowed(self, adapter_names: Optional[list[str]] = None):
         """Verify that the configuration supports merging.
 
         Currently gptq quantization and replicated layers do not support merging.
         """
-        super()._check_merge_allowed()
+        super()._check_merge_allowed(adapter_names=adapter_names)
         if getattr(self.model, "quantization_method", None) == "gptq":
             raise ValueError("Cannot merge LORA layers when the model is gptq quantized")
         if self.peft_config.get("layer_replication"):
@@ -745,6 +899,19 @@ class LoraModel(BaseTuner):
             raise ValueError(
                 "Cannot add weighted adapters if they target the same module with modules_to_save, but found "
                 f"{len(problematic_wrappers)} such instance(s)."
+            )
+
+        trainable_token_configs = [
+            self.peft_config[adapter].trainable_token_indices
+            for adapter in adapters
+            if self.peft_config[adapter].trainable_token_indices is not None
+        ]
+        if len(trainable_token_configs) > 1:
+            # Note that this is overly conservative, technically it is possible to have trainable token layers that
+            # target different layers and it is also technically possible to have trainable token layers that target
+            # the same layer but different indices but this is simply not yet implemented.
+            raise ValueError(
+                "Cannot add weighted adapters when more than one source adapter has trainable_token_indices"
             )
 
         # if there is only one adapter, we can only use linear merging
@@ -818,6 +985,9 @@ class LoraModel(BaseTuner):
         svd_driver: str | None = None,
         density: float | None = None,
         majority_sign_method: Literal["total", "frequency"] = "total",
+        svd_lowrank: bool = False,
+        svd_lowrank_q: int | None = None,
+        svd_lowrank_niter: int = 2,
     ) -> None:
         """
         This method adds a new adapter by merging the given adapters with the given weights.
@@ -860,6 +1030,19 @@ class LoraModel(BaseTuner):
             majority_sign_method (`str`):
                 The method, should be one of ["total", "frequency"], to use to get the magnitude of the sign values.
                 Should be used with [`ties`, `ties_svd`, `dare_ties`, `dare_ties_svd`]
+            svd_lowrank (`bool`, *optional*):
+                Whether to use the randomized `torch.svd_lowrank` instead of `torch.linalg.svd` for the SVD based
+                combination types. This is much faster on large layers, since only the leading singular vectors are
+                computed. The result depends on the random number generator, so seed it for reproducible merges.
+                `svd_full_matrices` and `svd_driver` are ignored when this is enabled. Defaults to False.
+            svd_lowrank_q (`int`, *optional*):
+                Size of the subspace used by `torch.svd_lowrank`, must be at least the rank of the output adapter. If
+                None, the sum of the ranks of the merged adapters is used (but at least the output rank), capped at the
+                size of the layer. For `combination_type="svd"`, this default gives the same result as
+                `torch.linalg.svd` up to floating point precision, since the summed delta weight cannot have a higher
+                rank. Defaults to None.
+            svd_lowrank_niter (`int`, *optional*):
+                Number of subspace iterations performed by `torch.svd_lowrank`. Defaults to 2.
         """
 
         if adapter_name in list(self.peft_config.keys()):
@@ -870,7 +1053,17 @@ class LoraModel(BaseTuner):
             combination_type=combination_type,
             svd_rank=svd_rank,
         )
+        if svd_lowrank and svd_lowrank_q is not None and svd_lowrank_q < new_rank:
+            raise ValueError(
+                f"svd_lowrank_q ({svd_lowrank_q}) must be at least the rank of the merged adapter ({new_rank})."
+            )
 
+        trainable_token_configs = [
+            self.peft_config[adapter].trainable_token_indices
+            for adapter in adapters
+            if self.peft_config[adapter].trainable_token_indices is not None
+        ]
+        modules_to_save = [name for adapter in adapters for name in self.peft_config[adapter].modules_to_save or []]
         # The scaling of each source adapter is already folded into the combined lora_A/lora_B weights below, so the
         # new adapter must have a scaling of exactly 1. With lora_alpha == r this only holds when use_rslora=False
         # (otherwise scaling would be r / sqrt(r) = sqrt(r)), so don't inherit use_rslora from adapters[0].
@@ -881,10 +1074,24 @@ class LoraModel(BaseTuner):
             use_rslora=False,
             lora_bias=any(self.peft_config[adapter].lora_bias for adapter in adapters),
             target_modules=new_target_modules,
+            modules_to_save=list(dict.fromkeys(modules_to_save)) or None,
+            trainable_token_indices=trainable_token_configs[0] if trainable_token_configs else None,
             alpha_pattern={},
             rank_pattern={},
         )
         self.inject_adapter(self.model, adapter_name)
+
+        # Give the new adapter the trained modules_to_save / trainable tokens of the source adapter that has them
+        for module in self.model.modules():
+            if isinstance(module, AuxiliaryTrainingWrapper):
+                source = next((adapter for adapter in adapters if adapter in module._adapters), None)
+                if source is not None:
+                    # the load map is empty if the new adapter has no copy in this wrapper
+                    load_map = module.adapter_state_dict_load_map(adapter_name)
+                    state_dict = module.adapter_state_dict(source, module.state_dict())
+                    module.load_state_dict(
+                        {load_map[k]: v for k, v in state_dict.items() if k in load_map}, strict=False
+                    )
 
         # Do we really need that?
         _freeze_adapter(self.model, adapter_name)
@@ -944,6 +1151,9 @@ class LoraModel(BaseTuner):
                         svd_clamp,
                         full_matrices=svd_full_matrices,
                         driver=svd_driver,
+                        lowrank=svd_lowrank,
+                        lowrank_q=svd_lowrank_q,
+                        lowrank_niter=svd_lowrank_niter,
                     )
                 elif combination_type in ["linear", "ties", "dare_linear", "dare_ties", "magnitude_prune"]:
                     target_lora_A.data, target_lora_B.data = self._generalized_task_arithmetic_weighted_adapter(
@@ -972,6 +1182,9 @@ class LoraModel(BaseTuner):
         clamp=None,
         full_matrices=True,
         driver=None,
+        lowrank=False,
+        lowrank_q=None,
+        lowrank_niter=2,
     ):
         valid_adapters = []
         valid_weights = []
@@ -1008,7 +1221,15 @@ class LoraModel(BaseTuner):
             delta_weight = delta_weight.T
 
         # based on https://github.com/kohya-ss/sd-scripts/blob/main/networks/svd_merge_lora.py#L114-L131
-        U, S, Vh = torch.linalg.svd(delta_weight, full_matrices=full_matrices, driver=driver)
+        if lowrank:
+            if lowrank_q is None:
+                # for combination_type="svd", the weighted sum has rank <= sum(r), so this upper bound for q should give good precision
+                lowrank_q = max(sum(target.r[adapter] for adapter in valid_adapters), new_rank)
+                lowrank_q = min(lowrank_q, *delta_weight.shape)
+            U, S, V = torch.svd_lowrank(delta_weight, q=lowrank_q, niter=lowrank_niter)
+            Vh = V.mT
+        else:
+            U, S, Vh = torch.linalg.svd(delta_weight, full_matrices=full_matrices, driver=driver)
         U = U[:, :new_rank]
         S = S[:new_rank]
         U = U @ torch.diag(S)
@@ -1122,6 +1343,9 @@ class LoraModel(BaseTuner):
                 tensors_lora[name] = torch.cat(
                     [output_state_dict[name], -mutated_init_state_dict[".".join(name.split(".")[1:])]], dim=1
                 )
+            elif "lora_" not in name:
+                # weights that are not part of the LoRA update, e.g. modules_to_save, are kept as they are
+                tensors_lora[name] = output_state_dict[name]
 
         return tensors_lora
 
@@ -1156,6 +1380,7 @@ class LoraModel(BaseTuner):
 
         state_dict = {renamed_dora_weights(k): v for k, v in state_dict.items()}
         peft_model_state_dict = super()._remap_adapter_state_dict_for_load(model, config, adapter_name, state_dict)
+        _prepare_tied_lora_state_dict_for_load(model, config, adapter_name, peft_model_state_dict)
 
         # Before PEFT 0.22.0, the out_proj delta weight of MultiheadAttention was applied twice (#3774). To keep the
         # outputs of these adapters unchanged, lora_B is doubled and the version is updated so this happens only once.
@@ -1385,6 +1610,15 @@ class LoraModel(BaseTuner):
             peft_config (LoraConfig) -- The configuration of the Lora model.
             tied_weight_keys (list[str]) -- Contains the layers tied to the embedding layer.
         """
+        init_lora_weights = peft_config.init_lora_weights
+        if isinstance(init_lora_weights, str):
+            init_lora_weights = init_lora_weights.lower()
+        if init_lora_weights not in _INIT_LORA_WEIGHTS_COMPATIBLE_WITH_TYING:
+            raise ValueError(
+                f"init_lora_weights='{peft_config.init_lora_weights}' is not supported with ensure_weight_tying=True "
+                "when the tied layers are targeted, as it would untie the LoRA weights or modify the shared base weight."
+            )
+
         tied_weight_keys = set(tied_weight_keys)
         peft_config.target_modules_to_tie = tied_weight_keys
 

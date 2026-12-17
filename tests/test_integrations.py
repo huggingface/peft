@@ -13,17 +13,14 @@
 # limitations under the License.
 
 import re
-import runpy
-from importlib import import_module
 
-import packaging.version
 import pytest
 import torch
 import transformers
 from torch import nn
 from transformers import AutoModelForCausalLM, AutoModelForImageTextToText
 
-from peft import LoraConfig, PeftModel, get_peft_model, import_utils
+from peft import LoraConfig, PeftModel, get_peft_model
 from peft.tuners import lora
 from peft.utils import infer_device
 from peft.utils.integrations import init_empty_weights, skip_init_on_device
@@ -110,17 +107,22 @@ class TestInitEmptyWeights:
         assert all(p.device == expected for p in mlp1.parameters())
 
 
-@pytest.mark.skipif(
-    packaging.version.parse(transformers.__version__) < packaging.version.parse("5.4.0"),
-    reason="PEFT weight conversion is fixed in transformers 5.4.0",
-)
 class TestTransformersV5:
     """Unit tests intended to test proper working of PEFT with Transformers v5"""
 
     torch_device = infer_device()
 
     @pytest.fixture
-    def expected_logits(self):
+    def model_dtype(self):
+        # float16 is much slower than float32 on CPU for some ops, e.g. the baddbmm that folds the LoRA factors into
+        # the expert weights here. These tests only check the logits of the converted weights, so the dtype of the
+        # forward pass is irrelevant; on accelerators, keep the dtype of the checkpoint.
+        if self.torch_device == "cpu":
+            return torch.float32
+        return torch.float16
+
+    @pytest.fixture
+    def expected_logits(self, model_dtype):
         # original logits were:
         # tensor([[[ 0.2676,  0.3870,  0.2956,  ...,  0.4624,  0.1966,  0.2539],
         #          [-0.6706, -0.0969, -0.6240,  ..., -0.0201,  0.7099, -0.3099],
@@ -136,10 +138,10 @@ class TestTransformersV5:
                 [-0.6706, -0.0969, -0.6240],
                 [0.0663, 0.1653, 0.7189],
             ]
-        ).to(device=self.torch_device, dtype=torch.float16)
+        ).to(device=self.torch_device, dtype=model_dtype)
         return expected_logits_0_to_3
 
-    def test_mixtral_v4_lora_weight_conversion_transformers_load_adapter(self, expected_logits):
+    def test_mixtral_v4_lora_weight_conversion_transformers_load_adapter(self, expected_logits, model_dtype):
         # Load a PEFT adapter trained with transformers v4 on Mixtral, which now has converted weights (MoE), using the
         # Transformers integration (model.load_adapter).
         inputs = torch.arange(10).view(1, -1).to(device=self.torch_device)
@@ -147,7 +149,7 @@ class TestTransformersV5:
         lora_id = "peft-internal-testing/mixtral-pre-v5-lora"
 
         with hub_online_once(model_id):
-            model = AutoModelForCausalLM.from_pretrained(model_id)
+            model = AutoModelForCausalLM.from_pretrained(model_id, dtype=model_dtype)
 
         # test AutoModel.load_adapter
         model.load_adapter(lora_id)
@@ -159,7 +161,7 @@ class TestTransformersV5:
         atol, rtol = 1e-3, 1e-4
         assert torch.allclose(output[0, :3, :3], expected_logits, atol=atol, rtol=rtol)
 
-    def test_mixtral_v4_lora_weight_conversion_peft_model_from_pretrained(self, expected_logits):
+    def test_mixtral_v4_lora_weight_conversion_peft_model_from_pretrained(self, expected_logits, model_dtype):
         # Load a PEFT adapter trained with transformers v4 on Mixtral, which now has converted weights (MoE), using
         # PeftModel.from_pretrained
         inputs = torch.arange(10).view(1, -1).to(device=self.torch_device)
@@ -167,7 +169,7 @@ class TestTransformersV5:
         lora_id = "peft-internal-testing/mixtral-pre-v5-lora"
 
         with hub_online_once(model_id):
-            model = AutoModelForCausalLM.from_pretrained(model_id).to(self.torch_device)
+            model = AutoModelForCausalLM.from_pretrained(model_id, dtype=model_dtype).to(self.torch_device)
 
         # test PeftModel.from_pretrained
         model = PeftModel.from_pretrained(model, lora_id)
@@ -178,14 +180,14 @@ class TestTransformersV5:
         atol, rtol = 1e-3, 1e-4
         assert torch.allclose(output[0, :3, :3], expected_logits, atol=atol, rtol=rtol)
 
-    def test_mixtral_v4_lora_weight_conversion_peft_model_load_adapter(self, expected_logits):
+    def test_mixtral_v4_lora_weight_conversion_peft_model_load_adapter(self, expected_logits, model_dtype):
         # Same as the previous test, but using PeftModel.load_adapter
         inputs = torch.arange(10).view(1, -1).to(device=self.torch_device)
         model_id = "hf-internal-testing/Mixtral-tiny"
         lora_id = "peft-internal-testing/mixtral-pre-v5-lora"
 
         with hub_online_once(model_id):
-            model = AutoModelForCausalLM.from_pretrained(model_id).to(self.torch_device)
+            model = AutoModelForCausalLM.from_pretrained(model_id, dtype=model_dtype).to(self.torch_device)
 
         # create a PeftModel instance
         model = get_peft_model(model, LoraConfig(target_modules=["q_proj"]))
@@ -198,21 +200,21 @@ class TestTransformersV5:
         atol, rtol = 1e-3, 1e-4
         assert torch.allclose(output[0, :3, :3], expected_logits, atol=atol, rtol=rtol)
 
-    def test_mixtral_save_load_roundtrip(self, expected_logits, tmp_path):
+    def test_mixtral_save_load_roundtrip(self, expected_logits, model_dtype, tmp_path):
         # Load the v4 checkpoint with PEFT, save it (now v5 format) and load it again
         inputs = torch.arange(10).view(1, -1).to(device=self.torch_device)
         model_id = "hf-internal-testing/Mixtral-tiny"
         lora_id = "peft-internal-testing/mixtral-pre-v5-lora"
 
         with hub_online_once(model_id):
-            model = AutoModelForCausalLM.from_pretrained(model_id).to(self.torch_device)
+            model = AutoModelForCausalLM.from_pretrained(model_id, dtype=model_dtype).to(self.torch_device)
 
         model = PeftModel.from_pretrained(model, lora_id)
         model.save_pretrained(tmp_path)
         del model
 
         with hub_online_once(model_id):
-            model = AutoModelForCausalLM.from_pretrained(model_id).to(self.torch_device)
+            model = AutoModelForCausalLM.from_pretrained(model_id, dtype=model_dtype).to(self.torch_device)
         model = PeftModel.from_pretrained(model, tmp_path)
 
         with torch.inference_mode():
@@ -222,13 +224,13 @@ class TestTransformersV5:
         atol, rtol = 1e-3, 1e-4
         assert torch.allclose(output[0, :3, :3], expected_logits, atol=atol, rtol=rtol)
 
-    def test_add_lora_to_mixtral_v5_works(self):
+    def test_add_lora_to_mixtral_v5_works(self, model_dtype):
         # Ensure that using LoRA directly with a v5 model still works
         inputs = torch.arange(10).view(1, -1).to(device=self.torch_device)
         model_id = "hf-internal-testing/Mixtral-tiny"
 
         with hub_online_once(model_id):
-            model = AutoModelForCausalLM.from_pretrained(model_id).to(self.torch_device)
+            model = AutoModelForCausalLM.from_pretrained(model_id, dtype=model_dtype).to(self.torch_device)
         with torch.inference_mode():
             output_base = model(inputs).logits
 
@@ -563,39 +565,3 @@ class TestTransformersV5:
 
         assert torch.allclose(logits_before, logits_after, atol=1e-5, rtol=1e-5)
         assert set(reloaded.targeted_parameter_names) == set(peft_model.targeted_parameter_names)
-
-
-class TestPackageVersionDeprecations:
-    @pytest.mark.parametrize(
-        ("version", "num_expected_warnings"),
-        [("4.57.0", 1), ("5.5.0", 1), ("5.6.0.dev0", 0), ("5.6.0", 0)],
-    )
-    def test_transformers_deprecation_warning(self, monkeypatch, recwarn, version, num_expected_warnings):
-        transformers = import_module("transformers")
-        monkeypatch.setattr(transformers, "__version__", version)
-
-        runpy.run_path(import_utils.__file__)
-
-        matching = [
-            warning
-            for warning in recwarn
-            if issubclass(warning.category, FutureWarning) and ("Support for Transformers" in str(warning.message))
-        ]
-        assert len(matching) == num_expected_warnings
-
-    @pytest.mark.parametrize(
-        ("version", "num_expected_warnings"),
-        [("1.13.3", 1), ("2.5.0", 1), ("2.6.0", 0), ("2.15.0", 0)],
-    )
-    def test_torch_deprecation_warning(self, monkeypatch, recwarn, version, num_expected_warnings):
-        torch = import_module("torch")
-        monkeypatch.setattr(torch, "__version__", version)
-
-        runpy.run_path(import_utils.__file__)
-
-        matching = [
-            warning
-            for warning in recwarn
-            if issubclass(warning.category, FutureWarning) and ("Support for PyTorch" in str(warning.message))
-        ]
-        assert len(matching) == num_expected_warnings

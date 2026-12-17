@@ -91,6 +91,38 @@ Disadvantages of half precision adapter:
 
 Note that for most use cases, overall runtime and memory cost will be determined by the size of the base model and by the dataset, while the dtype of the PEFT adapter will only have a small impact.
 
+### LoRA weight tying with float16 or bfloat16 models
+
+When targeting tied layers like `embed_tokens` and `lm_head` with `ensure_weight_tying=True` (see the [weight tying section](../package_reference/lora#weight-tying)), the LoRA weights of `lm_head` are views of the LoRA weights of `embed_tokens`. With PEFT <= v0.22, upcasting the adapter weights of a float16 or bfloat16 model to float32 (the default, see above) silently untied these weights, so both layers were trained separately. Since PEFT v1.0, the weights stay tied.
+
+If you load an adapter that was trained this way, PEFT warns that the LoRA weights of `lm_head` "have diverged" from those of `embed_tokens`. To reproduce the outputs of the trained adapter, these weights are then loaded untied. If you need them to be tied, train the adapter again with a recent PEFT version.
+
+Untied weights do not necessarily round-trip to bitwise-identical logits. For example, a weight may retain transposed strides after it stops sharing storage, whereas safetensors stores it contiguously. Different layouts can change floating-point rounding even when the weight values are the same. Low-memory loading can also round adapter weights through the base model's dtype before upcasting them again.
+
+Please note the following limitations of LoRA weight tying:
+
+- Since the LoRA weights of `lm_head` are views of the LoRA weights of `embed_tokens`, they are separate `nn.Parameter`s that share the same storage. Optimizers that keep a state per parameter, like Adam or AdamW, therefore keep two states for the same weights and update them twice per step. As a result, training is not exactly equivalent to training a single tied weight. Optimizers without state, like plain SGD, are not affected.
+- Only `init_lora_weights=True`, `False`, `"gaussian"`, and `"nora"` are supported. Other initialization methods would untie the LoRA weights or modify the shared base weight, so they raise an error.
+
+### Running a model in float16 on CPU can be much slower
+
+If you run a model that was loaded in float16 (fp16) on the CPU, the forward pass can be much slower than for the same model loaded in float32 (fp32). How large the difference is depends on the ops the model uses, as PyTorch's CPU kernels are not equally well optimized for all dtypes. For a Mixtral model with LoRA on the fused expert parameters, for instance, a forward pass took 18 s in fp16 but 0.8 s in fp32 on the same CPU. The time there is spent in `baddbmm`, which folds the low-rank product into the full expert weights on every forward pass and is about 20x slower in fp16 than in fp32 or bfloat16 (bf16); ops like `linear` or elementwise additions are barely affected.
+
+This can also happen implicitly: if the checkpoint on the Hub stores `torch_dtype: float16`, then loading it without passing a dtype gives you an fp16 model, even on CPU. Pass the dtype explicitly to avoid this:
+
+```python
+import torch
+from transformers import AutoModelForCausalLM
+
+# implicitly fp16 on CPU if the checkpoint is stored in fp16 -> slow
+model = AutoModelForCausalLM.from_pretrained(model_id)
+
+# explicitly fp32 -> much faster on CPU
+model = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.float32)
+```
+
+If you want to save memory and bfloat16 (bf16) is precise enough for your use case, use that instead -- bf16 is the reduced precision dtype for which PyTorch has optimized CPU kernels.
+
 ## Training runs but the model does not improve
 
 If training appears healthy (the loss goes down, checkpoints are saved without errors) but the resulting model performs no better than the base model, check whether the trainable parameters actually changed during training:
@@ -144,6 +176,34 @@ Any `target_modules` entry that does not correspond to a module in the model is 
 
 > [!TIP]
 > This issue affects all PEFT methods that use `target_modules` (LoRA, LoHa, IA³, etc.), not just LoRA. The diagnostic steps are the same regardless of the method. If you are unsure which module names a given architecture uses, check the model's documentation or inspect `model.named_modules()` before configuring the adapter.
+
+### The model never learns to generate a special token
+
+Some checkpoints contain special tokens that were never trained, for instance the tags of a chat template like `<tool_call>`. Their input embedding rows are often, but not always, zero: untrained tokens may keep a random initialization. Their output embedding (`lm_head`) rows are often identical to those of many other untrained tokens. Most PEFT methods keep both layers frozen, so the model cannot learn to generate such a token: tokens with identical output embedding rows always receive identical logits. The training loss still decreases, because the rest of the sequence is learned. For an example of near-zero input rows, see the tool-call tags in Qwen2.5-Coder-7B-Instruct.
+
+By passing `runtime_checks="warn"` (or `"raise"`) to [`get_peft_model`], PEFT can look for this during the first training batches and report the affected token ids. The check only works if the input embedding rows of these tokens are (near) zero. It is off by default and adds a small runtime overhead to the first training batches only. To fix it, make the rows of these tokens trainable with `trainable_token_indices`. Since the trainable rows start from the current values, initialize them first, e.g. with the mean embedding of a related text:
+
+```python
+tokens = ["<tool_call>", "</tool_call>"]
+token_ids = tokenizer.convert_tokens_to_ids(tokens)
+
+input_embeddings = base_model.get_input_embeddings().weight
+output_embeddings = base_model.get_output_embeddings().weight
+with torch.no_grad():
+    for token_id, text in zip(token_ids, ["tool call", "end of tool call"]):
+        text_ids = tokenizer.encode(text, add_special_tokens=False)
+        input_embeddings[token_id] = input_embeddings[text_ids].mean(0)
+        output_embeddings[token_id] = output_embeddings[text_ids].mean(0)
+
+lora_config = LoraConfig(..., trainable_token_indices={"embed_tokens": token_ids, "lm_head": token_ids})
+peft_model = get_peft_model(base_model, lora_config)
+```
+
+The check treats an embedding output with `grad_fn` as trainable. However, a trainable transformation can preserve zero vectors: for example, an OFT rotation or HiRA elementwise scaling produces an output with `grad_fn`, yet a zero row stays zero. In general, trainable parameters do not guarantee that a zero input vector can become nonzero. For these zero-preserving transformations, the check skips inspection and removes itself without reporting when its batch budget expires.
+
+The `lm_head` entry is only needed if the output embedding is not tied to the input embedding, otherwise trainable tokens keep the tied layer updated automatically. Alternatively, or if you're not using LoRA, add the embedding layers to `target_modules` or `modules_to_save` if the PEFT method supports it, see [Extending the vocabulary](#extending-the-vocabulary).
+
+Some inference engines do not load trainable tokens from a LoRA checkpoint. In that case, merge the adapter into the base model with [`~LoraModel.merge_and_unload`] before serving it.
 
 ## Bad results from a loaded PEFT model
 

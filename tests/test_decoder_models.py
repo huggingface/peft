@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import json
-import platform
 import tempfile
 from unittest.mock import Mock, call, patch
 
@@ -854,6 +853,18 @@ class TestDecoderModels(PeftCommonTester):
 
     @pytest.mark.parametrize("model_id", PEFT_DECODER_MODELS_TO_TEST)
     @pytest.mark.parametrize("config_cls,config_kwargs", ALL_CONFIGS)
+    def test_zero_embedding_check(self, model_id, config_cls, config_kwargs):
+        _skip_if_not_conv1d_supported(model_id, config_cls)
+        self._test_zero_embedding_check(model_id, config_cls, config_kwargs.copy())
+
+    @pytest.mark.parametrize("model_id", PEFT_DECODER_MODELS_TO_TEST)
+    @pytest.mark.parametrize("config_cls,config_kwargs", ALL_CONFIGS)
+    def test_zero_embedding_check_modules_to_save(self, model_id, config_cls, config_kwargs):
+        _skip_if_not_conv1d_supported(model_id, config_cls)
+        self._test_zero_embedding_check_modules_to_save(model_id, config_cls, config_kwargs.copy())
+
+    @pytest.mark.parametrize("model_id", PEFT_DECODER_MODELS_TO_TEST)
+    @pytest.mark.parametrize("config_cls,config_kwargs", ALL_CONFIGS)
     def test_training_decoders_layer_indexing(self, model_id, config_cls, config_kwargs):
         self._test_training_layer_indexing(model_id, config_cls, config_kwargs.copy())
 
@@ -908,6 +919,15 @@ class TestDecoderModels(PeftCommonTester):
     def test_weighted_combination_of_adapters(self, model_id, config_cls, config_kwargs):
         config_kwargs = set_init_weights_false(config_cls, config_kwargs)
         self._test_weighted_combination_of_adapters(model_id, config_cls, config_kwargs.copy())
+
+    @pytest.mark.parametrize("model_id", PEFT_DECODER_MODELS_TO_TEST)
+    @pytest.mark.parametrize("config_cls,config_kwargs", ALL_CONFIGS)
+    def test_weighted_combination_of_adapters_multiple_trainable_tokens_raises(
+        self, model_id, config_cls, config_kwargs
+    ):
+        self._test_weighted_combination_of_adapters_multiple_trainable_tokens_raises(
+            model_id, config_cls, config_kwargs.copy()
+        )
 
     @pytest.mark.parametrize("model_id", PEFT_DECODER_MODELS_TO_TEST)
     @pytest.mark.parametrize("config_cls,config_kwargs", ALL_CONFIGS)
@@ -984,14 +1004,6 @@ class TestDecoderModels(PeftCommonTester):
     @pytest.mark.parametrize("config_cls,config_kwargs", ALL_CONFIGS)
     def test_passing_input_embeds_works(self, model_id, config_cls, config_kwargs):
         _skip_if_not_conv1d_supported(model_id, config_cls)
-        if (platform.system() == "Darwin") and (config_cls == PrefixTuningConfig):
-            # the error is:
-            # > RuntimeError: unsupported operation: more than one element of the written-to tensor refers to a single
-            # > memory location. Please clone() the tensor before performing the operation.
-            # in transformers sdpa_mask_older_torch. As we (currently) cannot upgrade PyTorch on MacOS GH runners, we're
-            # stuck with this error.
-            # TODO: remove if torch can be upgraded on MacOS or if MacOS CI is removed
-            pytest.skip("Prefix tuning fails on MacOS in this case, not worth fixing")
         self._test_passing_input_embeds_works("", model_id, config_cls, config_kwargs.copy())
 
     def test_lora_layer_replication(self):
@@ -1053,6 +1065,39 @@ class TestDecoderModels(PeftCommonTester):
             x = torch.tensor([[1, 2, 3]])
             # does not raise
             model(x)
+
+    def test_prefix_tuning_cpu_and_disk_offload(self, tmp_path):
+        # See 3619: when the device map only contains CPU and disk entries, there is no accelerator to place the prefix
+        # cache on, and the forward pass of the offloaded model used to raise a StopIteration in get_layer_device_map.
+        # Comparing its logits with those of the non-offloaded model is only a sanity check on top of that.
+        model_id = "peft-internal-testing/tiny-random-OPTForCausalLM"
+        device_map = {
+            "model.decoder.embed_tokens": "cpu",
+            "model.decoder.embed_positions": "cpu",
+            "model.decoder.final_layer_norm": "cpu",
+            "model.decoder.layers.0": "cpu",
+            "model.decoder.layers.1": "cpu",
+            "model.decoder.layers.2": "cpu",
+            "model.decoder.layers.3": "disk",
+            "model.decoder.layers.4": "disk",
+            "lm_head": "cpu",
+        }
+        with hub_online_once(model_id):
+            base_model = AutoModelForCausalLM.from_pretrained(model_id)
+            offloaded_base_model = AutoModelForCausalLM.from_pretrained(
+                model_id, device_map=device_map, offload_folder=tmp_path
+            )
+        model = get_peft_model(base_model, PrefixTuningConfig(num_virtual_tokens=10, task_type="CAUSAL_LM"))
+        offloaded_model = get_peft_model(
+            offloaded_base_model, PrefixTuningConfig(num_virtual_tokens=10, task_type="CAUSAL_LM")
+        )
+        offloaded_model.prompt_encoder.load_state_dict(model.prompt_encoder.state_dict())
+
+        x = torch.tensor([[1, 2, 3]])
+        with torch.no_grad():
+            expected = model(x).logits
+            actual = offloaded_model(x).logits  # raised StopIteration before the fix
+        torch.testing.assert_close(actual, expected)
 
     def test_prefix_tuning_offsets_position_ids_in_forward(self, monkeypatch):
         # Regression: RoPE models need position_ids offset for prefix tuning.
@@ -1357,7 +1402,7 @@ class TestDecoderModels(PeftCommonTester):
                     "input_ids": input_ids,
                     "attention_mask": attention_mask_4d,
                     "cache_position": cache_position.clone(),
-                    get_transformers_cache_name(): DynamicCache(),
+                    get_transformers_cache_name(): DynamicCache(config=base.config),
                 }
 
             model.base_model_prepare_inputs_for_generation = fake_prepare_inputs_for_generation

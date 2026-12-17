@@ -31,7 +31,8 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, set_seed
 from transformers.testing_utils import ColoredFormatter, Colors
 
 from peft import LoraConfig, get_peft_model
-from peft.import_utils import is_transformers_ge_v5_4_0, is_transformers_ge_v5_13_0
+from peft.import_utils import is_transformers_ge_v5_13_0
+from peft.utils import infer_device
 
 
 TINY_MODEL_ID = "peft-internal-testing/zephyr-smol_llama-100m-sft-full"
@@ -115,7 +116,8 @@ def init_test_logger(rank):
 
 
 def main(model_id: str, target_modules: list[str]):
-    dist.init_process_group(backend="nccl")
+    device_type = infer_device()
+    dist.init_process_group(backend="xccl" if device_type == "xpu" else "nccl")
     rank = dist.get_rank()
     logger = init_test_logger(rank)
     set_seed(42)
@@ -126,8 +128,8 @@ def main(model_id: str, target_modules: list[str]):
     )
     config = model.config
 
-    torch.cuda.set_device(rank)
-    device = torch.device("cuda", rank)
+    getattr(torch, device_type).set_device(rank)
+    device = torch.device(device_type, rank)
     model = model.to(device)
 
     lora_config = LoraConfig(r=4, target_modules=target_modules)
@@ -268,7 +270,4 @@ if __name__ == "__main__":
         help="List of target modules for LoRA adaptation",
     )
     args = parser.parse_args()
-    if not is_transformers_ge_v5_4_0:
-        print("This test requires transformers v5.4.0 or higher")
-    else:
-        main(model_id=args.model_id, target_modules=args.target_modules)
+    main(model_id=args.model_id, target_modules=args.target_modules)
