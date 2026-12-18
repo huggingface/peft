@@ -2816,6 +2816,14 @@ class TestPeftCustomModel(PeftCommonTester):
         config_kwargs = set_init_weights_false(config_cls, config_kwargs)
         self._test_merge_layers_load_state_dict(model_id, config_cls, config_kwargs)
 
+    @pytest.mark.parametrize(
+        "test_name, model_id, config_cls, config_kwargs",
+        [case for case in TEST_CASES if case[1] == "EmbConv1D" and "emb" in case[3].get("target_modules", [])],
+    )
+    def test_save_merged_embedding_layers(self, test_name, model_id, config_cls, config_kwargs):
+        config_kwargs = set_init_weights_false(config_cls, config_kwargs)
+        self._test_save_merged_embedding_layers(model_id, config_cls, config_kwargs)
+
     @pytest.mark.parametrize("test_name, model_id, config_cls, config_kwargs", TEST_CASES)
     def test_merge_layers_is_idempotent(self, test_name, model_id, config_cls, config_kwargs):
         _skip_if_merging_not_supported(model_id, config_cls, config_kwargs)
@@ -5307,6 +5315,207 @@ class TestPeftCustomModel(PeftCommonTester):
         assert "library_name: peft" in model_card
         # rough check that the model card is pre-filled
         assert len(model_card) > 1000
+
+    # test_save_merged_embedding_layers covers all methods in the test matrix. This test saves and reloads an actual
+    # checkpoint of a transformers model. Constrained OFT is included because it projects its adapter weights in place
+    # while computing the update, so saving must not touch those weights either.
+    @pytest.mark.parametrize(
+        "config_cls, kwargs",
+        [(LoraConfig, {"r": 2, "lora_alpha": 2}), (OFTConfig, {"oft_block_size": 4, "coft": True})],
+    )
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+    @torch.no_grad()
+    def test_save_merged_embedding(self, tmp_path, config_cls, kwargs, dtype):
+        # Regression for #4215: loading the adapter must apply its update exactly once.
+        torch.manual_seed(0)
+        base = get_tiny_llama().to(dtype)
+        fresh = copy.deepcopy(base)
+        original = fresh.get_input_embeddings().weight
+        config = config_cls(target_modules=["embed_tokens"], **set_init_weights_false(config_cls, kwargs))
+        model = get_peft_model(base, config).eval()
+        model.merge_adapter()
+        layer = model.get_input_embeddings()
+        assert not torch.allclose(layer.weight, original)
+        inputs = torch.arange(8)[None]
+        expected = model(inputs).logits
+
+        def merge_caches():
+            return getattr(layer, "_caches", {}), getattr(layer, "_base_weight_before_merge", None)
+
+        before = copy.deepcopy(model.state_dict())
+        parameters = dict(model.named_parameters())
+        pointers = {key: value.untyped_storage().data_ptr() for key, value in model.state_dict().items()}
+        caches = copy.deepcopy(merge_caches())
+        for save_embedding_layers in ("auto", True):
+            model.save_pretrained(tmp_path, save_embedding_layers=save_embedding_layers)
+            saved = safe_load_file(tmp_path / "adapter_model.safetensors")
+            recovered = saved["base_model.model.model.embed_tokens.base_layer.weight"]
+            current = model.state_dict()
+            torch.testing.assert_close(current, before, rtol=0, atol=0)
+            assert {key: value.untyped_storage().data_ptr() for key, value in current.items()} == pointers
+            assert all(model.get_parameter(name) is param for name, param in parameters.items())
+            assert layer.merged_adapters == ["default"]
+            torch.testing.assert_close(merge_caches(), caches, rtol=0, atol=0)
+            assert torch.equal(model(inputs).logits, expected)
+
+            if dtype == torch.float32:
+                torch.testing.assert_close(recovered, original)
+                loaded = PeftModel.from_pretrained(copy.deepcopy(fresh), tmp_path).eval()
+                torch.testing.assert_close(loaded(inputs).logits, expected)
+
+        # BF16 merge rounding can lose information. The checkpoint must match the tuner's own unmerge.
+        model.unmerge_adapter()
+        torch.testing.assert_close(recovered, layer.weight, rtol=0, atol=0)
+
+    @pytest.mark.parametrize("target", ["embed_tokens", "model.embed_tokens"])
+    def test_save_merged_embedding_state_dict(self, target):
+        torch.manual_seed(0)
+        config = LoraConfig(target_modules=[target], r=2, lora_alpha=2, init_lora_weights=False)
+        model = get_peft_model(get_tiny_llama(), config)
+        model.add_adapter("other", copy.deepcopy(config))
+        layer = model.get_input_embeddings()
+        key = "base_model.model.model.embed_tokens.base_layer.weight"
+        snapshot = copy.deepcopy(model.state_dict())
+        original = snapshot[key].clone()
+        assert torch.equal(get_peft_model_state_dict(model, save_embedding_layers=True)[key], original)
+
+        model.merge_adapter(adapter_names=["other", "default"])
+        merged = layer.weight.detach().clone()
+        assert key not in get_peft_model_state_dict(model, save_embedding_layers=False)
+        for state in (None, model.state_dict()):
+            saved = get_peft_model_state_dict(model, state_dict=state, save_embedding_layers=True)
+            torch.testing.assert_close(saved[key], original)
+            assert layer.merged_adapters == ["other", "default"]
+            assert torch.equal(layer.weight, merged)
+        # An independently supplied snapshot is authoritative, even if the live model is now merged.
+        for supplied in (snapshot, copy.deepcopy(model.state_dict())):
+            expected = supplied[key].clone()
+            with pytest.warns(PeftWarning, match="unmerged.*state_dict"):
+                saved = get_peft_model_state_dict(model, state_dict=supplied, save_embedding_layers=True)
+            assert torch.equal(saved[key], expected)
+            assert torch.equal(supplied[key], expected)
+        assert torch.equal(layer.weight, merged)
+
+    @pytest.mark.parametrize("both_merged", [False, True])
+    def test_save_merged_embedding_tied(self, both_merged):
+        torch.manual_seed(0)
+        base = get_tiny_llama()
+        base.lm_head.weight = base.get_input_embeddings().weight
+        original = base.lm_head.weight.detach().clone()
+        config = LoraConfig(target_modules=["embed_tokens", "lm_head"], r=2, lora_alpha=2, init_lora_weights=False)
+        model = get_peft_model(base, config)
+        if both_merged:
+            model.merge_adapter()
+        else:
+            model.get_input_embeddings().merge()
+        merged = base.lm_head.weight.detach().clone()
+        saved = get_peft_model_state_dict(model, save_embedding_layers=True)
+        for name in ("model.embed_tokens", "lm_head"):
+            torch.testing.assert_close(saved[f"base_model.model.{name}.base_layer.weight"], original)
+        assert base.lm_head.weight is model.get_input_embeddings().weight
+        assert torch.equal(base.lm_head.weight, merged)
+
+    def test_save_merged_embedding_legacy_tp(self, monkeypatch):
+        tensor_parallel = pytest.importorskip("transformers.integrations.tensor_parallel")
+
+        from peft.utils.integrations import TpInfo
+
+        torch.manual_seed(0)
+        base = get_tiny_llama()
+        model = get_peft_model(base, LoraConfig(target_modules=["embed_tokens"], init_lora_weights=False))
+        model.merge_adapter()
+        key = "base_model.model.model.embed_tokens.base_layer.weight"
+        tp_info = TpInfo({"model.embed_tokens.base_layer.weight": "embedding_rowwise"}, None, 2)
+        monkeypatch.setattr("peft.utils.save_and_load._get_tp_info", lambda model: tp_info)
+        # The gathered tensor has twice as many rows as the local parameter.
+        gathered = torch.randn(32, 8)
+        monkeypatch.setattr(
+            tensor_parallel, "gather_state_dict_for_save", lambda state, *args: {**state, key: gathered}, raising=False
+        )
+        for state in (None, model.state_dict()):
+            with pytest.warns(PeftWarning, match="legacy tensor parallelism.*unmerge_adapter"):
+                saved = get_peft_model_state_dict(model, state_dict=state, save_embedding_layers=True)
+            assert saved[key] is gathered
+
+    def test_save_merged_embedding_lora_bias(self):
+        torch.manual_seed(0)
+        base = get_tiny_llama()
+        base.lm_head = nn.Linear(8, 16, bias=True)
+        original = base.lm_head.bias.detach().clone()
+        config = LoraConfig(target_modules=["lm_head"], r=2, lora_alpha=2, lora_bias=True, init_lora_weights=False)
+        model = get_peft_model(base, config)
+        model.merge_adapter()
+        merged = base.lm_head.bias.detach().clone()
+        assert not torch.equal(merged, original)
+        saved = get_peft_model_state_dict(model, save_embedding_layers=True)
+        torch.testing.assert_close(saved["base_model.model.lm_head.base_layer.bias"], original)
+        assert torch.equal(base.lm_head.bias, merged)
+
+    def test_save_merged_embedding_swapped_module(self):
+        # LN tuning merges by swapping the base layer with the tuned copy instead of changing its weight.
+        torch.manual_seed(0)
+        model = get_peft_model(get_tiny_llama(), LNTuningConfig(target_modules=["embed_tokens"]))
+        layer = model.get_input_embeddings()
+        original = layer.weight.detach().clone()
+        with torch.no_grad():
+            layer.ln_tuning_layers["default"].weight.add_(1)
+        model.merge_adapter()
+        saved = get_peft_model_state_dict(model, save_embedding_layers=True)
+        assert torch.equal(saved["base_model.model.model.embed_tokens.base_layer.weight"], original)
+        assert torch.equal(layer.weight, original + 1)
+
+    def test_save_merged_output_embedding_keeps_deft_merge_cache(self):
+        # DeFT caches a merge factor that unmerge consumes. Saving must neither consume nor change it.
+        torch.manual_seed(0)
+        base = get_tiny_llama()
+        original = base.lm_head.weight.detach().clone()
+        model = get_peft_model(base, DeftConfig(target_modules=["lm_head"], r=2, init_weights=False))
+        model.merge_adapter()
+        key = "base_model.model.lm_head.base_layer.weight"
+        factor = base.lm_head._cached_merge_factor["default"].clone()
+        first = get_peft_model_state_dict(model, save_embedding_layers=True)[key]
+        second = get_peft_model_state_dict(model, save_embedding_layers=True)[key]
+        torch.testing.assert_close(first, original)
+        assert torch.equal(first, second)
+        assert torch.equal(base.lm_head._cached_merge_factor["default"], factor)
+        model.unmerge_adapter()
+        torch.testing.assert_close(base.lm_head.weight, original)
+
+    @pytest.mark.parametrize("config_cls, kwargs", [(OFTConfig, {"oft_block_size": 4}), (HiraConfig, {"r": 2})])
+    @pytest.mark.parametrize("head_first", [False, True])
+    def test_save_merged_embedding_tied_non_additive(self, config_cls, kwargs, head_first):
+        torch.manual_seed(0)
+        base = get_tiny_llama()
+        base.lm_head.weight = base.get_input_embeddings().weight
+        if head_first:
+            # Register the head first so merge order differs from the input/output getter order.
+            base.model = base._modules.pop("model")
+        original = base.lm_head.weight.detach().clone()
+        config = config_cls(target_modules=["embed_tokens", "lm_head"], init_weights=False, **kwargs)
+        model = get_peft_model(base, config)
+        model.add_adapter("other", copy.deepcopy(config))
+        model.merge_adapter(adapter_names=["default", "other"])
+        saved = get_peft_model_state_dict(model, save_embedding_layers=True)
+        for name in ("model.embed_tokens", "lm_head"):
+            torch.testing.assert_close(saved[f"base_model.model.{name}.base_layer.weight"], original)
+
+    def test_save_merged_embedding_unmerge_failure(self, monkeypatch):
+        config = LoraConfig(target_modules=["embed_tokens"], init_lora_weights=False)
+        model = get_peft_model(get_tiny_llama(), config)
+        model.merge_adapter()
+        layer = model.get_input_embeddings()
+        merged = layer.weight.detach().clone()
+        unmerge = type(layer).unmerge
+
+        def fail_after_unmerge(self):
+            unmerge(self)
+            raise RuntimeError("unmerge failed")
+
+        monkeypatch.setattr(type(layer), "unmerge", fail_after_unmerge)
+        with pytest.raises(RuntimeError, match="unmerge failed"):
+            get_peft_model_state_dict(model, save_embedding_layers=True)
+        assert layer.merged_adapters == ["default"]
+        assert torch.equal(layer.weight, merged)
 
     # The tests below are the ones that cover `save_embedding_layers` for custom models, so unlike the other tests in
     # this file (see the note at the top), they pass values other than `False` explicitly.
