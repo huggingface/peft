@@ -1658,3 +1658,60 @@ class TestDetachedCopy:
         # the output from the original model should still be the 'other' output
         output_other_orig_after = model(x)
         assert torch.allclose(output_other_before, output_other_orig_after, atol=1e-6, rtol=1e-5)
+
+    @pytest.mark.parametrize("copy_on_write", [True, False])
+    def test_detached_copy_if_model_already_has_forward_hook_preserves_hook(self, copy_on_write):
+        # the existing hook is copied by the detached copy
+        model = self.get_mlp()
+
+        def hook(module, input, output):
+            return torch.full_like(output, 123)
+
+        last_layer = model.lin1
+        last_layer.register_forward_hook(hook)
+
+        inputs = torch.randn(5, 10)
+        output_before = model(inputs)
+        assert (output_before == 123).all()
+
+        peft_model = get_peft_model(
+            detached_copy(model, copy_on_write=copy_on_write), LoraConfig(target_modules=["lin0", "lin1"])
+        )
+        output_after = peft_model(inputs)
+
+        # the forward hook is preserved in the detached copy
+        assert (output_after == 123).all()
+
+    @pytest.mark.parametrize("copy_on_write", [True, False])
+    def test_hook_attached_after_detached_copy_is_not_copied(self, copy_on_write):
+        # attaching a hook to the original model after the detached copy is created does not affect the copy, and vice versa
+        model = self.get_mlp()
+
+        def hook1(module, input, output):
+            return torch.full_like(output, 123)
+
+        def hook2(module, input, output):
+            return torch.full_like(output, 456)
+
+        peft_model = get_peft_model(
+            detached_copy(model, copy_on_write=copy_on_write), LoraConfig(target_modules=["lin0", "lin1"])
+        )
+
+        # attaching a hook to the original model after the detached copy is created does not affect the copy
+        last_layer = model.lin1
+        last_layer.register_forward_hook(hook1)
+        inputs = torch.randn(5, 10)
+        output_orig = model(inputs)
+        output_copy = peft_model(inputs)
+
+        assert (output_orig == 123).all()
+        assert not (output_copy == 123).all()
+
+        # attaching a hook to the detached copy does not affect the original model
+        last_layer_copy = peft_model.base_model.model.lin1
+        last_layer_copy.register_forward_hook(hook2)
+        output_orig_after = model(inputs)
+        output_copy_after = peft_model(inputs)
+
+        assert (output_orig_after == 123).all()
+        assert (output_copy_after == 456).all()
