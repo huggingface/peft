@@ -502,7 +502,7 @@ class TestActivatedLora:
                     assert module.lora_A["default"].weight.grad is not None
                     assert module.lora_B["default"].weight.grad is not None
                     checked += 1
-            assert checked > 0
+            assert checked > 0, "No LoRA Linear layer was found, please check the test"
 
     @pytest.mark.parametrize("scenario", ["all-good", "bad-then-good", "all-bad"])
     def test_runtime_check_warns_about_zero_gradient(self, scenario):
@@ -551,10 +551,14 @@ class TestActivatedLora:
         torch.manual_seed(0)
         base_layer = nn.Linear(16, 12)
         cfg = LoraConfig(
-            task_type=TaskType.CAUSAL_LM, r=4, lora_alpha=8, lora_dropout=0.5, alora_invocation_tokens=[0]
+            task_type=TaskType.CAUSAL_LM,
+            r=4,
+            lora_alpha=8,
+            lora_dropout=0.5,
+            init_lora_weights=False,
+            alora_invocation_tokens=[0],
         )
-        layer = LoraLinear(base_layer, "default", cfg, r=4, lora_alpha=8, lora_dropout=0.5)
-        nn.init.normal_(layer.lora_B["default"].weight)
+        layer = LoraLinear(base_layer, "default", cfg, r=4, lora_alpha=8)
 
         x = torch.randn(2, 4, 16)
         layer.eval()
@@ -569,40 +573,45 @@ class TestActivatedLora:
         assert not torch.allclose(out_train_1, out_eval)
         assert not torch.allclose(out_train_1, out_train_2)
 
-    def test_alora_2d_input_and_empty_offsets(self):
+    @pytest.mark.parametrize(
+        "alora_offsets,active_rows",
+        [
+            ([1, 1], [True, True]),
+            ([1, None], [True, False]),
+            ([], [False, False]),
+        ],
+        ids=["uniform", "ragged", "empty"],
+    )
+    def test_alora_2d_input_and_empty_offsets(self, alora_offsets, active_rows):
         # Verify 2D (B, D) inputs work for uniform, ragged, and empty alora_offsets without crashing or mis-broadcasting.
         torch.manual_seed(0)
         base_layer = nn.Linear(8, 6)
-        cfg = LoraConfig(task_type=TaskType.CAUSAL_LM, r=4, lora_alpha=8, alora_invocation_tokens=[0])
+        cfg = LoraConfig(
+            task_type=TaskType.CAUSAL_LM, r=4, lora_alpha=8, init_lora_weights=False, alora_invocation_tokens=[0]
+        )
         layer = LoraLinear(base_layer, "default", cfg, r=4, lora_alpha=8)
-        nn.init.normal_(layer.lora_B["default"].weight)
         layer.eval()
 
         x = torch.randn(2, 8)
         base_out = base_layer(x)
         expected_delta = layer.lora_B["default"](layer.lora_A["default"](x)) * layer.scaling["default"]
+        expected = base_out.clone()
+        for idx, is_active in enumerate(active_rows):
+            if is_active:
+                expected[idx] = expected[idx] + expected_delta[idx]
 
-        out_uniform = layer(x, alora_offsets=[1, 1])
-        assert out_uniform.shape == (2, 6)
-        torch.testing.assert_close(out_uniform, base_out + expected_delta)
+        out = layer(x, alora_offsets=alora_offsets)
+        assert out.shape == (2, 6)
+        torch.testing.assert_close(out, expected)
 
-        out_ragged = layer(x, alora_offsets=[1, None])
-        assert out_ragged.shape == (2, 6)
-        torch.testing.assert_close(out_ragged[0], base_out[0] + expected_delta[0])
-        torch.testing.assert_close(out_ragged[1], base_out[1])
-
-        out_empty = layer(x, alora_offsets=[])
-        assert out_empty.shape == (2, 6)
-        torch.testing.assert_close(out_empty, base_out)
-
-    def test_alora_uniform_no_inplace_mutation_and_dtype_consistency(self):
-        # Verify the uniform partial-offset branch does not mutate `result` in place (autograd-safe) and matches
-        # the ragged branch's dtype promotion.
+    def test_alora_uniform_no_inplace_mutation(self):
+        # Verify the uniform partial-offset branch does not mutate `result` in place (autograd-safe).
         torch.manual_seed(0)
         base_layer = nn.Linear(8, 6)
-        cfg = LoraConfig(task_type=TaskType.CAUSAL_LM, r=4, lora_alpha=8, alora_invocation_tokens=[0])
+        cfg = LoraConfig(
+            task_type=TaskType.CAUSAL_LM, r=4, lora_alpha=8, init_lora_weights=False, alora_invocation_tokens=[0]
+        )
         layer = LoraLinear(base_layer, "default", cfg, r=4, lora_alpha=8)
-        nn.init.normal_(layer.lora_B["default"].weight)
         layer.train()
 
         x = torch.randn(2, 4, 8)
@@ -616,12 +625,20 @@ class TestActivatedLora:
         assert layer.lora_A["default"].weight.grad is not None
         assert layer.lora_B["default"].weight.grad is not None
 
+    def test_alora_uniform_and_ragged_dtype_consistency(self):
         # Verify consistent dtype promotion between uniform and ragged paths under mixed precision.
-        res_bf16 = torch.randn(2, 4, 6, dtype=torch.bfloat16)
-        out_uniform = ALoraLinearVariant.forward(
-            layer, "default", x.to(torch.bfloat16), res_bf16, alora_offsets=[2, 2]
+        torch.manual_seed(0)
+        base_layer = nn.Linear(8, 6)
+        cfg = LoraConfig(
+            task_type=TaskType.CAUSAL_LM, r=4, lora_alpha=8, init_lora_weights=False, alora_invocation_tokens=[0]
         )
-        out_ragged = ALoraLinearVariant.forward(layer, "default", x.to(torch.bfloat16), res_bf16, alora_offsets=[2, 3])
+        layer = LoraLinear(base_layer, "default", cfg, r=4, lora_alpha=8)
+        layer.eval()
+
+        x = torch.randn(2, 4, 8, dtype=torch.bfloat16)
+        res_bf16 = torch.randn(2, 4, 6, dtype=torch.bfloat16)
+        out_uniform = ALoraLinearVariant.forward(layer, "default", x, res_bf16, alora_offsets=[2, 2])
+        out_ragged = ALoraLinearVariant.forward(layer, "default", x, res_bf16, alora_offsets=[2, 3])
         assert out_uniform.dtype == out_ragged.dtype == torch.float32
         torch.testing.assert_close(out_uniform[0], out_ragged[0])
 

@@ -633,9 +633,10 @@ class ALoraLinearVariant(LoraVariant):
             if is_2d or offset == T:
                 return result + lora_B(lora_A(dropout(x))) * scaling
 
-            delta = lora_B(lora_A(dropout(x[:, T - offset :, :]))) * scaling
-            active = result[:, T - offset :, :] + delta
-            return torch.cat([result[:, : T - offset, :].to(active.dtype), active], dim=1)
+            activation_start = T - offset
+            delta = lora_B(lora_A(dropout(x[:, activation_start:]))) * scaling
+            active = result[:, activation_start:] + delta
+            return torch.cat([result[:, :activation_start].to(active.dtype), active], dim=1)
 
         # Ragged batch: the adapter is applied to the full input and the inactive positions are zeroed
         # out. Computing the adapter only over the active positions would be cheaper in FLOPs, but needs
@@ -655,9 +656,14 @@ def _alora_offsets_as_list(alora_offsets: Optional[list[Optional[int]]], T: int)
     found in the input (its offset is None). Otherwise, offsets are clamped to the sequence length T. Rows without a
     valid invocation sequence get an offset of 0 and stay inactive.
     """
+    # Also treat an empty list (e.g. returned by calculate_alora_offsets when input_ids is None) as inactive,
+    # avoiding max([]) raising ValueError below.
     if not alora_offsets:
         return None
 
+    # Clamp to [0, T]: calculate_alora_offsets only yields positive ints or None, but manual callers may pass
+    # non-positive values; clamping keeps offsets in the documented [0, T] range so negative values cannot
+    # bypass the `max(offsets) == 0` check or produce out-of-bounds slices (`T - offset > T`).
     offsets = [0 if offset is None else max(0, min(offset, T)) for offset in alora_offsets]
     if max(offsets) == 0:
         return None
