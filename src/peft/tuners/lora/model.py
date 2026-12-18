@@ -76,30 +76,6 @@ from .torchao import dispatch_torchao
 from .tp_layer import dispatch_megatron
 
 
-def _adapter_names_pre_forward_hook(target, args, kwargs, adapter_names):
-    # pre-forward hook to inject the adapter_names argument when using mixed adapter batches inference
-    kwargs["adapter_names"] = adapter_names
-    return args, kwargs
-
-
-def _alora_offsets_pre_forward_hook(target, args, kwargs, alora_offsets):
-    kwargs["alora_offsets"] = alora_offsets
-    return args, kwargs
-
-
-def _get_encoder(model: nn.Module) -> nn.Module | None:
-    """Check if the model has an encoder and if it has, returns it; otherwise returns None"""
-    if not hasattr(model, "get_encoder"):
-        return None
-
-    encoder = model.get_encoder()
-    # https://github.com/huggingface/transformers/pull/42156
-    # new logic in transformers v5: all PretrainedModels return a model here, but it is self if there is no encoder
-    if encoder is model:
-        return None
-    return encoder
-
-
 def _replace_layer_number_by_wildcard(name: str) -> str:
     return re.sub(r"\.\d+(\.|$)", lambda m: ".*" + m.group(1), name)
 
@@ -716,9 +692,10 @@ class LoraModel(BaseTuner):
 
         return new_module
 
-    def get_adapter_forward_kwargs(self):
-        keys = super().get_adapter_forward_kwargs()
-        return keys + ["alora_offsets"]
+    def is_peft_adapter_forward_hook_required(self, forward_kwargs):
+        is_required = super().is_peft_adapter_forward_hook_required(forward_kwargs)
+        is_required |= "alora_offsets" in forward_kwargs
+        return is_required
 
     def _process_adapter_forward_kwargs(self, forward_kwargs):
         processed_kwargs = super()._process_adapter_forward_kwargs(forward_kwargs)
@@ -756,7 +733,10 @@ class LoraModel(BaseTuner):
                         for submodule in module.modules():
                             if isinstance(submodule, LoraLayer):
                                 handle = submodule.register_forward_pre_hook(
-                                    partial(_alora_offsets_pre_forward_hook, alora_offsets=kwargs["alora_offsets"]),
+                                    partial(
+                                        _forward_kwargs_pre_forward_hook,
+                                        new_kwargs={"alora_offsets": kwargs["alora_offsets"]},
+                                    ),
                                     with_kwargs=True,
                                 )
                                 module._peft_gradient_checkpointing_forward_hooks.append(handle)
