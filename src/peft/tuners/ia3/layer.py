@@ -123,7 +123,7 @@ class Linear(nn.Module, IA3Layer):
                 ia3_l = transpose(self.ia3_l[active_adapter].data, self.fan_in_fan_out)
                 orig_dtype = base_layer.weight.data.dtype
                 if safe_merge:
-                    output_weight = torch.mul(base_layer.weight.data, ia3_l)
+                    output_weight = torch.mul(base_layer.weight.data, ia3_l).to(orig_dtype)
 
                     if not torch.isfinite(output_weight).all():
                         raise ValueError(
@@ -133,15 +133,16 @@ class Linear(nn.Module, IA3Layer):
                     output_bias = None
                     if not self.is_feedforward and (base_layer.bias is not None):
                         scaling = self.ia3_l[active_adapter].reshape(base_layer.bias.shape)
-                        output_bias = torch.mul(base_layer.bias.data, scaling.data)
+                        bias_dtype = base_layer.bias.data.dtype
+                        output_bias = torch.mul(base_layer.bias.data, scaling.data).to(bias_dtype)
                         if not torch.isfinite(output_bias).all():
                             raise ValueError(
                                 f"NaNs detected in the merged bias. The adapter {active_adapter} seems to be broken"
                             )
 
-                    base_layer.weight.data.copy_(output_weight.to(orig_dtype))
+                    base_layer.weight.data.copy_(output_weight)
                     if output_bias is not None:
-                        base_layer.bias.data.copy_(output_bias.to(base_layer.bias.data.dtype))
+                        base_layer.bias.data.copy_(output_bias)
                 else:
                     base_layer.weight.data.copy_(torch.mul(base_layer.weight.data, ia3_l).to(orig_dtype))
 
@@ -277,7 +278,7 @@ class _ConvNd(nn.Module, IA3Layer):
                 ia3_scaling = self._get_ia3_scaling_for_weight(self.ia3_l[active_adapter].data)
 
                 if safe_merge:
-                    output_weight = torch.mul(base_layer.weight.data, ia3_scaling).clone()
+                    output_weight = torch.mul(base_layer.weight.data, ia3_scaling).to(orig_dtype).clone()
 
                     if not torch.isfinite(output_weight).all():
                         raise ValueError(
@@ -287,15 +288,16 @@ class _ConvNd(nn.Module, IA3Layer):
                     output_bias = None
                     if not self.is_feedforward and (base_layer.bias is not None):
                         scaling = self.ia3_l[active_adapter].reshape(base_layer.bias.shape)
-                        output_bias = torch.mul(base_layer.bias.data, scaling.data)
+                        bias_dtype = base_layer.bias.data.dtype
+                        output_bias = torch.mul(base_layer.bias.data, scaling.data).to(bias_dtype)
                         if not torch.isfinite(output_bias).all():
                             raise ValueError(
                                 f"NaNs detected in the merged bias. The adapter {active_adapter} seems to be broken"
                             )
 
-                    base_layer.weight.data.copy_(output_weight.to(orig_dtype))
+                    base_layer.weight.data.copy_(output_weight)
                     if output_bias is not None:
-                        base_layer.bias.data.copy_(output_bias.to(orig_dtype))
+                        base_layer.bias.data.copy_(output_bias)
                 else:
                     base_layer.weight.data.copy_(torch.mul(base_layer.weight.data, ia3_scaling).to(orig_dtype))
 
