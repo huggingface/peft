@@ -326,6 +326,7 @@ class BaseTuner(nn.Module, ABC):
         adapter_name: str,
         low_cpu_mem_usage: bool = False,
         state_dict: Optional[dict[str, torch.Tensor]] = None,
+        weight_conversion: bool = True,
     ) -> None:
         super().__init__()
 
@@ -351,7 +352,13 @@ class BaseTuner(nn.Module, ABC):
         self.active_adapter: str | list[str] = adapter_name
         self._pre_injection_hook(self.model, self.peft_config[adapter_name], adapter_name)
         if peft_config != PeftType.XLORA or peft_config[adapter_name] != PeftType.XLORA:
-            self.inject_adapter(self.model, adapter_name, low_cpu_mem_usage=low_cpu_mem_usage, state_dict=state_dict)
+            self.inject_adapter(
+                self.model,
+                adapter_name,
+                low_cpu_mem_usage=low_cpu_mem_usage,
+                state_dict=state_dict,
+                weight_conversion=weight_conversion,
+            )
 
         self._post_injection_hook(self.model, self.peft_config[adapter_name], adapter_name)
 
@@ -885,6 +892,7 @@ class BaseTuner(nn.Module, ABC):
         autocast_adapter_dtype: bool = True,
         low_cpu_mem_usage: bool = False,
         state_dict: Optional[dict[str, torch.Tensor]] = None,
+        weight_conversion: bool = True,
     ) -> None:
         r"""
         Creates adapter layers and replaces the target modules with the adapter layers. This method is called under the
@@ -906,13 +914,16 @@ class BaseTuner(nn.Module, ABC):
                 This can be useful when the exact `target_modules` of the PEFT method is unknown, for instance because
                 the checkpoint was created without meta data. Note that the values from the state_dict are not used,
                 only the keys are used to determine the correct layers that should be adapted.
-
+            weight_conversion (`bool`, `optional`, defaults to `True):
+                Whether to apply the weight conversion of checkpoints trained on older transformers versions. Relevant
+                to, for example, Mixture-of-Experts models trained on transformers < 5.0. This parameter is used
+                internally to exempt `get_peft_model`, usually used to create new adapters, from the conversion.
         """
         ###################################
         # PREPARATION OF MODEL AND CONFIG #
         ###################################
         is_transformers_like_model = hasattr(getattr(model, "config", None), "model_type")
-        if is_transformers_like_model:
+        if is_transformers_like_model and weight_conversion:
             # For Transformers v5, some architectures were changed compared to v4, e.g. the MoE layers of Mixtral. To
             # still make it possible to load adapters trained with v4, we have to update the PEFT config so that the
             # right layers are targeted. Call this first and overwrite the peft_config to be sure that changes are
