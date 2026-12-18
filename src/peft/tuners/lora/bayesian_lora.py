@@ -97,9 +97,10 @@ class InducingWeight(nn.Module):
 
     The flow is implemented functionally and all its parameters and buffers are direct attributes of this module
     (`flow_weight_0`, `flow_bias_0`, ...; use `_flow_tensor` to access them). The linear layers of all flow layers are
-    numbered consecutively, i.e. the i-th linear layer of the l-th flow layer has the index `l * _NUM_MADE_LAYERS + i`. Nested containers such as
-    `nn.ParameterList` or `BufferDict` cannot be used here: PEFT removes the adapter name from the state dict keys when
-    saving, which is only supported for keys of the form `<adapter_layer_name>.<adapter_name>.<param>`.
+    numbered consecutively, i.e. the i-th linear layer of the l-th flow layer has the index `l * _NUM_MADE_LAYERS + i`.
+    Nested containers such as `nn.ParameterList` or `BufferDict` cannot be used here: PEFT removes the adapter name
+    from the state dict keys when saving, which is only supported for keys of the form
+    `<adapter_layer_name>.<adapter_name>.<param>`.
 
     Args:
         in_features (`int`): Number of columns of the weight matrix.

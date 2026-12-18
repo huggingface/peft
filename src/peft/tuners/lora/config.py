@@ -523,8 +523,8 @@ class BayesianLoraConfig:
 
     Usage:
         - In training mode, the factors are sampled in every forward pass, and the KL divergence returned by
-          `peft_model.base_model._get_bayesian_lora_loss()` must be added to the loss (typically scaled by the inverse of the number
-          of training batches per epoch).
+          `peft_model.base_model._get_bayesian_lora_loss()` must be added to the loss (typically scaled by the inverse
+          of the number of training batches per epoch).
         - In eval mode, a deterministic point estimate of the factors is used, so the adapter behaves like a regular
           LoRA adapter and can be merged.
         - To obtain Monte Carlo predictions, sample in eval mode with `with
@@ -539,11 +539,11 @@ class BayesianLoraConfig:
 
     Args:
         inducing_rows (`int`, defaults to 9):
-            Number of rows of the inducing weight matrix of each factor. Together with `inducing_cols`, this
-            determines the capacity of the adapter, similar to the rank of LoRA: increase both for a more expressive
-            posterior, decrease them for fewer trainable parameters. For a layer with `in_features` inputs and
-            `out_features` outputs, the number of trainable parameters grows with `inducing_rows * out_features +
-            inducing_cols * in_features`. Values slightly above the LoRA rank `r` are a good starting point.
+            Number of rows of the inducing weight matrix of each factor. Together with `inducing_cols`, this determines
+            the capacity of the adapter, similar to the rank of LoRA: increase both for a more expressive posterior,
+            decrease them for fewer trainable parameters. For a layer with `in_features` inputs and `out_features`
+            outputs, the number of trainable parameters grows with `inducing_rows * out_features + inducing_cols *
+            in_features`. Values slightly above the LoRA rank `r` are a good starting point.
         inducing_cols (`int`, defaults to 9):
             Number of columns of the inducing weight matrix of each factor, see `inducing_rows`.
         prior_sd (`float`, defaults to 1.0):
@@ -560,21 +560,20 @@ class BayesianLoraConfig:
             `sqrt_width_scaling=True` and a random initialization of both factors (`init_lora_weights=False`). To
             replicate it, set all three. Do not combine these values of `prior_sd` and `sqrt_width_scaling` with the
             default initialization, as the adapter then stays nearly frozen. Note that this setting is provided for
-            reproducibility; in a quick test with the recipe of the PEFT example, it performed worse than the
-            defaults.
+            reproducibility; in a quick test with the recipe of the PEFT example, it performed worse than the defaults.
         sqrt_width_scaling (`bool`, defaults to `False`):
             Whether to divide `prior_sd` by the square root of the input dimension of each factor, as is common for
             priors of Bayesian neural networks. The default of `False` is recommended, see `prior_sd`. If you enable
             this, the effective standard deviation becomes much smaller.
         max_lambda (`Optional[float]`, defaults to 0.03):
             Upper bound of lambda, the scale of the noise of the weights that is not explained by the inducing weights.
-            Lambda is learned and starts at a small value. A larger bound allows for noisier weights, i.e. more
-            diverse Monte Carlo predictions, but can make training less stable and reduce accuracy; a smaller bound
-            keeps the adapter closer to a deterministic LoRA adapter. `None` means no bound.
+            Lambda is learned and starts at a small value. A larger bound allows for noisier weights, i.e. more diverse
+            Monte Carlo predictions, but can make training less stable and reduce accuracy; a smaller bound keeps the
+            adapter closer to a deterministic LoRA adapter. `None` means no bound.
         max_inducing_sd (`Optional[float]`, defaults to 0.1):
-            Upper bound of the standard deviation of the variational posterior over the inducing weights. The
-            standard deviation is learned and starts at a small value. As for `max_lambda`, a larger bound allows for
-            more diverse predictions and a smaller bound for more stable training. `None` means no bound.
+            Upper bound of the standard deviation of the variational posterior over the inducing weights. The standard
+            deviation is learned and starts at a small value. As for `max_lambda`, a larger bound allows for more
+            diverse predictions and a smaller bound for more stable training. `None` means no bound.
         use_flow (`bool`, defaults to `True`):
             Whether to transform the inducing weights with a masked autoregressive flow, which makes the posterior
             non-Gaussian and thus more expressive. Disable it to save a few parameters and some computation, at the

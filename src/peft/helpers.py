@@ -232,8 +232,8 @@ def enable_probabilistic_sampling(
     Context manager that samples the weights of a probabilistic PEFT adapter in every forward pass, also in eval mode.
 
     Probabilistic adapters, such as [Bayesian-LoRA](https://huggingface.co/papers/2601.21003), sample their weights
-    during training but use a deterministic point estimate in eval mode, so that they behave like a regular adapter
-    and can be merged. Inside this context manager, the weights are sampled from the learned posterior in every forward
+    during training but use a deterministic point estimate in eval mode, so that they behave like a regular adapter and
+    can be merged. Inside this context manager, the weights are sampled from the learned posterior in every forward
     pass instead, which allows to obtain Monte Carlo predictions by averaging the outputs of several forward passes.
     The previous behavior is restored when the context manager exits.
 
@@ -255,7 +255,8 @@ def enable_probabilistic_sampling(
             prediction. This only concerns eval mode, in training mode the weights are always sampled.
 
     Raises:
-        TypeError: If the PEFT method of the model does not support probabilistic sampling.
+        TypeError:
+            If the PEFT method of the model does not support probabilistic sampling.
         ValueError:
             If the model does not contain any adapter that supports probabilistic sampling, or if one of the given
             adapters does not exist or does not support it.
