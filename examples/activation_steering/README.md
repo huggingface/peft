@@ -2,6 +2,8 @@
 
 This example applies configurable neuron interventions to [Qwen/Qwen3.5-4B](https://huggingface.co/Qwen/Qwen3.5-4B). The default is the original two-neuron recipe: layer 13, neuron 7956 at dose -1, and layer 14, neuron 8949 at dose +1.
 
+For an interactive app that allows to collect samples, train on them, and generate to check the output, see the [PEFT Playground Gradio Space](space/README.md).
+
 Sources:
 
 - [Instigating tweet](https://x.com/_lyraaaa_/status/2113833330429083662)
