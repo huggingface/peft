@@ -559,6 +559,7 @@ For users, this means:
 - In general, if you want to fine-tune weights that are tied and want to keep them tied, pass `ensure_weight_tying=True`.
 - If your base model's weights are untied, `ensure_weight_tying=True` cannot force tying and only warns.
 - For `trainable_token_indices`, tied layers must use the same token indices when `ensure_weight_tying=True`.
+- For LoRA on tied layers with `ensure_weight_tying=True`, check the [troubleshooting guide](../developer_guides/troubleshooting#lora-weight-tying-with-float16-or-bfloat16-models) for known limitations, e.g. with optimizers like Adam.
 
 ## Optimizers
 
@@ -915,7 +916,7 @@ To demonstrate the above behaviors when using caching, we're using [DynamicCache
 ```
 from transformers import DynamicCache
 ...
-cache = DynamicCache()
+cache = DynamicCache(config=model_alora.config)
 inputs_base = tokenizer(prompt_base, return_tensors="pt")
 # Generate from base model and save cache
 with model_alora.disable_adapter():
@@ -938,7 +939,7 @@ output_text_alora = tokenizer.decode(output[0])
 from transformers import DynamicCache
 import copy
 ...
-cache = DynamicCache()
+cache = DynamicCache(config=model_alora.config)
 inputs_shared = tokenizer(prompt_shared, return_tensors="pt").to(device)
 
 # Prefill from base model and save cache
