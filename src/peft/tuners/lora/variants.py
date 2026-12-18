@@ -622,7 +622,7 @@ class ALoraLinearVariant(LoraVariant):
             # invocation sequence not found in any row -> base model only.
             # during training, make sure that there's always a gradient.
             if module.training:
-                return result + lora_B(lora_A(dropout(x))) * 0
+                return result + lora_B(lora_A(x)) * 0
             return result
 
         if min(offsets) == max(offsets):
