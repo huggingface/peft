@@ -15,6 +15,7 @@ import zlib
 from typing import Optional
 
 import torch
+from torch import nn
 
 from peft.tuners.tuners_utils import BaseTuner, BaseTunerLayer
 from peft.utils import (
@@ -33,6 +34,19 @@ def _get_layer_seed(random_seed: Optional[int], key: str) -> Optional[int]:
     if random_seed is None:
         return None
     return (random_seed + zlib.crc32(key.encode("utf-8"))) % (2**63)
+
+
+def _get_hidden_size(model: nn.Module) -> Optional[int]:
+    # RAPA selects r indices along the hidden size in all layers, see _rapa_shape. None if the model config doesn't
+    # give it, then all layers are treated alike.
+    config = getattr(model, "config", None)
+    if hasattr(config, "get_text_config"):
+        try:
+            config = config.get_text_config()
+        except ValueError:
+            # several text configs, e.g. of an encoder and a decoder, so there is no single hidden size
+            return None
+    return getattr(config, "hidden_size", None)
 
 
 class PacaModel(BaseTuner):
@@ -59,6 +73,9 @@ class PacaModel(BaseTuner):
         >>> base_model = AutoModelForCausalLM.from_pretrained("facebook/opt-125m")
         >>> config = PacaConfig(r=16, paca_alpha=16, target_modules="all-linear")
         >>> model = get_peft_model(base_model, config)
+
+        >>> # RAPA: fine-tune aligned submatrices instead of full columns, with about as many parameters as above
+        >>> config = PacaConfig(r=96, paca_alpha=96, target_modules="all-linear", use_rapa=True, random_seed=0)
         ```
 
     **Attributes**:
@@ -69,6 +86,34 @@ class PacaModel(BaseTuner):
     prefix: str = "paca_"
     tuner_layer_cls = PacaLayer
     target_module_mapping = TRANSFORMERS_MODELS_TO_PACA_TARGET_MODULES_MAPPING
+
+    def inject_adapter(
+        self,
+        model: nn.Module,
+        adapter_name: str,
+        autocast_adapter_dtype: bool = True,
+        low_cpu_mem_usage: bool = False,
+        state_dict: Optional[dict[str, torch.Tensor]] = None,
+    ) -> None:
+        # With RAPA, all layers of an adapter use the same seed, which aligns their selected indices (see
+        # PacaLayer.update_layer). It is only kept while the adapter is being injected.
+        self._rapa_kwargs = None
+        config = self.peft_config[adapter_name]
+        if config.use_rapa:
+            random_seed = config.random_seed
+            if random_seed is None:
+                random_seed = int(torch.randint(0, 2**31 - 1, (), device="cpu").item())
+            self._rapa_kwargs = {"random_seed": random_seed, "rapa_hidden_size": _get_hidden_size(model)}
+        try:
+            super().inject_adapter(
+                model,
+                adapter_name,
+                autocast_adapter_dtype=autocast_adapter_dtype,
+                low_cpu_mem_usage=low_cpu_mem_usage,
+                state_dict=state_dict,
+            )
+        finally:
+            del self._rapa_kwargs
 
     def _create_and_replace(
         self,
@@ -85,21 +130,23 @@ class PacaModel(BaseTuner):
 
         r = paca_config.r
         paca_alpha = paca_config.paca_alpha
-        random_seed = _get_layer_seed(paca_config.random_seed, current_key)
-        # Regexp matching - find the key in paca_indices_pattern that matches the current module, if any
-        indices_key = get_pattern_key(paca_config.paca_indices_pattern.keys(), current_key)
-        indices = paca_config.paca_indices_pattern.get(indices_key)
+        if paca_config.use_rapa:
+            selection_kwargs = self._rapa_kwargs
+        else:
+            # Regexp matching - find the key in paca_indices_pattern that matches the current module, if any
+            indices_key = get_pattern_key(paca_config.paca_indices_pattern.keys(), current_key)
+            selection_kwargs = {
+                "random_seed": _get_layer_seed(paca_config.random_seed, current_key),
+                "indices": paca_config.paca_indices_pattern.get(indices_key),
+            }
 
         if isinstance(target, PacaLayer):
-            target.update_layer(
-                adapter_name, r, paca_alpha, config=paca_config, random_seed=random_seed, indices=indices
-            )
+            target.update_layer(adapter_name, r, paca_alpha, config=paca_config, **selection_kwargs)
         else:
             kwargs = {
                 "r": r,
                 "paca_alpha": paca_alpha,
-                "random_seed": random_seed,
-                "indices": indices,
+                **selection_kwargs,
                 **get_quantization_kwargs(self),
             }
             new_module = self._create_new_module(paca_config, adapter_name, target, **kwargs)

@@ -14,7 +14,7 @@ rendered properly in your Markdown viewer.
 
 -->
 
-# PaCA: Partial Connection Adaptation
+# PaCA: Partial Connection Adaptation and RAPA
 
 [PaCA](https://huggingface.co/papers/2503.01905) (ICLR 2025) is a PEFT method that targets training speed and activation
 memory. It fine-tunes `r` randomly selected input columns ("partial connections") of each targeted pretrained weight.
@@ -100,6 +100,55 @@ The abstract from the paper is:
 > PaCA can also be combined with quantization, enabling the fine-tuning of large models such as LLaMA3.1-70B. In
 > addition, PaCA enables training with 23% longer sequence and improves throughput by 16% on both NVIDIA A100 GPU and
 > INTEL Gaudi2 HPU compared to LoRA.
+
+## RAPA: Recursively Aligned Pathway Adaptation
+
+[RAPA](https://aclanthology.org/2026.emnlp-main.2360/) (EMNLP 2026) is a variant of PaCA that is enabled with
+`use_rapa=True`. It keeps the efficiency of PaCA, i.e. one GEMM per layer and only the selected input channels saved for
+the backward pass, but changes which weights are fine-tuned:
+
+- **Balanced submatrices.** Instead of `r` full columns, RAPA fine-tunes a submatrix of selected rows and columns of each
+  targeted weight: `r` indices along its shorter dimension and `int(r * long / short)` along the longer one. For a Llama
+  model with hidden size `h` and intermediate size `i`, the attention projections thus train `r x r` submatrices, the
+  MLP gate and up projections `int(r * i / h) x r` and the down projection `r x int(r * i / h)`. Layers between the
+  hidden size and a smaller dimension, like the key and value projections with grouped query attention, select `r`
+  indices along both dimensions, so that all layers select `r` indices of the hidden size. The hidden size is read from
+  the model config; without it, all layers use the ratio of their dimensions.
+- **Recursive alignment.** Selecting random indices independently in every layer fragments the trainable weights: the
+  selected outputs of one layer mostly don't feed into the selected inputs of the next one. RAPA selects the indices of a
+  dimension of size `n` as the first ones of the same random permutation of `range(n)` in all layers. This aligns the
+  output indices of a layer with the input indices of the next one (e.g. the MLP up and down projections), the input and
+  output indices of a residual block, and the indices of the hidden (residual) dimension across all blocks. The
+  trainable weights therefore form consistent pathways through the network, which the paper found to improve gradient
+  flow, convergence and accuracy compared to random selection.
+
+```python
+# about the same number of trainable parameters as the PaCA config above (r=16) for Llama-3.2-3B
+config = PacaConfig(r=192, paca_alpha=192, target_modules="all-linear", use_rapa=True, random_seed=0)
+model = get_peft_model(model, config)
+```
+
+Compared to PaCA with the same `r`, RAPA trains fewer parameters per layer (`r x r` instead of `out_features x r` for a
+square weight), so it is typically used with a larger `r`. For example, `r=384` gives about the same number of trainable
+parameters as LoRA with `r=43` or PaCA with `r=80` on Qwen3-4B. The
+[PaCA example](https://github.com/huggingface/peft/tree/main/examples/paca_finetuning) has a function that returns the
+RAPA rank with about the same number of trainable parameters as a given PaCA config. Without a `random_seed`, a seed is
+drawn from the global torch random number generator and used for all layers. As for PaCA, the selected indices are
+stored in the adapter checkpoint, the adapter can be merged exactly and converted to LoRA (with the smaller side of the
+submatrix as rank, which is `r` for the usual transformer layers). `paca_indices_pattern` cannot be combined with RAPA.
+
+The abstract from the RAPA paper is:
+
+> Parameter-Efficient Fine-Tuning (PEFT) adapts large language models (LLMs) by training only a small fraction of
+> parameters. Adapter-based approaches reduce the number of trainable parameters, but introduce practical overhead from
+> the additional adapter path (e.g., extra kernel launches and activation storage). Adapter-free approaches avoid this
+> structural overhead by directly updating pretrained weights; however, random index selection can fragment the
+> trainable subspace, while calibrated weight selection incurs extra cost, limiting accuracy or efficiency. We propose
+> Recursively Aligned Pathway Adaptation (RAPA), an adapter-free PEFT method that forms index-consistent pathways
+> through depth. RAPA follows two principles: (i) selecting balanced submatrices that maximize the number of weights
+> alignable across layers, and (ii) recursively aligning these indices across layers and residual connections. In
+> experiments, RAPA matches or surpasses strong PEFT baselines across most benchmarks while preserving adapter-free
+> efficiency with minimal memory and compute overhead.
 
 ## Benchmark overview
 

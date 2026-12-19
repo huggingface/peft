@@ -264,6 +264,15 @@ ALL_CONFIGS = [
         },
     ),
     (
+        PacaConfig,
+        {
+            "r": 2,
+            "task_type": "SEQ_2_SEQ_LM",
+            "target_modules": None,
+            "use_rapa": True,
+        },
+    ),
+    (
         ShiraConfig,
         {
             "r": 1,

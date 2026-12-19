@@ -823,3 +823,24 @@ class TestPacaLoraConversion:
 
         mse = nn.functional.mse_loss(output_lora.hidden_states[-1], output_paca.hidden_states[-1]).item()
         assert mse < 1e-5, f"PaCA conversion should be exact, got mse={mse}"
+
+    def test_rapa_exact_conversion(self):
+        # The RAPA update is non-zero in an r x r submatrix of q_proj and v_proj only, so a LoRA adapter of rank r
+        # represents it exactly.
+        torch.manual_seed(0)
+        config = PacaConfig(r=4, init_weights=False, target_modules=["q_proj", "v_proj"], use_rapa=True)
+        rapa_model = get_peft_model(self.get_base_model(), config).eval()
+        assert rapa_model.supports_lora_conversion()
+        inputs = torch.arange(10).view(1, -1).to(self.torch_device)
+        with torch.inference_mode():
+            output_rapa = rapa_model(inputs, output_hidden_states=True)
+
+        lora_config, state_dict = convert_to_lora(rapa_model, rank=4)
+        lora_model = get_peft_model(self.get_base_model(), lora_config).eval()
+        load_result = set_peft_model_state_dict(lora_model, state_dict)
+        assert not load_result.unexpected_keys
+        with torch.inference_mode():
+            output_lora = lora_model(inputs, output_hidden_states=True)
+
+        mse = nn.functional.mse_loss(output_lora.hidden_states[-1], output_rapa.hidden_states[-1]).item()
+        assert mse < 1e-5, f"RAPA conversion should be exact, got mse={mse}"

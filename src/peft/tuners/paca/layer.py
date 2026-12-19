@@ -47,32 +47,99 @@ def _warn_once_about_module_hooks(paca_layer):
         )
 
 
-def _swap_in_columns(weight, indices, scalings, deltas) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+def _get_positions(weight, idx, row_idx) -> Optional[torch.Tensor | tuple[torch.Tensor, ...]]:
+    """Where the selected submatrix (rows `row_idx`, columns `idx`) of `weight` is read and written with RAPA.
+
+    Returns `None` for PaCA adapters, which select full columns. For RAPA adapters, the method is chosen here, once for
+    all reads and writes of a forward or backward pass:
+
+    - usually, a tensor of the positions of the submatrix in the flattened weight, for `torch.take` and `Tensor.put_`,
+      which launch fewer kernels than 2d advanced indexing;
+    - with deterministic algorithms, where `put_` raises although the positions are unique, a tuple with this tensor:
+      the submatrix is read with `take` and written with `index_copy_` on the flattened weight;
+    - if the weight is not contiguous in that case, so that the flattened weight would be a copy, and on devices other
+      than CPU and CUDA, which implement neither `take` nor `put_`, a tuple of the row and column indices for 2d
+      advanced indexing.
+    """
+    if row_idx is None:
+        return None
+    if not (weight.is_cuda or weight.is_cpu):
+        return row_idx.unsqueeze(1), idx
+    positions = torch.add(idx, row_idx.unsqueeze(1), alpha=weight.shape[1])
+    if not torch.are_deterministic_algorithms_enabled():
+        return positions
+    if weight.is_contiguous():
+        return (positions,)
+    return row_idx.unsqueeze(1), idx
+
+
+def _select(weight, idx, pos) -> torch.Tensor:
+    """The columns `idx` of `weight`, or with RAPA, the submatrix at the positions `pos` (see `_get_positions`)."""
+    if pos is None:
+        return weight.index_select(1, idx)
+    if not isinstance(pos, tuple):
+        return torch.take(weight, pos)
+    if len(pos) == 1:
+        # torch.take works with deterministic algorithms, only Tensor.put_ raises
+        return torch.take(weight, pos[0])
+    return weight[pos]
+
+
+def _write(weight, idx, pos, values) -> None:
+    """Write `values` in place into the columns `idx` of `weight`, or with RAPA, into the submatrix at `pos`."""
+    if pos is None:
+        weight.index_copy_(1, idx, values)
+    elif not isinstance(pos, tuple):
+        weight.put_(pos, values)
+    elif len(pos) == 1:
+        weight.view(-1).index_copy_(0, pos[0].view(-1), values.reshape(-1))
+    else:
+        weight.index_put_(pos, values)
+
+
+def _swap_in_columns(weight, indices, positions, scalings, deltas) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
     """Write the adapted columns into `weight` in place and return the original and the adapted columns.
 
-    When several adapters select the same column, each adapter reads the value written by the previous one, so the
-    column ends up with the sum of all their updates, like after merging them.
+    If the positions of an adapter are given (RAPA), only the selected submatrix is adapted. When several adapters
+    select the same weight, each adapter reads the value written by the previous one, so the weight ends up with the
+    sum of all their updates, like after merging them.
     """
     originals, adapted = [], []
-    for idx, scaling, delta in zip(indices, scalings, deltas):
-        original = weight.index_select(1, idx)
-        # Type promotion computes the sum in the higher precision of the two (usually the fp32 adapter weight); writing
-        # into a tensor of the weight's dtype casts the result in the same kernel.
-        columns = torch.empty_like(original)
-        torch.add(original, delta, alpha=scaling, out=columns)
-        weight.index_copy_(1, idx, columns)
-        originals.append(original)
-        adapted.append(columns)
+    try:
+        for idx, pos, scaling, delta in zip(indices, positions, scalings, deltas):
+            original = _select(weight, idx, pos)
+            # Type promotion computes the sum in the higher precision of the two (usually the fp32 adapter weight);
+            # writing into a tensor of the weight's dtype casts the result in the same kernel.
+            columns = torch.empty_like(original)
+            torch.add(original, delta, alpha=scaling, out=columns)
+            _write(weight, idx, pos, columns)
+            originals.append(original)
+            adapted.append(columns)
+    except BaseException:
+        # If an adapter fails (e.g. with an out-of-memory error), restore the weights that the previous adapters wrote
+        _restore_columns(weight, indices, positions, originals)
+        raise
     return originals, adapted
 
 
-def _write_columns(weight, indices, columns, reverse=False) -> None:
-    pairs = list(zip(indices, columns))
-    if reverse:
-        # restore in reverse order so that overlapping columns of several adapters end up with the original values
-        pairs = pairs[::-1]
-    for idx, cols in pairs:
-        weight.index_copy_(1, idx, cols)
+def _swap_in_saved_columns(weight, indices, positions, originals, adapted) -> None:
+    """Write the adapted columns returned by `_swap_in_columns` into `weight` again, for the backward pass."""
+    written = []
+    try:
+        for idx, pos, original, columns in zip(indices, positions, originals, adapted):
+            _write(weight, idx, pos, columns)
+            written.append(original)
+    except BaseException:
+        # as in _swap_in_columns, only the previous adapters are restored, writing the failed one again could also fail
+        _restore_columns(weight, indices, positions, written)
+        raise
+
+
+def _restore_columns(weight, indices, positions, originals) -> None:
+    """Write the original columns of the first len(originals) adapters back into `weight`."""
+    # in reverse order, so that overlapping weights of several adapters end up with the original values
+    for idx, pos, original in reversed(list(zip(indices, positions, originals))):
+        _write(weight, idx, pos, original)
 
 
 _MM_OUT_DTYPE_SUPPORTED: dict[str, bool] = {}
@@ -108,26 +175,33 @@ class _PacaLinearFunction(torch.autograd.Function):
     original and adapted columns are kept for the backward pass (again `out_features * r` elements) so that they are
     not recomputed. Restoring the columns after every matmul keeps the base weight unchanged outside of this function,
     so that saving, disabling, deleting and unloading adapters work the same as for any other PEFT method.
+
+    With RAPA, an adapter has row indices too and only the submatrix of the selected rows and columns is swapped in.
+    The gradient of this submatrix is computed from the selected rows of the output gradient.
     """
 
     @staticmethod
-    def forward(ctx, x, bias, layer, indices, scalings, *deltas):
+    def forward(ctx, x, bias, layer, indices, row_indices, scalings, *deltas):
         weight = layer._get_weight_for_matmul()
-        originals, adapted = _swap_in_columns(weight, indices, scalings, deltas)
+        positions = [_get_positions(weight, idx, row_idx) for idx, row_idx in zip(indices, row_indices)]
+        originals, adapted = _swap_in_columns(weight, indices, positions, scalings, deltas)
         try:
             result = F.linear(x, weight, bias)
         finally:
             # The adapted columns were written into the frozen base weight itself. If the matmul raises (e.g. a CUDA
             # out-of-memory error that the caller catches to retry with a smaller batch), they would otherwise stay
             # there and silently change the base model, also with the adapter disabled.
-            _write_columns(weight, indices, originals, reverse=True)
+            _restore_columns(weight, indices, positions, originals)
 
         # Only the selected input channels are needed to compute the gradient of the adapted columns. Store them in
         # the dtype of the matmul (which differs from x.dtype under autocast).
         x_parts = [x.index_select(-1, idx).to(result.dtype) for idx in indices]
         ctx.save_for_backward(*x_parts, *originals, *adapted)
         ctx.layer = layer
+        # The positions of a RAPA submatrix have as many elements as the submatrix itself, so they are recomputed in
+        # backward from the row and column indices instead of being kept.
         ctx.indices = indices
+        ctx.row_indices = row_indices
         ctx.scalings = scalings
         ctx.delta_dtypes = [delta.dtype for delta in deltas]
         ctx.x_dtype = x.dtype
@@ -143,12 +217,14 @@ class _PacaLinearFunction(torch.autograd.Function):
 
         if ctx.needs_input_grad[0]:
             weight = ctx.layer._get_weight_for_matmul()
-            _write_columns(weight, ctx.indices, adapted)
+            positions = [_get_positions(weight, idx, row_idx) for idx, row_idx in zip(ctx.indices, ctx.row_indices)]
+            _swap_in_saved_columns(weight, ctx.indices, positions, originals, adapted)
             try:
                 grad_x = grad_output.matmul(weight.to(grad_output.dtype))
             finally:
                 # see forward
-                _write_columns(weight, ctx.indices, originals, reverse=True)
+                _restore_columns(weight, ctx.indices, positions, originals)
+            del positions
             grad_x = grad_x.to(ctx.x_dtype)
 
         grad_output_2d = grad_output.reshape(-1, grad_output.shape[-1])
@@ -156,32 +232,50 @@ class _PacaLinearFunction(torch.autograd.Function):
             grad_bias = grad_output_2d.sum(0).to(ctx.bias_dtype)
 
         grad_deltas = []
-        for i, (x_part, scaling, delta_dtype) in enumerate(zip(x_parts, ctx.scalings, ctx.delta_dtypes)):
-            if not ctx.needs_input_grad[5 + i]:
+        for i, (x_part, row_idx, scaling, delta_dtype) in enumerate(
+            zip(x_parts, ctx.row_indices, ctx.scalings, ctx.delta_dtypes)
+        ):
+            if not ctx.needs_input_grad[6 + i]:
                 grad_deltas.append(None)
                 continue
             x_part_2d = x_part.reshape(-1, x_part.shape[-1]).to(grad_output_2d.dtype)
-            grad_delta = _mm_to_dtype(grad_output_2d.t(), x_part_2d, delta_dtype)
+            grad_rows = grad_output_2d if row_idx is None else grad_output_2d.index_select(1, row_idx)
+            grad_delta = _mm_to_dtype(grad_rows.t(), x_part_2d, delta_dtype)
             grad_deltas.append(grad_delta.mul_(scaling))
 
-        return (grad_x, grad_bias, None, None, None, *grad_deltas)
+        return (grad_x, grad_bias, None, None, None, None, *grad_deltas)
+
+
+def _rapa_shape(out_features: int, in_features: int, r: int, hidden_size: Optional[int]) -> tuple[int, int]:
+    # RAPA selects r indices along the shorter dimension of a weight and int(r * long / short) along the longer one, so
+    # that the selected submatrix is balanced (see PacaConfig.use_rapa). If the longer dimension is the hidden size of
+    # the model, e.g. for the key and value projections with grouped query attention, it selects r indices along both,
+    # so that all layers select r indices of the hidden size. No dimension gets more indices than its size.
+    short, long = sorted((out_features, in_features))
+    ratio = 1.0 if short < long == hidden_size else long / short
+    num_rows = min(out_features, int(r * ratio) if out_features > in_features else r)
+    num_columns = min(in_features, int(r * ratio) if in_features > out_features else r)
+    return num_rows, num_columns
 
 
 class PacaLayer(BaseTunerLayer):
     # All names of layers that may contain (trainable) adapter weights
     adapter_layer_names = ("paca_delta",)
     # All names of other parameters that may contain adapter-related parameters
-    other_param_names = ("r", "paca_alpha", "scaling", "paca_indices")
+    other_param_names = ("r", "paca_alpha", "scaling", "paca_indices", "paca_row_indices")
 
     def __init__(self, base_layer: nn.Module, **kwargs) -> None:
         self.base_layer = base_layer
         self.r = {}
         self.paca_alpha = {}
         self.scaling = {}
-        # update of the selected columns, shape (out_features, r)
+        # update of the selected columns, shape (out_features, r), or of the selected submatrix with RAPA, shape
+        # (num_rows, num_columns)
         self.paca_delta = nn.ParameterDict({})
         # indices of the selected input columns, shape (r,); saved with the adapter
         self.paca_indices = BufferDict({}, persistent=True)
+        # indices of the selected output rows, only for RAPA adapters, shape (num_rows,); saved with the adapter
+        self.paca_row_indices = BufferDict({}, persistent=True)
         self.quantization_backend = resolve_quantization_backend(
             self.get_base_layer(), get_apply_tensor_subclass=kwargs.get("get_apply_tensor_subclass")
         )
@@ -203,19 +297,29 @@ class PacaLayer(BaseTunerLayer):
         config: PacaConfig,
         random_seed: Optional[int] = None,
         indices: Optional[list[int]] = None,
+        rapa_hidden_size: Optional[int] = None,
         **kwargs,
     ) -> None:
         # random_seed is the per-layer seed derived from config.random_seed and the module name, indices are the columns
-        # given for this layer in config.paca_indices_pattern, if any (see PacaModel)
+        # given for this layer in config.paca_indices_pattern, if any (see PacaModel). With RAPA, random_seed is shared
+        # by all layers and rapa_hidden_size is the hidden size of the model, if it is known.
         if r <= 0:
             raise ValueError(f"`r` should be a positive integer value but the value passed is {r}")
-        if indices is None:
-            if r > self.in_features:
-                raise ValueError(
-                    f"`r` ({r}) cannot be larger than in_features ({self.in_features}) of the base layer."
-                )
+        if indices is None and r > self.in_features:
+            raise ValueError(f"`r` ({r}) cannot be larger than in_features ({self.in_features}) of the base layer.")
+        row_selected = None
+        if config.use_rapa:
+            num_rows, num_columns = _rapa_shape(self.out_features, self.in_features, r, rapa_hidden_size)
+            # Reseeding for each dimension means that the indices of all dimensions of the same size are prefixes of
+            # the same permutation, which aligns them across layers. The permutation is created on the CPU, like the
+            # generator, independent of the default device.
+            generator = torch.Generator().manual_seed(random_seed)
+            row_selected = torch.randperm(self.out_features, generator=generator, device="cpu")[:num_rows]
+            generator = torch.Generator().manual_seed(random_seed)
+            selected = torch.randperm(self.in_features, generator=generator, device="cpu")[:num_columns]
+        elif indices is None:
             generator = torch.Generator().manual_seed(random_seed) if random_seed is not None else None
-            selected = torch.randperm(self.in_features, generator=generator)[:r]
+            selected = torch.randperm(self.in_features, generator=generator, device="cpu")[:r]
         else:
             if max(indices) >= self.in_features:
                 raise ValueError(
@@ -231,7 +335,12 @@ class PacaLayer(BaseTunerLayer):
         self.scaling[adapter_name] = paca_alpha / r
         # Sorting does not change which connections are trained, but gives a more regular memory access pattern.
         self.paca_indices[adapter_name] = torch.sort(selected).values
-        self.paca_delta[adapter_name] = nn.Parameter(torch.empty(self.out_features, num_columns))
+        if row_selected is None:
+            num_rows = self.out_features
+        else:
+            num_rows = len(row_selected)
+            self.paca_row_indices[adapter_name] = torch.sort(row_selected).values
+        self.paca_delta[adapter_name] = nn.Parameter(torch.empty(num_rows, num_columns))
         self.reset_paca_parameters(adapter_name, config.init_weights)
 
         self._move_adapter_to_device_of_base_layer(adapter_name)
@@ -256,6 +365,12 @@ class PacaLayer(BaseTunerLayer):
             return self.get_base_weight()
         return self.get_base_layer().weight.data
 
+    def _get_row_indices(self, adapter_name: str) -> Optional[torch.Tensor]:
+        # only RAPA adapters select rows, PaCA adapters update all rows of the selected columns
+        if adapter_name in self.paca_row_indices:
+            return self.paca_row_indices[adapter_name]
+        return None
+
 
 class Linear(nn.Module, PacaLayer):
     # PaCA implemented in a dense layer
@@ -268,6 +383,7 @@ class Linear(nn.Module, PacaLayer):
         config: PacaConfig,
         random_seed: Optional[int] = None,
         indices: Optional[list[int]] = None,
+        rapa_hidden_size: Optional[int] = None,
         **kwargs,
     ) -> None:
         super().__init__()
@@ -276,15 +392,29 @@ class Linear(nn.Module, PacaLayer):
             raise ValueError("PaCA does not support nested base layers")
 
         self._active_adapter = adapter_name
-        self.update_layer(adapter_name, r, paca_alpha, config=config, random_seed=random_seed, indices=indices)
+        self.update_layer(
+            adapter_name,
+            r,
+            paca_alpha,
+            config=config,
+            random_seed=random_seed,
+            indices=indices,
+            rapa_hidden_size=rapa_hidden_size,
+        )
+
+    def _get_device_indices(self, adapter: str, weight: torch.Tensor) -> tuple[torch.Tensor, Any]:
+        """The column indices and, for RAPA, the positions of the submatrix (see `_get_positions`) in `weight`."""
+        idx = self.paca_indices[adapter].to(weight.device)
+        row_idx = self._get_row_indices(adapter)
+        if row_idx is not None:
+            row_idx = row_idx.to(weight.device)
+        return idx, _get_positions(weight, idx, row_idx)
 
     def _adapted_columns(self, weight: torch.Tensor, adapter: str, sign: int) -> torch.Tensor:
-        idx = self.paca_indices[adapter].to(weight.device)
+        idx, pos = self._get_device_indices(adapter, weight)
         delta = self.paca_delta[adapter].detach().to(weight.device)
         compute_dtype = torch.promote_types(weight.dtype, delta.dtype)
-        columns = weight.index_select(1, idx).to(compute_dtype) + sign * self.scaling[adapter] * delta.to(
-            compute_dtype
-        )
+        columns = _select(weight, idx, pos).to(compute_dtype) + sign * self.scaling[adapter] * delta.to(compute_dtype)
         return columns.to(weight.dtype)
 
     def merge(self, safe_merge: bool = False, adapter_names: Optional[list[str]] = None) -> None:
@@ -318,7 +448,7 @@ class Linear(nn.Module, PacaLayer):
                     raise ValueError(
                         f"NaNs detected in the merged weights. The adapter {active_adapter} seems to be broken"
                     )
-                base_weight.index_copy_(1, self.paca_indices[active_adapter].to(base_weight.device), columns)
+                _write(base_weight, *self._get_device_indices(active_adapter, base_weight), columns)
                 self.set_base_weight(base_weight)
                 self.merged_adapters.append(active_adapter)
 
@@ -337,22 +467,23 @@ class Linear(nn.Module, PacaLayer):
                     continue
                 base_weight = self.get_base_weight()
                 columns = self._adapted_columns(base_weight, active_adapter, sign=-1)
-                base_weight.index_copy_(1, self.paca_indices[active_adapter].to(base_weight.device), columns)
+                _write(base_weight, *self._get_device_indices(active_adapter, base_weight), columns)
                 self.set_base_weight(base_weight)
 
     def get_delta_weight(self, adapter: str) -> torch.Tensor:
         """
         Compute the delta weight for the given adapter. It is non-zero only in the `r` selected columns, i.e. its rank
-        is at most `r`.
+        is at most `r`. With RAPA, it is non-zero only in the selected submatrix, so its rank is at most the smaller
+        number of selected rows and columns.
 
         Args:
             adapter (str):
                 The name of the adapter for which the delta weight should be computed.
         """
         delta = self.paca_delta[adapter]
-        idx = self.paca_indices[adapter].to(delta.device)
         delta_weight = torch.zeros(self.out_features, self.in_features, device=delta.device, dtype=delta.dtype)
-        return delta_weight.index_copy(1, idx, delta * self.scaling[adapter])
+        _write(delta_weight, *self._get_device_indices(adapter, delta_weight), delta * self.scaling[adapter])
+        return delta_weight
 
     def forward(self, x: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
         active_adapters = [a for a in self.active_adapters if a in self.paca_delta.keys()]
@@ -365,6 +496,7 @@ class Linear(nn.Module, PacaLayer):
         else:
             _warn_once_about_module_hooks(self)
             indices = tuple(self.paca_indices[a] for a in active_adapters)
+            row_indices = tuple(self._get_row_indices(a) for a in active_adapters)
             scalings = tuple(self.scaling[a] for a in active_adapters)
             deltas = [self.paca_delta[a] for a in active_adapters]
             bias = self.get_base_layer().bias
@@ -374,14 +506,21 @@ class Linear(nn.Module, PacaLayer):
                 if torch.is_autocast_enabled(x.device.type):
                     x = x.to(torch.get_autocast_dtype(x.device.type))
                 result = torch.ops.peft.paca_linear_forward(
-                    x, self.get_base_layer().weight, bias, list(indices), [float(s) for s in scalings], deltas
+                    x,
+                    self.get_base_layer().weight,
+                    bias,
+                    list(indices),
+                    [float(s) for s in scalings],
+                    deltas,
+                    list(row_indices),
                 )[0]
             else:
-                result = _PacaLinearFunction.apply(x, bias, self, indices, scalings, *deltas)
+                result = _PacaLinearFunction.apply(x, bias, self, indices, row_indices, scalings, *deltas)
         return result
 
     def supports_lora_conversion(self, adapter_name: str = "default") -> bool:
-        # the delta weight is non-zero in r columns only, so a LoRA adapter of rank r represents it exactly
+        # the delta weight is non-zero in r columns (or, with RAPA, in a submatrix) only, so a LoRA adapter of rank r
+        # (or the smaller side of the submatrix) represents it exactly
         return True
 
     def _get_additive_delta(self, adapter_name: str = "default") -> torch.Tensor:
