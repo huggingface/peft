@@ -1220,44 +1220,46 @@ class BaseTuner(nn.Module, ABC):
 
         # Only mutate the model after all target discovery and validation has completed. The module names were
         # collected from the pre-injection module tree, so newly created adapter modules cannot be targeted recursively.
-        for key in module_names_to_inject:
-            parent, target, target_name = _get_submodules(model, key)
-            ctx = init_empty_weights if low_cpu_mem_usage else nullcontext
-            with ctx():
-                self._create_and_replace(peft_config, adapter_name, target, target_name, parent, current_key=key)
+        try:
+            for key in module_names_to_inject:
+                parent, target, target_name = _get_submodules(model, key)
+                ctx = init_empty_weights if low_cpu_mem_usage else nullcontext
+                with ctx():
+                    self._create_and_replace(peft_config, adapter_name, target, target_name, parent, current_key=key)
 
-        for key in targets_to_tie:
-            parent, target, target_name = _get_submodules(model, key)
-            ctx = init_empty_weights if low_cpu_mem_usage else nullcontext
-            with ctx():
-                self._create_and_replace(peft_config, adapter_name, target, target_name, parent, current_key=key)
+            for key in targets_to_tie:
+                parent, target, target_name = _get_submodules(model, key)
+                ctx = init_empty_weights if low_cpu_mem_usage else nullcontext
+                with ctx():
+                    self._create_and_replace(peft_config, adapter_name, target, target_name, parent, current_key=key)
 
-        ################
-        # HOUSEKEEPING #
-        ################
+            ################
+            # HOUSEKEEPING #
+            ################
 
-        # It's important to set the adapter here (again), because otherwise it can happen that if a 2nd adapter is
-        # added, and it targets different layer(s) than the first adapter (which is active), then those different
-        # layers will be activated, which we don't want.
-        self.set_adapter(self.active_adapters, inference_mode=peft_config.inference_mode)
-        self._mark_only_adapters_as_trainable(model)
+            # It's important to set the adapter here (again), because otherwise it can happen that if a 2nd adapter is
+            # added, and it targets different layer(s) than the first adapter (which is active), then those different
+            # layers will be activated, which we don't want.
+            self.set_adapter(self.active_adapters, inference_mode=peft_config.inference_mode)
+            self._mark_only_adapters_as_trainable(model)
 
-        set_additional_trainable_modules(
-            model=model,
-            peft_config=peft_config,
-            model_config=BaseTuner.get_model_config(self),
-            adapter_name=adapter_name,
-            activate_adapter=adapter_name in self.active_adapters,
-        )
+            set_additional_trainable_modules(
+                model=model,
+                peft_config=peft_config,
+                model_config=BaseTuner.get_model_config(self),
+                adapter_name=adapter_name,
+                activate_adapter=adapter_name in self.active_adapters,
+            )
+        finally:
+            # Restore existing adapter training state after housekeeping, also when injection fails midway, then
+            # initialize the newly added adapter from its config.
+            self._restore_adapter_modules_training(existing_adapter_modules_training)
+            for parameter, requires_grad in mapping_existing_parameter_requires_grad:
+                parameter.requires_grad = requires_grad
 
-        # Restore existing adapter training state after housekeeping, then initialize the newly added adapter from its config.
-        self._restore_adapter_modules_training(existing_adapter_modules_training)
         for module in model.modules():
             if isinstance(module, BaseTunerLayer):
                 module.set_training(adapter_name, not peft_config.inference_mode)
-
-        for parameter, requires_grad in mapping_existing_parameter_requires_grad:
-            parameter.requires_grad = requires_grad
 
         # the new adapter may have wrapped a module that a runtime check observes, the check must see the outermost module
         move_runtime_checks(model)
