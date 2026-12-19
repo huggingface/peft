@@ -14,7 +14,6 @@
 
 # NOTE: don't import from this module unless transformers v5+ is used
 import copy
-import itertools
 import re
 from typing import Any
 
@@ -36,7 +35,7 @@ from transformers.core_model_loading import (
 )
 
 from peft import PeftConfig, PeftType
-from peft.tuners.tuners_utils import _maybe_include_all_linear_layers, check_target_module_exists
+from peft.tuners.tuners_utils import BaseTunerLayer, _maybe_include_all_linear_layers, check_target_module_exists
 from peft.utils.constants import INCLUDE_LINEAR_LAYERS_SHORTHAND
 from peft.utils.integrations import remove_torch_wrapper_names
 
@@ -354,19 +353,40 @@ _MOE_FUSED_TARGETS: dict[str, dict[str, set[str]]] = {
 }
 
 
+def _strip_base_layer_from_name(name: str) -> str:
+    """Remove `.base_layer` segments inserted by nested `BaseTunerLayer` wrappers."""
+    marker = ".base_layer"
+    while marker in name:
+        prefix, _, suffix = name.rpartition(marker)
+        name = prefix + suffix
+    return name
+
+
+def _is_adapter_internal(name: str, adapter_prefixes: tuple[str, ...]) -> bool:
+    """Return True if `name` is an adapter-owned submodule (e.g. `lora_A`), not a wrapped `base_layer`."""
+    for prefix in adapter_prefixes:
+        if name.startswith(prefix):
+            tail = name[len(prefix) :]
+            if any(part != "base_layer" for part in tail.split(".")):
+                return True
+    return False
+
+
 def _resolve_string_target_modules(
     peft_config: PeftConfig, model: torch.nn.Module, target_module_mapping: dict[str, str]
 ) -> set[str]:
-    """Resolve a string `target_modules` (a regex or `"all-linear"`) to the concrete leaf names it targets.
+    """Resolve a string `target_modules` (a regex or `"all-linear"`) to the concrete target names it matches.
 
     The keys of `target_module_mapping` are the v4 projection names that were renamed/fused on v5: the expert
-    projections (`gate_proj`, `up_proj`, `down_proj`) and the router `gate`. Resolving the string to leaf names up
-    front lets the list-based remap downstream stay unchanged for a regex and for `"all-linear"` alike.
+    projections (`gate_proj`, `up_proj`, `down_proj`) and the router `gate`. Resolving the string up front lets the
+    list-based remap downstream stay unchanged for a regex and for `"all-linear"` alike.
 
     `"all-linear"` matched every `nn.Linear` on the v4 model, so it targeted all of those projections; on v5 they are
     no longer `nn.Linear` (the experts are fused into stacked parameters, the router became a custom module), so they
     are added directly by name. A regex only targets what it spells out, so the experts -- which no longer exist as
-    real keys -- are recovered by probing each reconstructed v4 key against the pattern.
+    real keys -- are recovered by probing each reconstructed v4 key against the pattern. When a regex only matches a
+    subset of occurrences for a leaf name (e.g. a layer-scoped regex like `r"model\\.layers\\.1\\..*"`), the full
+    matched paths are kept so layer scoping is preserved; when all occurrences of a leaf match, the leaf name is used.
     """
     if peft_config.target_modules.lower() == INCLUDE_LINEAR_LAYERS_SHORTHAND:
         # attention projections are still `nn.Linear` on v5, so resolve them by type; the experts and router were
@@ -374,38 +394,45 @@ def _resolve_string_target_modules(
         resolved = _maybe_include_all_linear_layers(copy.copy(peft_config), model).target_modules
         return {name.rsplit(".", 1)[-1] for name in resolved} | target_module_mapping.keys()
 
-    # regex: leaf names of the real module/parameter keys it matches (q/k/v_proj, the router module, `down_proj`, ...)
-    module_keys = [name for name, _ in model.named_modules()]
-    param_keys = [name for name, _ in model.named_parameters()]
-    # TODO: by adding the leaf names here, we may match too broadly if only specific layers ara targeted,
-    # e.g. for target_modules=r"model\.layers\.0\.mlp"
-    matched = {
-        key.rsplit(".", 1)[-1]
-        for key in itertools.chain(module_keys, param_keys)
-        if check_target_module_exists(peft_config, key)
-    }
+    named_modules = list(model.named_modules())
+    existing_adapter_prefixes = tuple(f"{name}." for name, mod in named_modules if isinstance(mod, BaseTunerLayer))
 
-    # The pre-fusion experts (`gate_proj`, `up_proj`) live inside the stacked `gate_up_proj` parameter, so a regex
-    # naming them matches no real key. Recover them from that parameter's container: e.g. for the parameter
-    # `model.layers.0.mlp.experts.gate_up_proj`, probe the reconstructed v4 key `model.layers.0.mlp.experts.gate_proj`.
+    all_keys_by_leaf: dict[str, set[str]] = {}
+    matched_keys_by_leaf: dict[str, set[str]] = {}
     new_name_to_containers: dict[str, set[str]] = {}
-    for name in param_keys:
-        container, _, leaf = name.rpartition(".")
-        if leaf == "weight":
-            # "weight" is the general name for parameters (nn.Linear etc.) and would never be renamed. Note: The skip is
-            # not stricly needed, since below we check if new_name is in new_name_to_containers. But it's easier to
-            # debug this function if new_name_to_containers does not contain dozens of entries for "weight".
-            continue
-        new_name_to_containers.setdefault(leaf, set()).add(container)
 
-    for old_name, new_name in target_module_mapping.items():
-        if old_name in matched:
+    for module_name, module in named_modules:
+        if module_name and not module_name.startswith(existing_adapter_prefixes):
+            leaf = module_name.rsplit(".", 1)[-1]
+            all_keys_by_leaf.setdefault(leaf, set()).add(module_name)
+            if check_target_module_exists(peft_config, module_name):
+                matched_keys_by_leaf.setdefault(leaf, set()).add(module_name)
+
+        if _is_adapter_internal(module_name, existing_adapter_prefixes):
             continue
-        # one hit suffices -- `matched` holds leaf names, so stop at the first container (layer) the regex matches
+        container = _strip_base_layer_from_name(module_name)
+        for param_name, _ in module.named_parameters(recurse=False):
+            if param_name == "weight":
+                # "weight" is the general name for parameters (nn.Linear etc.) and would never be renamed.
+                continue
+            new_name_to_containers.setdefault(param_name, set()).add(container)
+
+    # The pre-fusion experts (`gate_proj`, `up_proj`, `down_proj`, `w1`, `w2`, `w3`) live as stacked parameters on
+    # their container (e.g. `model.layers.0.mlp.experts.gate_up_proj`), so a regex naming them may match no real module
+    # key. Probe every reconstructed v4 key `<container>.<old_name>` across all layers to preserve layer scoping.
+    for old_name, new_name in target_module_mapping.items():
         for container in new_name_to_containers.get(new_name, ()):
-            if check_target_module_exists(peft_config, f"{container}.{old_name}"):
-                matched.add(old_name)
-                break
+            reconstructed = f"{container}.{old_name}" if container else old_name
+            all_keys_by_leaf.setdefault(old_name, set()).add(reconstructed)
+            if check_target_module_exists(peft_config, reconstructed):
+                matched_keys_by_leaf.setdefault(old_name, set()).add(reconstructed)
+
+    matched: set[str] = set()
+    for leaf, keys in matched_keys_by_leaf.items():
+        if keys == all_keys_by_leaf[leaf]:
+            matched.add(leaf)
+        else:
+            matched.update(keys)
     return matched
 
 
@@ -448,15 +475,22 @@ def _convert_peft_config_moe(peft_config: PeftConfig, model: torch.nn.Module) ->
     peft_config.target_modules = set(peft_config.target_modules or [])
 
     new_target_parameters = peft_config.target_parameters.copy()
+    converted_target_parameters: set[str] = set()
     remaining_target_modules = set()
-    matched_fused_targets: dict[str, set[str]] = {new_name: set() for new_name in fused_targets}
+    # Track fused targets per resolved model parameter path `(param_name, mapped_new_name)` so partial fusion across
+    # different layers (e.g. gate_proj on layer 1 + up_proj on layer 2) is caught per layer, while mixed suffix and
+    # scoped targets that resolve to the same fused parameter (e.g. bare `gate_proj` + `...experts.up_proj`) combine.
+    matched_fused_targets: dict[tuple[str, str], set[str]] = {}
+    fused_target_keys: dict[tuple[str, str], set[str]] = {}
 
     named_modules = list(model.named_modules())
+    existing_adapter_prefixes = tuple(f"{name}." for name, mod in named_modules if isinstance(mod, BaseTunerLayer))
     # parameters that can only be targeted through target_parameters, e.g. the fused experts
     non_linear_param_names = [
-        f"{module_name}.{param_name}" if module_name else param_name
+        f"{unwrapped}.{param_name}" if unwrapped else param_name
         for module_name, module in named_modules
-        if not isinstance(module, torch.nn.Linear)
+        if not isinstance(module, torch.nn.Linear) and not _is_adapter_internal(module_name, existing_adapter_prefixes)
+        for unwrapped in (_strip_base_layer_from_name(module_name),)
         for param_name, _ in module.named_parameters(recurse=False)
     ]
     for target in peft_config.target_modules:
@@ -478,11 +512,11 @@ def _convert_peft_config_moe(peft_config: PeftConfig, model: torch.nn.Module) ->
         # target_module=gate -> target_parameter=gate.weight
         # target_module=layers.0.gate -> target_parameter=layers.0.gate.weight
 
-        def str_rreplace(s, old, new, count=-1):
+        def str_rreplace(s, old, new, count=1):
             # this is the same as str.replace(...) but counting from the right side instead of left side
             return new.join(s.rsplit(old, count))
 
-        new_target_name = str_rreplace(target, mapped_old_name, mapped_new_name, count=-1)
+        new_target_name = str_rreplace(target, mapped_old_name, mapped_new_name, count=1)
 
         # For the target module to target parameter conversion, we have to be careful since the same name in
         # target_module_mapping can refer to both a module and a parameter in the new architecture (e.g. "down_proj" in
@@ -493,42 +527,74 @@ def _convert_peft_config_moe(peft_config: PeftConfig, model: torch.nn.Module) ->
         target_config = copy.copy(peft_config)
         target_config.target_modules = {target}
         matching_modules = [
-            module for name, module in named_modules if check_target_module_exists(target_config, name)
+            module
+            for name, module in named_modules
+            if name
+            and not name.startswith(existing_adapter_prefixes)
+            and check_target_module_exists(target_config, name)
         ]
-        all_matching_modules_are_linear = all(isinstance(module, torch.nn.Linear) for module in matching_modules)
+        all_matching_modules_are_linear = all(
+            isinstance(module.get_base_layer() if isinstance(module, BaseTunerLayer) else module, torch.nn.Linear)
+            for module in matching_modules
+        )
+        matching_non_linear_params = [
+            name
+            for name in non_linear_param_names
+            if (name == new_target_name) or name.endswith(f".{new_target_name}")
+        ]
         if matching_modules and all_matching_modules_are_linear:
             remaining_target_modules.add(target)
-            if not any(
-                (name == new_target_name) or name.endswith(f".{new_target_name}") for name in non_linear_param_names
-            ):
+            if not matching_non_linear_params:
                 continue
 
-        new_target_parameters.add(new_target_name)
+        converted_target_parameters.add(new_target_name)
 
         # check if the parameter is fused
         if mapped_new_name in fused_targets and mapped_old_name is not None:
-            matched_fused_targets.setdefault(mapped_new_name, set()).add(mapped_old_name)
+            resolved_params = matching_non_linear_params or [new_target_name]
+            for param_name in resolved_params:
+                key = (param_name, mapped_new_name)
+                matched_fused_targets.setdefault(key, set()).add(mapped_old_name)
+                fused_target_keys.setdefault(key, set()).add(new_target_name)
 
-    for new_name, required_old_targets in fused_targets.items():
-        present_targets = matched_fused_targets.get(new_name, set())
+    fused_pattern_keys: dict[str, int] = {}
+    for (param_name, mapped_new_name), present_targets in sorted(matched_fused_targets.items()):
+        required_old_targets = fused_targets[mapped_new_name]
+        source_keys = fused_target_keys[(param_name, mapped_new_name)]
         if 0 < len(present_targets) < len(required_old_targets):
             missing = ", ".join(sorted(set(required_old_targets) - present_targets))
             present = ", ".join(sorted(present_targets))
+            display_name = mapped_new_name if source_keys == {mapped_new_name} else param_name
             raise ValueError(
                 f"Cannot convert PEFT target(s) {present} without also targeting {missing} because they are fused "
-                f"into {new_name}."
+                f"into {display_name}."
             )
 
         if len(present_targets) == len(required_old_targets) and len(required_old_targets) > 1:
-            # TODO: if there is already a rank or alpha pattern for this module, we should update that instead, but
-            # it's not trivial to detect a match here
-            peft_config.rank_pattern[rf".*\.{re.escape(new_name)}"] = peft_config.r * len(required_old_targets)
-            # Preserve per-branch LoRA scaling after fusion.
-            # Example: w1 + w3 => r doubles, so alpha must also double to keep alpha/r unchanged.
-            peft_config.alpha_pattern[rf".*\.{re.escape(new_name)}"] = peft_config.lora_alpha * len(
-                required_old_targets
-            )
+            if mapped_new_name in source_keys:
+                pattern_key = rf".*\.{re.escape(mapped_new_name)}"
+            elif len(source_keys) == 1:
+                pattern_key = re.escape(next(iter(source_keys)))
+            else:
+                pattern_key = re.escape(param_name)
+            fused_pattern_keys[pattern_key] = len(required_old_targets)
 
+    for pattern_key, factor in fused_pattern_keys.items():
+        # TODO: if there is already a rank or alpha pattern for this module, we should update that instead, but
+        # it's not trivial to detect a match here
+        peft_config.rank_pattern[pattern_key] = peft_config.r * factor
+        # Preserve per-branch LoRA scaling after fusion.
+        # Example: w1 + w3 => r doubles, so alpha must also double to keep alpha/r unchanged.
+        peft_config.alpha_pattern[pattern_key] = peft_config.lora_alpha * factor
+
+    # Drop redundant converted dotted paths already covered by a broader converted suffix (e.g. `gate_up_proj`
+    # covers `model.layers.1.mlp.experts.gate_up_proj` when mixing broad and scoped regexes).
+    converted_target_parameters = {
+        param
+        for param in converted_target_parameters
+        if not any(other != param and param.endswith(f".{other}") for other in converted_target_parameters)
+    }
+    new_target_parameters.update(converted_target_parameters)
     peft_config.target_parameters = new_target_parameters
     peft_config.target_modules = remaining_target_modules
 

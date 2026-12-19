@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
 import re
 
 import pytest
@@ -1116,25 +1117,34 @@ class TestTargetParameters:
     @pytest.mark.parametrize(
         "target_modules",
         [
-            r"model\.layers\.1\.(self_attn\.q_proj|mlp\.(gate|experts\.(gate_proj|up_proj|down_proj)))",
-            r"model\.layers\.1\.(self_attn\.q_proj|mlp\.(gate|experts\.\d+\.(gate_proj|up_proj|down_proj)))",
+            pytest.param(
+                r"model\.layers\.1\.(self_attn\.q_proj|mlp\.(gate|experts\.(gate_proj|up_proj|down_proj)))",
+                id="regex",
+            ),
+            pytest.param(
+                r"model\.layers\.1\.(self_attn\.q_proj|mlp\.(gate|experts\.\d+\.(gate_proj|up_proj|down_proj)))",
+                id="numbered-expert-regex",
+                marks=pytest.mark.xfail(
+                    strict=True,
+                    reason="Legacy expert conversion does not support numbered expert regexes on fused v5 experts",
+                ),
+            ),
         ],
-        ids=["regex", "numbered-expert-regex"],
-    )
-    @pytest.mark.xfail(
-        strict=True, reason="Legacy expert conversion with regex target_modules still loses layer scope"
     )
     def test_qwen_legacy_targets_install_parameter_adapters_on_correct_layer_regex_target(
         self, qwen_model, target_modules
     ):
         # Same test as test_qwen_legacy_targets_install_parameter_adapters_on_correct_layer above but with
-        # target_modules as string. This still fails because _resolve_string_target_modules does not correctly keep the
-        # layer index.
+        # target_modules as a layer-scoped regex string.
         config = LoraConfig(r=2, lora_alpha=2, target_modules=target_modules)
         model = get_peft_model(qwen_model, config)
 
-        # only layer 1 should be targeted but right now, all layers are targeted -> xfail
-        assert config.target_parameters != {"down_proj", "gate_up_proj", "gate.weight"}
+        assert config.target_modules == {"model.layers.1.self_attn.q_proj"}
+        assert set(config.target_parameters) == {
+            "model.layers.1.mlp.gate.weight",
+            "model.layers.1.mlp.experts.gate_up_proj",
+            "model.layers.1.mlp.experts.down_proj",
+        }
 
         layers = model.get_base_model().model.layers
         assert isinstance(layers[1].self_attn.q_proj, Linear)
@@ -1150,20 +1160,133 @@ class TestTargetParameters:
         assert experts.base_layer.r["default"] == 4
         assert experts.base_layer.lora_alpha["default"] == 4
 
-        # layers[2] should not be updated but it is -> xfail
         assert not isinstance(layers[2].mlp.experts, LoraLayer)
         assert not isinstance(layers[2].mlp.gate, LoraLayer)
         assert not isinstance(layers[0].mlp.down_proj, LoraLayer)
 
-        # expected: q_proj, gate, gate_up_proj, down_proj for one layer -> xfail
+        # expected: q_proj, gate, gate_up_proj, down_proj for layer 1 only
         adapters = [module for module in model.modules() if isinstance(module, LoraLayer)]
         assert len(adapters) == 4
 
         # Resolve a fresh legacy config against the already wrapped architecture, without targeting adapter internals.
         model.add_adapter("other", LoraConfig(r=2, lora_alpha=2, target_modules=target_modules))
-        # same issue as above: should be only 4 targets -> xfail
         assert len([module for module in model.modules() if isinstance(module, LoraLayer)]) == 4
         assert all("other" in adapter.lora_A for adapter in adapters)
+
+    @pytest.mark.parametrize(
+        "target_modules",
+        [
+            r"model\.layers\.1\.self_attn\.(q_proj|v_proj)",
+            r"model\.layers\.1\.self_attn\.[qv]_proj.*",
+        ],
+        ids=["exact-projections", "trailing-wildcard-no-weight-leak"],
+    )
+    def test_qwen_layer_scoped_attention_regex_preserves_layer_scope(self, qwen_model, target_modules):
+        # Regression test for #4328: a layer-scoped regex on attention projections must not broaden to all layers
+        # or leak `.weight` parameter names into target_modules.
+        config = LoraConfig(r=2, lora_alpha=2, target_modules=target_modules)
+        model = get_peft_model(qwen_model, config)
+
+        assert config.target_modules == {"model.layers.1.self_attn.q_proj", "model.layers.1.self_attn.v_proj"}
+        assert not config.target_parameters
+
+        layers = model.get_base_model().model.layers
+        assert isinstance(layers[1].self_attn.q_proj, Linear)
+        assert isinstance(layers[1].self_attn.v_proj, Linear)
+        for idx in (0, 2):
+            assert not isinstance(layers[idx].self_attn.q_proj, LoraLayer)
+            assert not isinstance(layers[idx].self_attn.v_proj, LoraLayer)
+        assert len([module for module in model.modules() if isinstance(module, LoraLayer)]) == 2
+
+    def test_qwen_layer_scoped_dense_mlp_regex_skips_moe_experts(self, qwen_model):
+        # Targeting only layer 0's dense `gate_proj` via regex must not convert MoE experts on layers 1-2 or raise a
+        # partial-fusion error.
+        config = LoraConfig(r=2, lora_alpha=2, target_modules=r"model\.layers\.0\.mlp\.gate_proj")
+        model = get_peft_model(qwen_model, config)
+
+        assert config.target_modules == {"model.layers.0.mlp.gate_proj"}
+        assert not config.target_parameters
+
+        layers = model.get_base_model().model.layers
+        assert isinstance(layers[0].mlp.gate_proj, Linear)
+        assert not isinstance(layers[1].mlp.experts, LoraLayer)
+        assert not isinstance(layers[2].mlp.experts, LoraLayer)
+        assert len([module for module in model.modules() if isinstance(module, LoraLayer)]) == 1
+
+    @pytest.mark.parametrize(
+        "target_modules",
+        [
+            r"model\.layers\.1\.mlp\.experts\.gate_proj|model\.layers\.2\.mlp\.experts\.up_proj",
+            ["model.layers.1.mlp.experts.gate_proj", "model.layers.2.mlp.experts.up_proj"],
+            r".*\.gate_proj|model\.layers\.1\.mlp\.experts\.up_proj",
+        ],
+        ids=["regex", "list", "broad-gate-single-layer-up"],
+    )
+    def test_qwen_cross_layer_partial_fusion_raises(self, qwen_model, target_modules):
+        # Partial fusion must be validated per resolved parameter: gate_proj on layer 1 + up_proj on layer 2 (or
+        # broad gate_proj with up_proj on only one MoE layer) cannot satisfy fusion on every matched expert.
+        config = LoraConfig(r=2, lora_alpha=2, target_modules=target_modules)
+        with pytest.raises(ValueError, match="Cannot convert PEFT target\\(s\\) .* because they are fused into"):
+            get_peft_model(qwen_model, config)
+
+    @pytest.mark.parametrize(
+        "target_modules",
+        [
+            r".*\.gate_proj|.*\.experts\.up_proj",
+            ["gate_proj", "model.layers.1.mlp.experts.up_proj", "model.layers.2.mlp.experts.up_proj"],
+        ],
+        ids=["regex", "list"],
+    )
+    def test_qwen_mixed_suffix_and_scoped_targets_satisfy_fusion(self, qwen_model, target_modules):
+        # Selecting gate_proj across all layers (dense layer 0 + MoE layers 1-2) while scoping up_proj to MoE experts
+        # satisfies fusion on every MoE layer even though gate_proj collapses to a suffix and up_proj stays scoped.
+        config = LoraConfig(r=2, lora_alpha=2, target_modules=target_modules)
+        model = get_peft_model(qwen_model, config)
+
+        assert config.target_modules == {"gate_proj"}
+        assert set(config.target_parameters) == {"gate_up_proj"}
+        assert config.rank_pattern == {r".*\.gate_up_proj": 4}
+        assert config.alpha_pattern == {r".*\.gate_up_proj": 4}
+
+        layers = model.get_base_model().model.layers
+        assert isinstance(layers[0].mlp.gate_proj, Linear)
+        assert not isinstance(layers[0].mlp.up_proj, LoraLayer)
+        for idx in (1, 2):
+            assert isinstance(layers[idx].mlp.experts, ParamWrapper)
+            assert layers[idx].mlp.experts.parameter_name == "gate_up_proj"
+            assert layers[idx].mlp.experts.r["default"] == 4
+            assert layers[idx].mlp.experts.lora_alpha["default"] == 4
+        assert len([module for module in model.modules() if isinstance(module, LoraLayer)]) == 3
+
+    def test_qwen_layer_scoped_regex_save_load_roundtrip(self, qwen_model, tmp_path):
+        # Saving and reloading a layer-scoped regex MoE adapter must preserve layer scoping, fused rank/alpha, and
+        # forward outputs idempotently.
+        regex = r"model\.layers\.1\.(self_attn\.q_proj|mlp\.(gate|experts\.(gate_proj|up_proj|down_proj)))"
+        fresh_base = copy.deepcopy(qwen_model)
+        inputs = torch.tensor([[1, 2, 3, 4]])
+
+        peft_model = get_peft_model(
+            qwen_model, LoraConfig(r=2, lora_alpha=2, target_modules=regex, init_lora_weights=False)
+        )
+        peft_model.eval()
+        with torch.inference_mode():
+            logits_before = peft_model(inputs).logits
+        peft_model.save_pretrained(tmp_path)
+
+        reloaded = PeftModel.from_pretrained(fresh_base, tmp_path)
+        reloaded.eval()
+        with torch.inference_mode():
+            logits_after = reloaded(inputs).logits
+
+        assert torch.allclose(logits_before, logits_after, atol=1e-5, rtol=1e-5)
+        reloaded_config = reloaded.peft_config["default"]
+        assert reloaded_config.target_modules == {"model.layers.1.self_attn.q_proj"}
+        assert set(reloaded_config.target_parameters) == {
+            "model.layers.1.mlp.gate.weight",
+            "model.layers.1.mlp.experts.gate_up_proj",
+            "model.layers.1.mlp.experts.down_proj",
+        }
+        assert len([module for module in reloaded.modules() if isinstance(module, LoraLayer)]) == 4
 
     @pytest.mark.parametrize("target_modules", [["down_proj"], r".*\.down_proj"], ids=["suffix", "regex"])
     @pytest.mark.xfail(strict=True, reason="Broad MoE targets are not scoped to layers in the converted config")
