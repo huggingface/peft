@@ -861,6 +861,12 @@ class TestDecoderModels(PeftCommonTester):
     @pytest.mark.parametrize("config_cls,config_kwargs", ALL_CONFIGS)
     def test_zero_embedding_check_modules_to_save(self, model_id, config_cls, config_kwargs):
         _skip_if_not_conv1d_supported(model_id, config_cls)
+
+    @pytest.mark.parametrize("model_id", PEFT_DECODER_MODELS_TO_TEST)
+    @pytest.mark.parametrize("config_cls,config_kwargs", ALL_CONFIGS)
+    def test_peft_training_hooks(self, model_id, config_cls, config_kwargs, monkeypatch):
+        _skip_if_not_conv1d_supported(model_id, config_cls)
+        self._test_peft_training_hooks(model_id, config_cls, config_kwargs, monkeypatch)
         self._test_zero_embedding_check_modules_to_save(model_id, config_cls, config_kwargs.copy())
 
     @pytest.mark.parametrize("model_id", PEFT_DECODER_MODELS_TO_TEST)
