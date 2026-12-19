@@ -364,6 +364,29 @@ class RankAllocator:
         self.exp_avg_ipt = {}
         self.exp_avg_unc = {}
 
+    def state_dict(self) -> dict:
+        """
+        Return the state that `update_and_allocate` builds up during training: the importance scores, their moving
+        averages and the rank pattern.
+
+        This state is not part of the model's or the optimizer's state dict. Save it with every training checkpoint
+        and restore it with `load_state_dict`, so that a resumed run allocates ranks as the uninterrupted run does.
+        With Accelerate, `accelerator.register_for_checkpointing(model.base_model.rankallocator)` does both.
+        """
+        return {
+            "ipt": dict(self.ipt),
+            "exp_avg_ipt": dict(self.exp_avg_ipt),
+            "exp_avg_unc": dict(self.exp_avg_unc),
+            "rank_pattern": self.peft_config.rank_pattern,
+        }
+
+    def load_state_dict(self, state_dict: dict) -> None:
+        """Restore the state returned by `state_dict`."""
+        self.ipt = dict(state_dict["ipt"])
+        self.exp_avg_ipt = dict(state_dict["exp_avg_ipt"])
+        self.exp_avg_unc = dict(state_dict["exp_avg_unc"])
+        self.peft_config.rank_pattern = state_dict["rank_pattern"]
+
     def _set_budget_scheduler(self, model):
         self.init_bgt = 0
         self.name_set = set()
@@ -402,6 +425,9 @@ class RankAllocator:
                     self.ipt[n] = torch.zeros_like(p)
                     self.exp_avg_ipt[n] = torch.zeros_like(p)
                     self.exp_avg_unc[n] = torch.zeros_like(p)
+                elif self.exp_avg_ipt[n].device != p.device:  # state loaded from a checkpoint on another device
+                    self.exp_avg_ipt[n] = self.exp_avg_ipt[n].to(p.device)
+                    self.exp_avg_unc[n] = self.exp_avg_unc[n].to(p.device)
                 with torch.no_grad():
                     if deepspeed_config() is not None:
                         import deepspeed
