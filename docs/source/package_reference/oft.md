@@ -47,6 +47,8 @@ Similar to LoRA, the weights learned by OFT can be integrated into the pretraine
 For using OFT for quantized finetuning with [TRL](https://github.com/huggingface/trl) for `SFT`, `PPO`, or `DPO` fine-tuning, follow the following outline:
 
 ```py
+import torch
+
 from transformers import AutoTokenizer, AutoModelForCausalLM, BitsAndBytesConfig
 from trl import SFTTrainer
 from peft import OFTConfig

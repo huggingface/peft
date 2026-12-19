@@ -209,6 +209,8 @@ You need to configure the initialization method to "astra", explicitly set `targ
 calibration dataset to collect covariance matrices.
 
 ```py
+import torch
+
 @torch.no_grad()
 def run_model():
     # Assume `model` and `dataset` is in context...
