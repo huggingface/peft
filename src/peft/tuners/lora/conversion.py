@@ -261,6 +261,12 @@ def convert_to_lora(
         peft_config = model.peft_config[adapter_name]
         config_kwargs["target_modules"] = copy.copy(peft_config.target_modules)
         config_kwargs["base_model_name_or_path"] = peft_config.base_model_name_or_path
+        # Preserve exclude_modules so the converted LoraConfig targets the same set of
+        # modules. Without this, str-regex and non-empty set/list values were silently
+        # dropped, causing missing-adapter-key warnings and meta-tensor crashes on reload.
+        src_excl = getattr(peft_config, "exclude_modules", None)
+        if src_excl:
+            config_kwargs["exclude_modules"] = copy.copy(src_excl)
         if hasattr(peft_config, "layers_pattern"):
             # those two go hand in hand
             config_kwargs["layers_pattern"] = peft_config.layers_pattern
@@ -310,7 +316,12 @@ def convert_to_lora(
             # This shouldn't really happen, as we ensure that the rank is greater than 0 (int) or, for thresholds
             # (float), at least one SV is included. But better be safe than sorry, as, in principle, it is fine to
             # exclude some layers. Also makes this more future proof.
-            lora_config.exclude_modules.add(name.removeprefix(peft_prefix))
+            # When exclude_modules was a str regex (copied from the source config), we cannot
+            # call .add() on it; convert to a set first so the new exclusion can be recorded.
+            if isinstance(lora_config.exclude_modules, str):
+                lora_config.exclude_modules = {name.removeprefix(peft_prefix)}
+            else:
+                lora_config.exclude_modules.add(name.removeprefix(peft_prefix))
             continue
 
         # the rank was dynamically adjusted, store it in rank and alpha pattern

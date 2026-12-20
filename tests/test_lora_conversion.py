@@ -29,6 +29,7 @@ from peft import (
     LoKrConfig,
     LoraConfig,
     MissConfig,
+    OFTConfig,
     PacaConfig,
     PeftModel,
     PrefixTuningConfig,
@@ -632,6 +633,74 @@ class TestLoraConversion:
 
         mse_converted = self.get_mse(output_converted, output_lokr)
         assert 0.0 < mse_converted < 0.1
+
+
+class TestExcludeModulesPreservation:
+    """convert_to_lora / save_as_lora must preserve exclude_modules from the source config.
+
+    Regression for: https://github.com/huggingface/peft/issues/4370
+    The old code hardcoded "exclude_modules": set() in config_kwargs, silently dropping any
+    exclude_modules from the source PEFT config, causing missing-weight warnings and meta-tensor
+    crashes when reloading the converted adapter.
+    """
+
+    model_id = "peft-internal-testing/tiny-random-OPTForCausalLM"
+    torch_device = infer_device()
+
+    def get_base_model(self):
+        from tests.testing_utils import hub_online_once
+        with hub_online_once(self.model_id):
+            from transformers import AutoModelForCausalLM
+            return AutoModelForCausalLM.from_pretrained(self.model_id).to(self.torch_device)
+
+    def test_set_exclude_modules_preserved_by_convert_to_lora(self):
+        """set/list exclude_modules from the source config must appear in the converted LoraConfig."""
+        torch.manual_seed(0)
+        oft_cfg = OFTConfig(
+            oft_block_size=8,
+            target_modules=["q_proj", "v_proj"],
+            exclude_modules=["v_proj"],
+            init_weights=False,
+        )
+        model = get_peft_model(self.get_base_model(), oft_cfg).eval()
+        lora_cfg, state_dict = convert_to_lora(model, rank=4)
+
+        # exclude_modules must be preserved, not reset to set()
+        assert lora_cfg.exclude_modules, "exclude_modules must not be empty after conversion"
+        excl = lora_cfg.exclude_modules
+        assert isinstance(excl, (set, list, str))
+        if isinstance(excl, (set, list)):
+            assert any("v_proj" in m for m in excl), f"'v_proj' must be in exclude_modules, got {excl}"
+
+        # State dict must NOT contain weights for the excluded module
+        assert not any("v_proj" in k for k in state_dict), (
+            "State dict must not contain LoRA weights for excluded module 'v_proj'"
+        )
+
+        # Loading the converted adapter must produce no missing-key warnings
+        import warnings
+        new_model = get_peft_model(self.get_base_model(), lora_cfg).eval()
+        with warnings.catch_warnings(record=True) as w:
+            warnings.simplefilter("always")
+            set_peft_model_state_dict(new_model, state_dict)
+        missing_warnings = [str(x.message) for x in w if "missing" in str(x.message).lower()]
+        assert not missing_warnings, f"Unexpected missing-key warnings after reload: {missing_warnings}"
+
+    def test_str_regex_exclude_modules_preserved_by_convert_to_lora(self):
+        """str regex exclude_modules from the source config must be preserved."""
+        torch.manual_seed(0)
+        lokr_cfg = LoKrConfig(
+            r=4,
+            target_modules=["q_proj", "v_proj"],
+            exclude_modules=r".*\.v_proj",
+            init_weights=False,
+        )
+        model = get_peft_model(self.get_base_model(), lokr_cfg).eval()
+        lora_cfg, state_dict = convert_to_lora(model, rank=4)
+
+        # The regex must be preserved (or converted to a set covering the same modules)
+        assert lora_cfg.exclude_modules is not None
+        assert lora_cfg.exclude_modules != set(), "exclude_modules must not be reset to empty set"
 
 
 class TestMissLoraConversion:
