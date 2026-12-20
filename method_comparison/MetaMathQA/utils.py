@@ -20,6 +20,7 @@ import enum
 import json
 import os
 import platform
+import re
 import subprocess
 import tempfile
 import warnings
@@ -434,12 +435,22 @@ def parse_answer(text: str) -> Optional[str]:
     return text
 
 
+_THOUSANDS_GROUPED_RE = re.compile(r"[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?")
+
+
+def _parse_decimal_part(token: str) -> Decimal:
+    token = token.strip()
+    if _THOUSANDS_GROUPED_RE.fullmatch(token):
+        token = token.replace(",", "")
+    return Decimal(token)
+
+
 def convert_to_decimal(s: Optional[str]) -> Optional[Decimal]:
     """
     Converts a string representing a number to a Decimal.
 
     The string may be:
-      - A simple number (e.g., "13", "65.33")
+      - A simple number (e.g., "13", "65.33", "2,125")
       - A fraction (e.g., "20/14")
     """
     if s is None:
@@ -452,14 +463,14 @@ def convert_to_decimal(s: Optional[str]) -> Optional[Decimal]:
             parts = s.split("/")
             if len(parts) != 2:
                 return None
-            numerator = Decimal(parts[0].strip())
-            denominator = Decimal(parts[1].strip())
+            numerator = _parse_decimal_part(parts[0])
+            denominator = _parse_decimal_part(parts[1])
             if denominator == 0:
                 return None
             value = numerator / denominator
         else:
             # Parse as a regular decimal or integer string.
-            value = Decimal(s)
+            value = _parse_decimal_part(s)
         return value
     except (DivisionByZero, InvalidOperation, ValueError):
         return None
