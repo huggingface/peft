@@ -56,7 +56,7 @@ can be determined based on the size of the weight matrices.
 > [!TIP]
 > For autoregressive models, target `k_proj`, `v_proj`, and `down_proj` — these are the layers the authors found to be most effective. Set `feedforward_modules=["down_proj"]` so IA3 knows which modules are feedforward layers and can apply the correct scaling.
 
-For the task of sequence classification, one can initialize the IA3 config for a Llama model as follows:
+For causal language modeling, one can initialize the IA3 config for a Llama-architecture model such as SmolLM as follows:
 
 ```py
 from peft import IA3Config, TaskType, get_peft_model
@@ -72,6 +72,17 @@ model = get_peft_model(model, peft_config)
 model.print_healthcheck()
 ```
 
+
+### Constraints
+
+IA3 currently has the following constraints:
+
+- Only `nn.Linear`, `transformers.pytorch_utils.Conv1D`, `nn.Conv2d`, and `nn.Conv3d` layers are supported.
+- Quantized layers are only supported for bitsandbytes 8-bit and 4-bit quantization. IA3 adapters can be trained on these layers, but they cannot be merged into a quantized base model.
+- `feedforward_modules` must be a subset of `target_modules`.
+- Unmerging an IA3 adapter divides the weights by the learned vectors, so the restored weights can differ slightly from the originals.
+
+If these constraints don't work for your use case, consider other methods instead.
 
 ### When to use IA3 vs LoRA
 
