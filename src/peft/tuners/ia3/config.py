@@ -18,7 +18,14 @@ from dataclasses import dataclass, field
 from typing import Optional, Union
 
 from peft.config import PeftConfig
-from peft.utils import PeftType
+from peft.utils import PeftType, _is_valid_match
+
+
+def _is_targeted(module_name: str, target_modules: set[str]) -> bool:
+    # Either name can be the more qualified one, e.g. "mlp.c_proj" and "c_proj".
+    return any(
+        _is_valid_match(module_name, target) or _is_valid_match(target, module_name) for target in target_modules
+    )
 
 
 @dataclass
@@ -108,5 +115,5 @@ class IA3Config(PeftConfig):
 
         # check if feedforward_modules is a subset of target_modules. run the check only if both are sets
         if isinstance(self.feedforward_modules, set) and isinstance(self.target_modules, set):
-            if not self.feedforward_modules.issubset(self.target_modules):
+            if not all(_is_targeted(module, self.target_modules) for module in self.feedforward_modules):
                 raise ValueError("`feedforward_modules` should be a subset of `target_modules`")
