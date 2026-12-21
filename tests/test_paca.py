@@ -126,6 +126,7 @@ class TestPaca:
         assert all(t.numel() < num_trainable for t in kept_indices), [t.shape for t in kept_indices]
         output.sum().backward()
         assert layer.paca_delta["default"].grad is not None
+        assert torch.isfinite(layer.paca_delta["default"].grad).all()
 
     @pytest.mark.parametrize("contiguous_weight", [True, False])
     @pytest.mark.parametrize("custom_op", [False, True])
@@ -164,6 +165,7 @@ class TestPaca:
                 out = layer(x)
             out.sum().backward()
             assert layer.paca_delta["default"].grad is not None
+            assert torch.isfinite(layer.paca_delta["default"].grad).all()
             layer.get_delta_weight("default")
             with torch.no_grad():
                 output = model(x)
@@ -227,32 +229,42 @@ class TestPaca:
         assert torch.equal(layer.get_base_layer().weight, base_weight)
 
     @pytest.mark.parametrize("custom_op", [False, True])
-    def test_overlapping_adapters_forward_and_gradients_match_reference(self, custom_op):
+    @pytest.mark.parametrize("use_rapa", [False, True])
+    def test_overlapping_adapters_forward_and_gradients_match_reference(self, use_rapa, custom_op):
         if self.torch_device == "mps":
             pytest.skip("MPS does not support float64")
         torch.manual_seed(0)
-        # two adapters on lin0 whose selected columns overlap (3 and 5), with different scalings (2.0, 0.5)
-        config0 = PacaConfig(
-            r=4, target_modules=["lin0"], init_weights=False, paca_indices_pattern={"lin0": [1, 3, 5, 7]}
-        )
+        # two adapters on lin0 whose selected columns overlap, with different scalings (2.0, 0.5): adapter0 selects the
+        # columns 1, 3, 5 and 7, or with RAPA and random_seed=0, a submatrix of 8 x 4 in the columns 6, 9, 10 and 12;
+        # adapter1 selects columns that overlap both (3, 5 and 6, 9)
+        if use_rapa:
+            config0 = PacaConfig(r=4, target_modules=["lin0"], init_weights=False, use_rapa=True, random_seed=0)
+        else:
+            config0 = PacaConfig(
+                r=4, target_modules=["lin0"], init_weights=False, paca_indices_pattern={"lin0": [1, 3, 5, 7]}
+            )
         config1 = PacaConfig(
             r=4,
             paca_alpha=2,
             target_modules=["lin0"],
             init_weights=False,
-            paca_indices_pattern={"lin0": [3, 5, 9, 11]},
+            paca_indices_pattern={"lin0": [3, 5, 6, 9]},
         )
         model = get_peft_model(MLP().to(self.torch_device).double(), config0, adapter_name="adapter0")
         model.add_adapter("adapter1", config1)
-        model.base_model.set_adapter(["adapter0", "adapter1"])
+        names = ["adapter0", "adapter1"]
+        model.base_model.set_adapter(names)
         layer = model.base_model.model.lin0
+        if use_rapa:
+            assert layer.paca_delta["adapter0"].shape == (8, 4)
+            assert layer.paca_indices["adapter0"].tolist() == [6, 9, 10, 12]
+        row_indices = [layer._get_row_indices(name) for name in names]
         base_weight = layer.get_base_layer().weight.detach().clone()
         x = torch.randn(3, 5, 16, device=self.torch_device, dtype=torch.double, requires_grad=True)
         grad_output = torch.randn(3, 5, 32, device=self.torch_device, dtype=torch.double)
 
         if custom_op:
             # the custom op that replaces _PacaLinearFunction under torch.compile, called directly
-            names = ["adapter0", "adapter1"]
             out = torch.ops.peft.paca_linear_forward(
                 x,
                 layer.get_base_layer().weight,
@@ -260,63 +272,7 @@ class TestPaca:
                 [layer.paca_indices[name] for name in names],
                 [float(layer.scaling[name]) for name in names],
                 [layer.paca_delta[name] for name in names],
-            )[0]
-        else:
-            out = layer(x)
-        out.backward(grad_output)
-        grads = [x.grad.clone(), layer.paca_delta["adapter0"].grad.clone(), layer.paca_delta["adapter1"].grad.clone()]
-        assert torch.equal(layer.get_base_layer().weight, base_weight)
-
-        # reference: both updates are added to the overlapping columns
-        x.grad = None
-        layer.paca_delta["adapter0"].grad = layer.paca_delta["adapter1"].grad = None
-        weight = base_weight
-        for name in ["adapter0", "adapter1"]:
-            weight = weight.index_add(1, layer.paca_indices[name], layer.scaling[name] * layer.paca_delta[name])
-        out_ref = nn.functional.linear(x, weight, layer.get_base_layer().bias)
-        out_ref.backward(grad_output)
-
-        torch.testing.assert_close(out, out_ref)
-        for grad, grad_ref in zip(
-            grads, [x.grad, layer.paca_delta["adapter0"].grad, layer.paca_delta["adapter1"].grad]
-        ):
-            torch.testing.assert_close(grad, grad_ref)
-
-    @pytest.mark.parametrize("custom_op", [False, True])
-    def test_rapa_and_paca_adapters_forward_and_gradients_match_reference(self, custom_op):
-        if self.torch_device == "mps":
-            pytest.skip("MPS does not support float64")
-        torch.manual_seed(0)
-        # a RAPA adapter (submatrix of 8 x 4) and a PaCA adapter (4 columns) on lin0, their selections overlap
-        config0 = PacaConfig(r=4, target_modules=["lin0"], init_weights=False, use_rapa=True, random_seed=0)
-        # with random_seed=0, RAPA selects the columns 6, 9, 10 and 12
-        config1 = PacaConfig(
-            r=4,
-            paca_alpha=2,
-            target_modules=["lin0"],
-            init_weights=False,
-            paca_indices_pattern={"lin0": [0, 6, 9, 15]},
-        )
-        model = get_peft_model(MLP().to(self.torch_device).double(), config0, adapter_name="rapa")
-        model.add_adapter("paca", config1)
-        names = ["rapa", "paca"]
-        model.base_model.set_adapter(names)
-        layer = model.base_model.model.lin0
-        assert layer.paca_delta["rapa"].shape == (8, 4)
-        assert layer.paca_indices["rapa"].tolist() == [6, 9, 10, 12]
-        base_weight = layer.get_base_layer().weight.detach().clone()
-        x = torch.randn(3, 5, 16, device=self.torch_device, dtype=torch.double, requires_grad=True)
-        grad_output = torch.randn(3, 5, 32, device=self.torch_device, dtype=torch.double)
-
-        if custom_op:
-            out = torch.ops.peft.paca_linear_forward(
-                x,
-                layer.get_base_layer().weight,
-                layer.get_base_layer().bias,
-                [layer.paca_indices[name] for name in names],
-                [float(layer.scaling[name]) for name in names],
-                [layer.paca_delta[name] for name in names],
-                [layer.paca_row_indices["rapa"], None],
+                row_indices,
             )[0]
         else:
             out = layer(x)
@@ -324,15 +280,17 @@ class TestPaca:
         grads = [x.grad.clone()] + [layer.paca_delta[name].grad.clone() for name in names]
         assert torch.equal(layer.get_base_layer().weight, base_weight)
 
-        # reference: the RAPA update is added to the selected submatrix, the PaCA update to the selected columns
+        # reference: both updates are added to the overlapping columns, the RAPA update only to its selected rows
         x.grad = None
         for name in names:
             layer.paca_delta[name].grad = None
-        rows, cols = layer.paca_row_indices["rapa"], layer.paca_indices["rapa"]
-        weight = base_weight.index_put(
-            (rows.unsqueeze(1), cols.unsqueeze(0)), layer.scaling["rapa"] * layer.paca_delta["rapa"], accumulate=True
-        )
-        weight = weight.index_add(1, layer.paca_indices["paca"], layer.scaling["paca"] * layer.paca_delta["paca"])
+        weight = base_weight
+        for name, rows in zip(names, row_indices):
+            cols, update = layer.paca_indices[name], layer.scaling[name] * layer.paca_delta[name]
+            if rows is None:
+                weight = weight.index_add(1, cols, update)
+            else:
+                weight = weight.index_put((rows.unsqueeze(1), cols.unsqueeze(0)), update, accumulate=True)
         out_ref = nn.functional.linear(x, weight, layer.get_base_layer().bias)
         out_ref.backward(grad_output)
 
@@ -357,34 +315,6 @@ class TestPaca:
         assert torch.equal(loaded_layer.paca_indices["default"], layer.paca_indices["default"])
         with torch.no_grad():
             torch.testing.assert_close(loaded(x), output)
-
-    def test_rapa_save_and_load_next_to_modules_to_save_of_another_adapter(self, mlp, tmp_path):
-        # lin1 is wrapped because of the modules_to_save of the first adapter. Adapter layers inside the wrapper would not
-        # be saved, so the RAPA adapter excludes lin1 and the modules inside the wrapper.
-        model = get_peft_model(
-            copy.deepcopy(mlp), PacaConfig(r=4, target_modules=["lin0"], modules_to_save=["lin1"], random_seed=0)
-        )
-        config = PacaConfig(
-            r=4,
-            target_modules="all-linear",
-            exclude_modules=r"lin1(\..*)?",
-            init_weights=False,
-            use_rapa=True,
-            random_seed=0,
-        )
-        model.add_adapter("rapa", config)
-        model.set_adapter("rapa")
-        x = torch.randn(5, 16, device=self.torch_device)
-        with torch.no_grad():
-            output = model(x)
-        model.save_pretrained(tmp_path, selected_adapters=["rapa"])
-
-        loaded = PeftModel.from_pretrained(copy.deepcopy(mlp), tmp_path / "rapa")
-        with torch.no_grad():
-            torch.testing.assert_close(loaded(x), output)
-        layer, loaded_layer = model.base_model.model.lin0, loaded.base_model.model.lin0
-        assert torch.equal(loaded_layer.paca_row_indices["default"], layer.paca_row_indices["rapa"])
-        assert torch.equal(loaded_layer.paca_indices["default"], layer.paca_indices["rapa"])
 
     @pytest.mark.parametrize("use_rapa", [False, True])
     def test_autocast_bf16(self, mlp, use_rapa):

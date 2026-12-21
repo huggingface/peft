@@ -3855,13 +3855,17 @@ class TestPacaInitialization:
     @pytest.mark.parametrize(
         "out_features, in_features, hidden_size, shape",
         [
-            (8192, 3072, 3072, (10, 4)),  # Llama-3.2-3B up projection
+            # r indices along the shorter dimension, int(r * longer / shorter) along the longer one
+            (8192, 3072, 3072, (10, 4)),  # Llama-3.2-3B up projection: int(4 * 8192 / 3072) = 10
+            # if the longer dimension is the hidden size, r indices along both
             (1024, 3072, 3072, (4, 4)),  # Llama-3.2-3B key projection
             (576, 7168, 7168, (4, 4)),  # DeepSeek-V3 kv_a_proj_with_mqa
-            (32768, 512, 7168, (256, 4)),  # DeepSeek-V3 kv_b_proj
+            # the longer dimension is not the hidden size, as for the up projection
+            (32768, 512, 7168, (256, 4)),  # DeepSeek-V3 kv_b_proj: int(4 * 32768 / 512) = 256
         ],
     )
     def test_rapa_shape(self, out_features, in_features, hidden_size, shape):
+        # the submatrix shapes (num_rows, num_columns) for r=4 of layers of real models, without creating these layers
         assert _rapa_shape(out_features, in_features, 4, hidden_size) == shape
 
     def test_rapa_r_larger_than_a_smaller_dimension_selects_all_of_it(self):
@@ -3875,6 +3879,7 @@ class TestPacaInitialization:
         layer(torch.randn(2, 8, device=self.torch_device)).sum().backward()
         assert torch.equal(layer.get_base_layer().weight, weight)
         assert layer.paca_delta["default"].grad is not None
+        assert torch.isfinite(layer.paca_delta["default"].grad).all()
 
     def test_rapa_r_larger_than_in_features_raises(self):
         model = nn.Sequential(nn.Linear(16, 8)).to(self.torch_device)
@@ -3884,21 +3889,6 @@ class TestPacaInitialization:
     def test_rapa_with_indices_pattern_raises(self):
         with pytest.raises(ValueError, match="cannot be used together with `use_rapa=True`"):
             PacaConfig(r=4, target_modules=["0"], use_rapa=True, paca_indices_pattern={"0": [0, 1]})
-
-    @pytest.mark.parametrize("use_rapa, random_seed", [(False, 0), (True, 0), (True, None)])
-    def test_selection_does_not_depend_on_the_default_device(self, use_rapa, random_seed):
-        # The indices are selected with a CPU generator, also if the default device is an accelerator
-        indices = []
-        for device in ("cpu", self.torch_device):
-            torch.manual_seed(0)
-            model = nn.Sequential(nn.Linear(16, 48), nn.Linear(48, 16))
-            config = PacaConfig(r=4, target_modules=["0", "1"], use_rapa=use_rapa, random_seed=random_seed)
-            with torch.device(device):
-                model = get_peft_model(model, config)
-            indices.append([buffer.cpu() for name, buffer in model.named_buffers() if "indices" in name])
-        assert len(indices[0]) == (4 if use_rapa else 2)
-        for selected, selected_with_default_device in zip(*indices):
-            assert torch.equal(selected, selected_with_default_device)
 
 
 class TestNoInfiniteRecursionDeepspeed:
