@@ -209,14 +209,14 @@ class TestPaca:
         if in_backward:
             out = forward()
             # make every write of the RAPA adapter (the second one) into the base weight in backward fail
-            write = paca_layer_module._write
+            write = paca_layer_module._write_selected_entries
 
             def failing_write(weight, idx, pos, values):
                 if pos is not None:
                     raise RuntimeError("injected error")
                 write(weight, idx, pos, values)
 
-            monkeypatch.setattr(paca_layer_module, "_write", failing_write)
+            monkeypatch.setattr(paca_layer_module, "_write_selected_entries", failing_write)
             with pytest.raises(RuntimeError, match="injected error"):
                 out.sum().backward()
         else:

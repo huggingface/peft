@@ -25,6 +25,7 @@ from peft.utils import (
 )
 from peft.utils.other import get_pattern_key
 
+from .config import PacaConfig
 from .layer import Linear, PacaLayer
 
 
@@ -87,33 +88,14 @@ class PacaModel(BaseTuner):
     tuner_layer_cls = PacaLayer
     target_module_mapping = TRANSFORMERS_MODELS_TO_PACA_TARGET_MODULES_MAPPING
 
-    def inject_adapter(
-        self,
-        model: nn.Module,
-        adapter_name: str,
-        autocast_adapter_dtype: bool = True,
-        low_cpu_mem_usage: bool = False,
-        state_dict: Optional[dict[str, torch.Tensor]] = None,
-    ) -> None:
+    def _prepare_model(self, peft_config: PacaConfig, model: nn.Module) -> None:
         # With RAPA, all layers of an adapter use the same seed, which aligns their selected indices (see
-        # PacaLayer.update_layer). It is only kept while the adapter is being injected.
-        self._rapa_kwargs = None
-        config = self.peft_config[adapter_name]
-        if config.use_rapa:
-            random_seed = config.random_seed
+        # PacaLayer.update_layer).
+        if peft_config.use_rapa:
+            random_seed = peft_config.random_seed
             if random_seed is None:
                 random_seed = int(torch.randint(0, 2**31 - 1, (), device="cpu").item())
             self._rapa_kwargs = {"random_seed": random_seed, "rapa_hidden_size": _get_hidden_size(model)}
-        try:
-            super().inject_adapter(
-                model,
-                adapter_name,
-                autocast_adapter_dtype=autocast_adapter_dtype,
-                low_cpu_mem_usage=low_cpu_mem_usage,
-                state_dict=state_dict,
-            )
-        finally:
-            del self._rapa_kwargs
 
     def _create_and_replace(
         self,
@@ -131,6 +113,7 @@ class PacaModel(BaseTuner):
         r = paca_config.r
         paca_alpha = paca_config.paca_alpha
         if paca_config.use_rapa:
+            # set in _prepare_model
             selection_kwargs = self._rapa_kwargs
         else:
             # Regexp matching - find the key in paca_indices_pattern that matches the current module, if any

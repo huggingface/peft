@@ -73,7 +73,7 @@ def _get_positions(weight, idx, row_idx) -> Optional[torch.Tensor | tuple[torch.
     return row_idx.unsqueeze(1), idx
 
 
-def _select(weight, idx, pos) -> torch.Tensor:
+def _read_selected_entries(weight, idx, pos) -> torch.Tensor:
     """The columns `idx` of `weight`, or with RAPA, the submatrix at the positions `pos` (see `_get_positions`)."""
     if pos is None:
         return weight.index_select(1, idx)
@@ -85,7 +85,7 @@ def _select(weight, idx, pos) -> torch.Tensor:
     return weight[pos]
 
 
-def _write(weight, idx, pos, values) -> None:
+def _write_selected_entries(weight, idx, pos, values) -> None:
     """Write `values` in place into the columns `idx` of `weight`, or with RAPA, into the submatrix at `pos`."""
     if pos is None:
         weight.index_copy_(1, idx, values)
@@ -107,12 +107,12 @@ def _swap_in_columns(weight, indices, positions, scalings, deltas) -> tuple[list
     originals, adapted = [], []
     try:
         for idx, pos, scaling, delta in zip(indices, positions, scalings, deltas):
-            original = _select(weight, idx, pos)
+            original = _read_selected_entries(weight, idx, pos)
             # Type promotion computes the sum in the higher precision of the two (usually the fp32 adapter weight);
             # writing into a tensor of the weight's dtype casts the result in the same kernel.
             columns = torch.empty_like(original)
             torch.add(original, delta, alpha=scaling, out=columns)
-            _write(weight, idx, pos, columns)
+            _write_selected_entries(weight, idx, pos, columns)
             originals.append(original)
             adapted.append(columns)
     except BaseException:
@@ -127,7 +127,7 @@ def _swap_in_saved_columns(weight, indices, positions, originals, adapted) -> No
     written = []
     try:
         for idx, pos, original, columns in zip(indices, positions, originals, adapted):
-            _write(weight, idx, pos, columns)
+            _write_selected_entries(weight, idx, pos, columns)
             written.append(original)
     except BaseException:
         # as in _swap_in_columns, only the previous adapters are restored, writing the failed one again could also fail
@@ -139,7 +139,7 @@ def _restore_columns(weight, indices, positions, originals) -> None:
     """Write the original columns of the first len(originals) adapters back into `weight`."""
     # in reverse order, so that overlapping weights of several adapters end up with the original values
     for idx, pos, original in reversed(list(zip(indices, positions, originals))):
-        _write(weight, idx, pos, original)
+        _write_selected_entries(weight, idx, pos, original)
 
 
 _MM_OUT_DTYPE_SUPPORTED: dict[str, bool] = {}
@@ -232,6 +232,7 @@ class _PacaLinearFunction(torch.autograd.Function):
             grad_bias = grad_output_2d.sum(0).to(ctx.bias_dtype)
 
         grad_deltas = []
+        # the deltas are the inputs of forward after its 6 other inputs: x, bias, layer, indices, row_indices, scalings
         for i, (x_part, row_idx, scaling, delta_dtype) in enumerate(
             zip(x_parts, ctx.row_indices, ctx.scalings, ctx.delta_dtypes)
         ):
@@ -243,6 +244,7 @@ class _PacaLinearFunction(torch.autograd.Function):
             grad_delta = _mm_to_dtype(grad_rows.t(), x_part_2d, delta_dtype)
             grad_deltas.append(grad_delta.mul_(scaling))
 
+        # no gradients for layer, indices, row_indices and scalings
         return (grad_x, grad_bias, None, None, None, None, *grad_deltas)
 
 
@@ -252,7 +254,10 @@ def _rapa_shape(out_features: int, in_features: int, r: int, hidden_size: Option
     # the model, e.g. for the key and value projections with grouped query attention, it selects r indices along both,
     # so that all layers select r indices of the hidden size. No dimension gets more indices than its size.
     short, long = sorted((out_features, in_features))
-    ratio = 1.0 if short < long == hidden_size else long / short
+    if short < long and long == hidden_size:
+        ratio = 1.0
+    else:
+        ratio = long / short
     num_rows = min(out_features, int(r * ratio) if out_features > in_features else r)
     num_columns = min(in_features, int(r * ratio) if in_features > out_features else r)
     return num_rows, num_columns
@@ -414,7 +419,8 @@ class Linear(nn.Module, PacaLayer):
         idx, pos = self._get_device_indices(adapter, weight)
         delta = self.paca_delta[adapter].detach().to(weight.device)
         compute_dtype = torch.promote_types(weight.dtype, delta.dtype)
-        columns = _select(weight, idx, pos).to(compute_dtype) + sign * self.scaling[adapter] * delta.to(compute_dtype)
+        original = _read_selected_entries(weight, idx, pos).to(compute_dtype)
+        columns = original + sign * self.scaling[adapter] * delta.to(compute_dtype)
         return columns.to(weight.dtype)
 
     def merge(self, safe_merge: bool = False, adapter_names: Optional[list[str]] = None) -> None:
@@ -448,7 +454,7 @@ class Linear(nn.Module, PacaLayer):
                     raise ValueError(
                         f"NaNs detected in the merged weights. The adapter {active_adapter} seems to be broken"
                     )
-                _write(base_weight, *self._get_device_indices(active_adapter, base_weight), columns)
+                _write_selected_entries(base_weight, *self._get_device_indices(active_adapter, base_weight), columns)
                 self.set_base_weight(base_weight)
                 self.merged_adapters.append(active_adapter)
 
@@ -467,7 +473,7 @@ class Linear(nn.Module, PacaLayer):
                     continue
                 base_weight = self.get_base_weight()
                 columns = self._adapted_columns(base_weight, active_adapter, sign=-1)
-                _write(base_weight, *self._get_device_indices(active_adapter, base_weight), columns)
+                _write_selected_entries(base_weight, *self._get_device_indices(active_adapter, base_weight), columns)
                 self.set_base_weight(base_weight)
 
     def get_delta_weight(self, adapter: str) -> torch.Tensor:
@@ -482,7 +488,8 @@ class Linear(nn.Module, PacaLayer):
         """
         delta = self.paca_delta[adapter]
         delta_weight = torch.zeros(self.out_features, self.in_features, device=delta.device, dtype=delta.dtype)
-        _write(delta_weight, *self._get_device_indices(adapter, delta_weight), delta * self.scaling[adapter])
+        idx, pos = self._get_device_indices(adapter, delta_weight)
+        _write_selected_entries(delta_weight, idx, pos, delta * self.scaling[adapter])
         return delta_weight
 
     def forward(self, x: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:

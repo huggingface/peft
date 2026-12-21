@@ -3885,14 +3885,6 @@ class TestPacaInitialization:
         with pytest.raises(ValueError, match="cannot be used together with `use_rapa=True`"):
             PacaConfig(r=4, target_modules=["0"], use_rapa=True, paca_indices_pattern={"0": [0, 1]})
 
-    def test_inject_adapter_with_positional_arguments(self):
-        # PacaModel.inject_adapter has the same signature as BaseTuner.inject_adapter
-        model = nn.Sequential(nn.Linear(8, 8), nn.Linear(8, 8)).to(self.torch_device)
-        model = get_peft_model(model, PacaConfig(r=2, target_modules=["0"]))
-        model.peft_config["other"] = PacaConfig(r=2, target_modules=["1"])
-        model.base_model.inject_adapter(model.base_model.model, "other", True, False, None)
-        assert "other" in model.base_model.model[1].paca_delta
-
     @pytest.mark.parametrize("use_rapa, random_seed", [(False, 0), (True, 0), (True, None)])
     def test_selection_does_not_depend_on_the_default_device(self, use_rapa, random_seed):
         # The indices are selected with a CPU generator, also if the default device is an accelerator
