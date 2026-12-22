@@ -535,6 +535,25 @@ class TestInjectAdapterFromStateDict:
             for key in sd_before.keys():
                 assert sd_before[key].shape == sd_after[key].shape
 
+    def test_inject_from_peft_model_state_dict_strips_base_model_prefix(self):
+        # Regression test for #4371
+        class DummyModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = nn.Linear(10, 10)
+
+            def forward(self, x):
+                return self.linear(x)
+
+        config = LoraConfig(target_modules=["linear"], r=4)
+        peft_model = get_peft_model(DummyModel(), config)
+        state_dict = get_peft_model_state_dict(peft_model)
+
+        base_model = DummyModel()
+        injected = inject_adapter_in_model(config, base_model, state_dict=state_dict)
+        assert hasattr(injected.linear, "lora_A")
+        set_peft_model_state_dict(injected, state_dict)
+
     def test_inject_from_state_dict_low_cpu_mem_usage_with_weight_conversion(self):
         # Tests if we can inject LoRA state dict with low_cpu_mem_usage for a model that uses Transformers weight
         # conversion. This checks a regression reported by Sayak of this Diffusers test:

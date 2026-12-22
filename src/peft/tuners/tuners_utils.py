@@ -1026,8 +1026,11 @@ class BaseTuner(nn.Module, ABC):
         if state_dict is not None:
             prefix = PEFT_TYPE_TO_PREFIX_MAPPING[peft_config.peft_type]
             # Find the module name from the state_dict. Also defensively remove '_orig_mod.', which might be inserted if
-            # the model was torch.compiled beforehand
+            # the model was torch.compiled beforehand, and 'base_model.model.' if the state_dict came from a PeftModel.
             module_names = {k.rsplit("." + prefix, 1)[0].removeprefix("_orig_mod.") for k in state_dict}
+            key_set = {k.removeprefix("_orig_mod.") for k in key_list}
+            if module_names.isdisjoint(key_set):
+                module_names = {name.removeprefix("base_model.model.") for name in module_names}
 
         # Discover all targets before mutating the model. This ensures that a late validation error, such as an
         # incompatible target module, cannot leave earlier targets partially injected.
