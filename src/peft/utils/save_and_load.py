@@ -462,9 +462,11 @@ def _reshard_dtensor_values_for_load(
         device = ref.device_mesh.device_type if ref.is_meta else ref.device
         if tensor.shape == ref.shape:
             use_transformers_sharder = is_transformers_dtensor_tp and (
-                ref.device_mesh.ndim == 1 or ref.device_mesh.mesh_dim_names is not None
+                ref.device_mesh.ndim == 1 or getattr(ref.device_mesh, "mesh_dim_names", None) is not None
             )
             if use_transformers_sharder:
+                # DtensorShardOperation was added alongside apply_tensor_parallelism in transformers v5.14, so
+                # guarding with is_transformers_dtensor_tp ensures this import is available.
                 from transformers.distributed.sharding_utils import DtensorShardOperation
 
                 local_tensor = DtensorShardOperation(ref).shard_tensor(tensor, device=device)

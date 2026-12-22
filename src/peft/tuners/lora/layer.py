@@ -17,7 +17,7 @@ import copy
 import dataclasses
 import math
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import contextmanager
 from typing import Any, Optional, Self, Union
 
@@ -36,8 +36,9 @@ from peft.tuners.tuners_utils import (
 )
 from peft.utils import ALLOWED_COMPUTE_DTYPES, UPCAST_DTYPES
 from peft.utils.integrations import (
-    align_dtensor_matmul_factors,
+    align_dtensor_low_rank_factors,
     dequantize_module_weight,
+    dtensor_shard_like,
     dtensor_to_local_matmul_operand,
     gather_params_ctx,
     get_bnb_param_type,
@@ -2775,7 +2776,7 @@ class ParamWrapper(nn.Module, LoraLayer):
     def _compute_factor_placements(self, param: torch.Tensor) -> tuple[list, list]:
         """Compute DTensor placements for 2D `lora_A` and `lora_B` from the base parameter's placements."""
         from torch.distributed.tensor import Replicate, Shard
-        from torch.distributed.tensor.placement_types import _StridedShard
+        from torch.distributed.tensor.placement_types import Placement, _StridedShard
 
         # Base weight layouts:
         # - 2D matrix:        (out, in)          -> base_input_dim=1, base_output_dim=0
@@ -2787,16 +2788,12 @@ class ParamWrapper(nn.Module, LoraLayer):
         base_input_dim = 1 if param.ndim == 2 or not self._did_swap_in_out_features else 2
         base_output_dim = 0 if param.ndim == 2 else 3 - base_input_dim
 
-        def shard_like(dim: int, placement):
-            if isinstance(placement, _StridedShard):
-                return _StridedShard(dim, split_factor=placement.split_factor)
-
-            return Shard(dim)
-
         mesh = param.device_mesh
-        placements_A, placements_B = [], []
+        base_placements: Sequence[Placement] = param.placements
+        placements_A: list[Placement] = []
+        placements_B: list[Placement] = []
 
-        for mesh_dim, placement in enumerate(param.placements):
+        for mesh_dim, placement in enumerate(base_placements):
             if isinstance(placement, Replicate):
                 placements_A.append(Replicate())
                 placements_B.append(Replicate())
@@ -2806,15 +2803,21 @@ class ParamWrapper(nn.Module, LoraLayer):
                 raise TypeError("LoRA target_parameters requires replicated or sharded base parameter placements.")
 
             if param.ndim == 3 and placement.dim == 0:
-                # Sharding lora_A's flattened (num_experts * r) dim 0 only aligns with expert shards when even.
-                # lora_B interleaves experts across dim 1 ((out, rank, experts)), so it stays replicated in storage
-                # and is redistributed across experts after reshaping in `get_delta_factors`.
+                # When `num_experts` is not divisible by the EP mesh size (e.g. 3 experts on 2 ranks -> 2 vs 1 experts),
+                # sharding `lora_A`'s flattened `(num_experts * r)` dim 0 splits rows evenly (e.g. 3 vs 3 for r=2),
+                # cutting across an expert boundary instead of matching 4 vs 2 rows. Replicating `lora_A` in that case
+                # avoids misalignment, and `get_delta_factors` redistributes the reshaped `(experts, r, in)` tensor.
+                # `lora_B` interleaves experts across dim 1 ((out, rank, experts)), so it also stays replicated here.
                 can_shard_experts = self.num_experts % mesh.size(mesh_dim) == 0
                 placements_A.append(Shard(0) if can_shard_experts else Replicate())
                 placements_B.append(Replicate())
             else:
-                placements_A.append(shard_like(1, placement) if placement.dim == base_input_dim else Replicate())
-                placements_B.append(shard_like(0, placement) if placement.dim == base_output_dim else Replicate())
+                placements_A.append(
+                    dtensor_shard_like(1, placement) if placement.dim == base_input_dim else Replicate()
+                )
+                placements_B.append(
+                    dtensor_shard_like(0, placement) if placement.dim == base_output_dim else Replicate()
+                )
 
         return placements_A, placements_B
 
@@ -2838,13 +2841,18 @@ class ParamWrapper(nn.Module, LoraLayer):
         placements_A, placements_B = self._compute_factor_placements(param)
         mesh = param.device_mesh
 
-        for layer, placements in ((self.lora_A, placements_A), (self.lora_B, placements_B)):
-            weight = layer[adapter_name].weight
-            # The parameter is already registered. Bypass `setattr` so meta-device loading does not invoke the
-            # empty-parameter constructor hook, which cannot rebuild a DTensor from a single tensor argument.
-            layer[adapter_name]._parameters["weight"] = nn.Parameter(
-                distribute_tensor(weight.detach(), mesh, placements)
-            )
+        # `src_data_rank=0` makes rank 0's initialized weights authoritative across the mesh even if ranks use
+        # different RNG seeds. Bypass `setattr` so meta-device loading does not invoke the empty-parameter constructor
+        # hook, which cannot rebuild a DTensor from a single tensor argument.
+        weight_A = self.lora_A[adapter_name].weight.detach()
+        self.lora_A[adapter_name]._parameters["weight"] = nn.Parameter(
+            distribute_tensor(weight_A, mesh, placements_A, src_data_rank=0)
+        )
+
+        weight_B = self.lora_B[adapter_name].weight.detach()
+        self.lora_B[adapter_name]._parameters["weight"] = nn.Parameter(
+            distribute_tensor(weight_B, mesh, placements_B, src_data_rank=0)
+        )
 
     def _move_adapter_to_device_of_base_layer(self, adapter_name: str, device: Optional[torch.device] = None) -> None:
         """
@@ -2900,7 +2908,7 @@ class ParamWrapper(nn.Module, LoraLayer):
 
         param = self.get_param()
         if is_dtensor(weight_A):
-            lhs, rhs = align_dtensor_matmul_factors(param, lhs, rhs)
+            lhs, rhs = align_dtensor_low_rank_factors(param, lhs, rhs)
 
         return lhs.to(param.dtype), rhs.to(param.dtype), self.scaling[adapter_name]
 
