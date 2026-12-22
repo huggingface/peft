@@ -16,8 +16,11 @@ import copy
 import math
 import os
 import platform
+import warnings
+from contextlib import nullcontext
 from datetime import timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 import packaging.version
 import pytest
@@ -32,7 +35,15 @@ from torch.distributed.tensor import DTensor, Replicate, Shard, distribute_tenso
 from torch.distributed.tensor.parallel import ColwiseParallel, RowwiseParallel, parallelize_module
 from transformers import AutoModelForCausalLM, Qwen3Config
 
-from peft import IA3Config, LoraConfig, PeftModel, get_peft_model, get_peft_model_state_dict, set_peft_model_state_dict
+from peft import (
+    IA3Config,
+    LoraConfig,
+    PeftModel,
+    PeftWarning,
+    get_peft_model,
+    get_peft_model_state_dict,
+    set_peft_model_state_dict,
+)
 from peft.import_utils import is_transformers_dtensor_tp
 from peft.tuners.lora.layer import LoraLayer
 from peft.utils import infer_device
@@ -58,6 +69,10 @@ class TestShardedBaseLayerShapes:
         * PyTorch's parallelize_module() shards the base weights without setting a Transformers TP plan. The shape
           tests check that adapters use local dimensions for registered TP mesh names and full dimensions otherwise.
           PEFT does not apply Transformers TP hooks to these adapters.
+
+    Note: Don't overly parametrize the tests, as each individual test case incurs an overhead from creating and
+    destroying the process group. Instead, pass a list of test cases to `_run_worker`, which are all run within the
+    same process group. These test cases should be able to run without affecting each other, e.g. via side effects.
     """
 
     @pytest.fixture
@@ -80,17 +95,30 @@ class TestShardedBaseLayerShapes:
         return checkpoint
 
     @staticmethod
-    def _run_worker(rank, init_file, worker_fn, args):
+    def _run_worker(rank, init_file, worker_fn, cases):
         # Transformers reads the rank from the environment when it builds its TP device map
         os.environ.update(RANK=str(rank), LOCAL_RANK=str(rank), WORLD_SIZE="2")
         dist.init_process_group("gloo", init_method=f"file://{init_file}", rank=rank, world_size=2)
         try:
-            worker_fn(*args)
+            # Note: Run cases in a loop instead of running separate parametrized tests to save the time for test setup
+            # and teardown, which is signifcant. For this to work, the cases should be able to run without affecting one
+            # another.
+            if cases is None:
+                cases = [[]]
+            for args in cases:
+                # ensure that rng is reset for each test case
+                with torch.random.fork_rng(devices=[]):
+                    try:
+                        worker_fn(*args)
+                    except Exception as exc:
+                        exc.add_note(f"{worker_fn.__name__} parameters: {args!r}")
+                        raise
         finally:
             dist.destroy_process_group()
 
-    def _spawn(self, tmp_path, worker_fn, *args):
-        mp.spawn(self._run_worker, args=(str(tmp_path / "dist_init"), worker_fn, args), nprocs=2, join=True)
+    def _spawn(self, tmp_path, worker_fn, cases=None):
+        # Each test owns its workers and rendezvous file, including under xdist; only its parameter cases share them.
+        mp.spawn(self._run_worker, args=(str(tmp_path / "dist_init"), worker_fn, cases), nprocs=2, join=True)
 
     @staticmethod
     def fsdp2_lora_shapes_injected_after_sharding(model_id, mesh_shape, mesh_dim_names):
@@ -135,10 +163,62 @@ class TestShardedBaseLayerShapes:
         expected_shapes = {name: param.shape for name, param in reference.named_parameters() if "lora_" in name}
         assert shapes == expected_shapes
 
-        # Check that the forward pass matches the reference model.
         input_ids = torch.tensor([[1, 2, 3, 4, 5]])
         with torch.no_grad():
             torch.testing.assert_close(model(input_ids=input_ids).logits, reference(input_ids=input_ids).logits)
+
+    @staticmethod
+    def fsdp2_lora_adapters_gradient_match(model_id, sync_after_gradient_accumulation):
+        from transformers.distributed import DistributedConfig
+
+        reference = AutoModelForCausalLM.from_pretrained(model_id)
+        model = AutoModelForCausalLM.from_pretrained(model_id, distributed_config=DistributedConfig(fsdp_size=2))
+
+        target_modules = ["embed_tokens", "q_proj"]
+
+        # We use a different seed for every rank to test that broadcasting of the LoRA weights is working.
+        torch.manual_seed(dist.get_rank())
+        model = get_peft_model(model, LoraConfig(target_modules=target_modules, init_lora_weights=False))
+
+        torch.manual_seed(0)
+        reference = get_peft_model(reference, LoraConfig(target_modules=target_modules, init_lora_weights=False))
+
+        adapters = {name: param for name, param in model.named_parameters() if "lora_" in name}
+
+        batch = torch.tensor([[1, 2, 3, 4, 5], [5, 4, 3, 2, 1]])
+        batches = [batch, batch + 1, batch + 2]
+        num_batches = len(batches)
+
+        for index, b in enumerate(batches):
+            local_input = b[dist.get_rank() : dist.get_rank() + 1]
+            output = model(input_ids=local_input, labels=local_input)
+            expected = reference(input_ids=b, labels=b)
+
+            # Check that the logits match the reference model for the local rank's input.
+            torch.testing.assert_close(output.logits, expected.logits[dist.get_rank() : dist.get_rank() + 1])
+
+            # Test that the no_sync context manager works correctly.
+            if index < num_batches - 1 and sync_after_gradient_accumulation:
+                no_sync_ctx = model.no_sync_adapter_gradients()
+                grads_were_synced = False
+            else:
+                no_sync_ctx = nullcontext()
+                grads_were_synced = True
+
+            with patch.object(dist, "all_reduce", wraps=dist.all_reduce) as reduce:
+                with no_sync_ctx:
+                    output.loss.backward()
+            if not grads_were_synced:
+                reduce.assert_not_called()
+            expected.loss.backward()
+
+            for name, param in adapters.items():
+                assert param.grad is not None, "Sharded model gradient is None for parameter: " + name
+                assert reference.get_parameter(name).grad is not None, (
+                    "Reference model gradient is None for parameter: " + name
+                )
+                if grads_were_synced:
+                    torch.testing.assert_close(param.grad, reference.get_parameter(name).grad)
 
     @staticmethod
     def pytorch_tp_lora_adapter_shapes(model_config, mesh_dim_name, register_mesh_dim, embedding_style):
@@ -147,7 +227,6 @@ class TestShardedBaseLayerShapes:
         with PyTorch's parallelize_module().
         """
         if register_mesh_dim:
-            # The spawned process only runs this check, so the change doesn't reach other tests
             TpMeshDimRegistry.register(mesh_dim_name)
 
         mesh = init_device_mesh("cpu", (2,), mesh_dim_names=(mesh_dim_name,))
@@ -324,35 +403,38 @@ class TestShardedBaseLayerShapes:
             for rank, other in enumerate(gathered):
                 torch.testing.assert_close(weight, other, rtol=0, atol=0, msg=f"{name} differs from rank {rank}")
 
-    @pytest.mark.parametrize(
-        "mesh_shape, mesh_dim_names",
-        [((2,), None), ((2,), ("fsdp",)), ((2,), ("dp",)), ((1, 2), ("dp_replicate", "dp_shard"))],
-        ids=["unnamed", "fsdp", "dp", "hsdp"],
+    def test_fsdp2_lora_shapes_injected_after_sharding(self, tmp_path, model_checkpoint):
+        cases = [
+            (model_checkpoint, (2,), None),
+            (model_checkpoint, (2,), ("fsdp",)),
+            (model_checkpoint, (2,), ("dp",)),
+            (model_checkpoint, (1, 2), ("dp_replicate", "dp_shard")),
+        ]
+        self._spawn(tmp_path, self.fsdp2_lora_shapes_injected_after_sharding, cases)
+
+    @pytest.mark.skipif(
+        packaging.version.parse(transformers.__version__) < packaging.version.parse("5.19.0"),
+        reason="Requires Transformers' is_distributed_loading_by_transformers flag",
     )
-    def test_fsdp2_lora_shapes_injected_after_sharding(self, tmp_path, model_checkpoint, mesh_shape, mesh_dim_names):
+    @pytest.mark.skipif(
+        packaging.version.parse(torch.__version__) < packaging.version.parse("2.8") or infer_device() != "cpu",
+        reason="The Transformers distributed loader requires torch >= 2.8 and uses the detected device",
+    )
+    @pytest.mark.parametrize("sync_after_gradient_accumulation", [False, True])
+    def test_fsdp2_lora_adapters_match(self, tmp_path, model_checkpoint, sync_after_gradient_accumulation):
         self._spawn(
-            tmp_path, self.fsdp2_lora_shapes_injected_after_sharding, model_checkpoint, mesh_shape, mesh_dim_names
+            tmp_path, self.fsdp2_lora_adapters_gradient_match, [(model_checkpoint, sync_after_gradient_accumulation)]
         )
 
-    @pytest.mark.parametrize(
-        "mesh_dim_name, register_mesh_dim",
-        [("tp", False), ("random_name", False), ("random_name", True)],
-    )
-    @pytest.mark.parametrize("embedding_style", [RowwiseParallel, ColwiseParallel], ids=["vocab", "hidden"])
-    def test_pytorch_tp_lora_adapter_shapes(
-        self, tmp_path, model_config, mesh_dim_name, register_mesh_dim, embedding_style
-    ):
-        self._spawn(
-            tmp_path,
-            self.pytorch_tp_lora_adapter_shapes,
-            model_config,
-            mesh_dim_name,
-            register_mesh_dim,
-            embedding_style,
-        )
+    def test_pytorch_tp_lora_adapter_shapes(self, tmp_path, model_config):
+        # Run all unregistered-name checks before registration, which stays local to the spawned workers.
+        cases = [
+            (model_config, mesh_dim_name, register_mesh_dim, embedding_style)
+            for mesh_dim_name, register_mesh_dim in [("tp", False), ("random_name", False), ("random_name", True)]
+            for embedding_style in (RowwiseParallel, ColwiseParallel)
+        ]
+        self._spawn(tmp_path, self.pytorch_tp_lora_adapter_shapes, cases)
 
-    @pytest.mark.parametrize("embedding_plan", ["embedding_rowwise", "embedding_colwise"])
-    @pytest.mark.parametrize("mesh_dim_names", [None, ("tp",)])
     @pytest.mark.skipif(
         packaging.version.parse(transformers.__version__) < packaging.version.parse("5.21.0"),
         reason="Embedding TP styles require transformers >= 5.21",
@@ -360,19 +442,14 @@ class TestShardedBaseLayerShapes:
     @pytest.mark.skipif(
         infer_device() != "cpu", reason="Transformers builds the TP mesh on the accelerator if there is one"
     )
-    def test_transformers_tp_loss_and_gradients_match(
-        self, tmp_path, model_checkpoint, mesh_dim_names, embedding_plan
-    ):
-        self._spawn(
-            tmp_path,
-            self.transformers_tp_lora_loss_and_gradients_match,
-            model_checkpoint,
-            mesh_dim_names,
-            embedding_plan,
-        )
+    def test_transformers_tp_loss_and_gradients_match(self, tmp_path, model_checkpoint):
+        cases = [
+            (model_checkpoint, mesh_dim_names, embedding_plan)
+            for mesh_dim_names in (None, ("tp",))
+            for embedding_plan in ("embedding_rowwise", "embedding_colwise")
+        ]
+        self._spawn(tmp_path, self.transformers_tp_lora_loss_and_gradients_match, cases)
 
-    @pytest.mark.parametrize("embedding_plan", ["embedding_rowwise", "embedding_colwise"])
-    @pytest.mark.parametrize("init_lora_weights", [True, False, "gaussian"], ids=["default", "nonzero", "gaussian"])
     @pytest.mark.skipif(
         packaging.version.parse(transformers.__version__) < packaging.version.parse("5.21.0"),
         reason="Embedding TP styles require transformers >= 5.21",
@@ -380,16 +457,38 @@ class TestShardedBaseLayerShapes:
     @pytest.mark.skipif(
         infer_device() != "cpu", reason="Transformers builds the TP mesh on the accelerator if there is one"
     )
-    def test_transformers_tp_replicated_weights_match(
-        self, tmp_path, model_checkpoint, embedding_plan, init_lora_weights
-    ):
-        self._spawn(
-            tmp_path,
-            self.transformers_tp_replicated_weights_match,
-            model_checkpoint,
-            embedding_plan,
-            init_lora_weights,
-        )
+    def test_transformers_tp_replicated_weights_match(self, tmp_path, model_checkpoint):
+        cases = [
+            (model_checkpoint, embedding_plan, init_lora_weights)
+            for init_lora_weights in (True, False, "gaussian")
+            for embedding_plan in ("embedding_rowwise", "embedding_colwise")
+        ]
+        self._spawn(tmp_path, self.transformers_tp_replicated_weights_match, cases)
+
+    @staticmethod
+    def fully_shard_lora_mha_preserves_parameter_identity():
+        # LoRA MHA's _restore_weights() recreated parameters even when they were already registered, meaning that
+        # separate module traversals could return different parameter objects. FSDP2 tracks those objects by identity,
+        # and replacing them could prevent it from matching its tracked parameters to the module tree.
+        from torch.distributed.fsdp import fully_shard
+
+        mesh = init_device_mesh("cpu", (2,))
+        model = nn.Sequential(nn.MultiheadAttention(8, 2))
+        model = get_peft_model(model, LoraConfig(target_modules=["0"]))
+
+        # FSDP2 matches parameters across traversals; restoring registered MHA weights must preserve their identities.
+        fully_shard(model, mesh=mesh)
+        sharded_params = dict(model.named_parameters())
+        assert all(isinstance(param, DTensor) for param in sharded_params.values())
+        assert not any(getattr(param, "_peft_fsdp_replicated", False) for param in sharded_params.values())
+
+        model.state_dict()
+        params_after = dict(model.named_parameters())
+        assert params_after.keys() == sharded_params.keys()
+        assert all(param is sharded_params[name] for name, param in params_after.items())
+
+    def test_fully_shard_lora_mha_preserves_parameter_identity(self, tmp_path):
+        self._spawn(tmp_path, self.fully_shard_lora_mha_preserves_parameter_identity)
 
 
 def test_tp_mesh_dim_registry(monkeypatch):
@@ -919,3 +1018,59 @@ class TestFsdp2StateDict:
             nprocs=world_size,
             join=True,
         )
+
+
+def _zero_embedding_check_fsdp2_worker(rank, init_file):
+    # Two ranks train a tiny model whose embedding rows 5 and 6 are zero, with the embedding weight sharded by FSDP2.
+    # Only rank 0 gets a batch containing these tokens, so only rank 0 may warn, and neither rank may hang waiting for
+    # the other, since the check does no communication.
+    from torch.distributed.fsdp import fully_shard
+
+    dist.init_process_group("gloo", init_method=f"file://{init_file}", rank=rank, world_size=2)
+    try:
+        torch.manual_seed(0)
+        config = Qwen3Config(
+            vocab_size=21,
+            hidden_size=16,
+            intermediate_size=32,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            head_dim=8,
+        )
+        model = AutoModelForCausalLM.from_config(config)
+        with torch.no_grad():
+            model.get_input_embeddings().weight[[5, 6]] = 0
+        # "raise" would stop only one rank and leave the other waiting in a collective, so test "warn"
+        model = get_peft_model(model, LoraConfig(target_modules=["q_proj"]), runtime_checks="warn")
+        mesh = init_device_mesh("cpu", (2,))
+        for layer in model.base_model.model.model.layers:
+            fully_shard(layer, mesh=mesh)
+        fully_shard(model, mesh=mesh)
+        # the hook only sees the embedding output, the weight itself is sharded
+        assert isinstance(model.get_input_embeddings().weight, DTensor)
+        model.train()
+
+        # each rank only checks its own batch, so only rank 0 sees the zero rows
+        input_ids = torch.tensor([[1, 5, 6, 7]]) if rank == 0 else torch.tensor([[1, 2, 3, 4]])
+        with warnings.catch_warnings(record=True) as record:
+            warnings.simplefilter("always")
+            model(input_ids=input_ids, labels=input_ids).loss.backward()
+        messages = [str(w.message) for w in record if issubclass(w.category, PeftWarning)]
+        if rank == 0:
+            assert len(messages) == 1
+            assert "token ids [5, 6]" in messages[0]
+        else:
+            assert not messages
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(platform.system() != "Linux", reason="Run distributed tests only on Linux")
+@pytest.mark.skipif(not dist.is_available() or not dist.is_gloo_available(), reason="Requires Gloo")
+@pytest.mark.skipif(
+    packaging.version.parse(torch.__version__) < packaging.version.parse("2.6"), reason="FSDP2 requires torch >= 2.6"
+)
+def test_zero_embedding_check_with_fsdp2(tmp_path):
+    # The zero embedding check from get_peft_model must work with sharded weights and without communication, see #4130.
+    mp.spawn(_zero_embedding_check_fsdp2_worker, args=(str(tmp_path / "dist_init"),), nprocs=2, join=True)

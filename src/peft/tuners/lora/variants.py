@@ -27,6 +27,7 @@ from peft.utils.integrations import dequantize_module_weight, gather_params_ctx
 from peft.utils.other import infer_device, transpose
 
 from .arrow import ArrowLoraLinearLayer
+from .bayesian_lora import InducingWeight
 from .config import LoraConfig, PeftConfig
 from .dora import DoraConv1dLayer, DoraConv2dLayer, DoraConv3dLayer, DoraEmbeddingLayer, DoraLinearLayer
 from .layer import Conv1d, Conv2d, Conv3d, Embedding, Linear, LoraLayer, LoraVariant, _ConvNd
@@ -211,7 +212,7 @@ class DoraLinearVariant(LoraVariant):
         dora_factor = transpose(dora_factor.view(-1, 1), module.fan_in_fan_out)
         new_weight = dora_factor * (orig_weight.data + delta_weight)
         new_weight = new_weight.to(orig_dtype)
-        orig_weight.data = new_weight
+        orig_weight.data.copy_(new_weight)
 
     @staticmethod
     def unmerge(module: Linear, active_adapter: str, orig_weight: torch.Tensor) -> torch.Tensor:
@@ -318,7 +319,7 @@ class DoraEmbeddingVariant(DoraLinearVariant):
         dora_factor = dora_factor.view(1, -1)
         new_weight = dora_factor * (orig_weight.data + delta_weight)
         new_weight = new_weight.to(orig_dtype)
-        orig_weight.data = new_weight
+        orig_weight.data.copy_(new_weight)
 
     @staticmethod
     def unmerge(module: Embedding, active_adapter: str, orig_weight: torch.Tensor) -> torch.Tensor:
@@ -422,7 +423,7 @@ class _DoraConvNdVariant(LoraVariant):
         dora_factor = module.lora_magnitude_vector[active_adapter].weight / weight_norm
         new_weight = dora_factor.view(*module._get_dora_factor_view()) * (orig_weight.data + delta_weight)
         new_weight = new_weight.to(orig_dtype)
-        orig_weight.data = new_weight
+        orig_weight.data.copy_(new_weight)
 
     @staticmethod
     def unmerge(module: _ConvNd, active_adapter: str, orig_weight: torch.Tensor) -> torch.Tensor:
@@ -607,49 +608,64 @@ class ALoraLinearVariant(LoraVariant):
         result: torch.Tensor,
         **kwargs,
     ) -> torch.Tensor:
-        alora_offsets = kwargs.get("alora_offsets", None)
+        T = result.shape[1] if result.ndim == 3 else 1
+        offsets = _alora_offsets_as_list(kwargs.get("alora_offsets"), T)
+
+        scaling = module.scaling[active_adapter]
         lora_A = module.lora_A[active_adapter]
         lora_B = module.lora_B[active_adapter]
-        dropout = module.lora_dropout[active_adapter]
-        scaling = module.scaling[active_adapter]
-        x = x.to(lora_A.weight.dtype)
-        result_shape = result.shape
-        B = result_shape[0]  # batch
-        if len(result_shape) == 3:
-            T = result_shape[1]  # tokens
-        else:
-            T = 1
-        D = result_shape[-1]  # dimensions
-        Dx = x.shape[-1]
-        device = result.device
-        if alora_offsets is None:  # use base model only, but ensure 0 gradient
-            mask = torch.zeros((B, T), dtype=torch.bool)
-        else:
-            # If alora_offsets[i] is None, this means that the invocation sequence was not found in the
-            # input. As a result, the weights should not be activated anywhere (equivalent to base model).
-            # Convert None -> 0 and clip to T
-            offsets = torch.tensor(
-                [0 if o is None else min(int(o), T) for o in alora_offsets],
-                device=device,
-                dtype=torch.long,
-            )
-            # Mask True on the last `offsets[i]` positions for each row i
-            pos = torch.arange(T, device=device).unsqueeze(0)  # [1, T]
-            mask = pos >= (T - offsets).unsqueeze(1)
 
-        # Flatten for vectorization
-        x_flat = x.view(-1, Dx)
-        res_flat = result.view(-1, D)
-        mask_flat = mask.view(-1)
+        x = module._cast_input_dtype(x, module.lora_A[active_adapter].weight.dtype)
 
-        # Compute adapter on the selected tokens only
-        res_flat[mask_flat] += lora_B(lora_A(dropout(x_flat[mask_flat]))) * scaling
-        return result
+        if offsets is None:
+            # invocation sequence not found in any row -> base model only.
+            # during training, make sure that there's always a gradient.
+            if module.training:
+                return result + lora_B(lora_A(x)) * 0
+            return result
+
+        if min(offsets) == max(offsets):
+            # All rows activate at the same index, so we don't need a mask. This also covers whole-sequence
+            # activation (offset == T), i.e. a plain LoRA forward pass. This is especially helpful for cases like
+            # Multi Token Prediction where we append a fixed amount of tokens to the end.
+            offset = offsets[0]
+            result[:, T - offset :, :] = result[:, T - offset :, :] + lora_B(lora_A(x[:, T - offset :, :])) * scaling
+            return result
+
+        # Ragged batch: the adapter is applied to the full input and the inactive positions are zeroed
+        # out. Computing the adapter only over the active positions would be cheaper in FLOPs, but needs
+        # a gather and a scatter per layer, which costs more than the saved matmul work.
+        delta = lora_B(lora_A(x)) * scaling
+        mask = _alora_mask(offsets, T, result.device)
+        return result + delta * mask.unsqueeze(-1)
+
+
+def _alora_offsets_as_list(alora_offsets: Optional[list[Optional[int]]], T: int) -> Optional[list[int]]:
+    """
+    Normalize the aLoRA offsets for one layer forward to be in the range of [0;T], T being the input sequence length.
+
+    Returns None if no row of the batch activates the adapter, which is the case when the invocation sequence was not
+    found in the input (its offset is None). Otherwise, offsets are clamped to the sequence length T. Rows without a
+    valid invocation sequence get an offset of 0 and stay inactive.
+    """
+    if alora_offsets is None:
+        return None
+
+    offsets = [0 if offset is None else min(offset, T) for offset in alora_offsets]
+    if max(offsets) == 0:
+        return None
+    return offsets
+
+
+def _alora_mask(offsets: list[int], T: int, device: torch.device) -> torch.Tensor:
+    """[B, T] bool mask that is True on the last `offsets[i]` positions of each row."""
+    offsets_t = torch.tensor(offsets, device=device, dtype=torch.long)
+    return torch.arange(T, device=device).unsqueeze(0) >= (T - offsets_t).unsqueeze(1)
 
 
 def calculate_alora_offsets(
     peft_config: PeftConfig, active_adapter: str, input_ids: torch.Tensor, adapter_names: Optional[list[str]] = None
-) -> list[int]:
+) -> list[int | None]:
     """
     This is a helper function for Activated LoRA (aLoRA) that searches each input token sequence for the last
     occurrence of the appropriate "alora_invocation_tokens" invocation sequence. The calculated alora_offset is the
@@ -718,7 +734,7 @@ def calculate_alora_offsets(
     return alora_offsets
 
 
-def is_alora_relevant_in_batch(model: nn.Module, adapter_names: Optional[list[str]] = None):
+def is_alora_relevant_in_batch(model: nn.Module, adapter_names: Optional[list[str]] = None) -> bool:
     """
     Helper function to determine if the current batch has any aLoRA adapters.
     """
@@ -738,8 +754,8 @@ def is_alora_relevant_in_batch(model: nn.Module, adapter_names: Optional[list[st
 
 
 def get_alora_offsets_for_forward(
-    model: nn.Module, input_ids: torch.Tensor = None, inputs_embeds: torch.Tensor = None, **kwargs
-):
+    model: nn.Module, input_ids: Optional[torch.Tensor] = None, inputs_embeds: Optional[torch.Tensor] = None, **kwargs
+) -> dict[str, Any]:
     """
     Wrapper around calculate_alora_offsets, for the .forward of the model. It only calculates alora_offsets if the
     batch contains aLoRA adapters.
@@ -767,7 +783,7 @@ def get_alora_offsets_for_forward(
     return kwargs
 
 
-def get_alora_offsets_for_generate(model: nn.module, *args, **kwargs):
+def get_alora_offsets_for_generate(model: nn.Module, *args, **kwargs) -> dict[str, Any]:
     """
     Wrapper around calculate_alora_offsets, for the .generate of the model. It only calculates alora_offsets if the
     batch contains aLoRA adapters.
@@ -1052,7 +1068,8 @@ class BdLoraLinearVariant(LoraVariant):
             weight_A = weight_A.float()
             weight_B = weight_B.float()
 
-        output_tensor = transpose(weight_B @ weight_A, module.fan_in_fan_out) * module.scaling[adapter]
+        output_tensor = transpose(weight_B @ weight_A, module.fan_in_fan_out)
+        output_tensor.mul_(module.scaling[adapter])
 
         if cast_to_fp32:
             output_tensor = output_tensor.to(dtype=dtype)
@@ -1502,7 +1519,8 @@ class KasaLinearVariant(LoraVariant):
 
         # (out, r) * (r,) -> scale columns of B by the diagonal, then (out, r) @ (r, in) -> (out, in).
         delta = (weight_B * diag) @ weight_A
-        output_tensor = transpose(delta, module.fan_in_fan_out) * module.scaling[adapter]
+        output_tensor = transpose(delta, module.fan_in_fan_out)
+        output_tensor.mul_(module.scaling[adapter])
 
         if cast_to_fp32:
             output_tensor = output_tensor.to(dtype=dtype)
@@ -1592,3 +1610,84 @@ def _kasa_layer_regularization_loss(module: Linear, adapter_name: str, beta: flo
     l3 = torch.linalg.norm(gram_B - eye) + torch.linalg.norm(gram_A - eye)
 
     return beta * l2 + gamma * l3
+
+
+class BayesianLoraLinearVariant(LoraVariant):
+    """
+    Bayesian-LoRA variant, https://huggingface.co/papers/2601.21003.
+
+    Both LoRA factors are random variables, parametrized by `InducingWeight` modules in `lora_bayesian_A` and
+    `lora_bayesian_B`. The factors are sampled in training mode; in eval mode, a deterministic point estimate is used,
+    unless sampling was enabled with `peft.helpers.enable_probabilistic_sampling`. Merging uses the point estimate.
+
+    The regular `lora_A` / `lora_B` weights are not used by this variant and are frozen.
+    """
+
+    def supports_lora_conversion(self) -> bool:
+        return False
+
+    def supports_probabilistic_sampling(self) -> bool:
+        return True
+
+    @staticmethod
+    def init(module: Linear, adapter_name: str, config: LoraConfig, **kwargs: Any) -> None:
+        bayesian_lora_config = config.bayesian_lora_config
+        if not hasattr(module, "lora_bayesian_A"):
+            module.adapter_layer_names = module.adapter_layer_names[:] + ("lora_bayesian_A", "lora_bayesian_B")
+            module.lora_bayesian_A = nn.ModuleDict()
+            module.lora_bayesian_B = nn.ModuleDict()
+        if not hasattr(module, "probabilistic_sampling"):
+            # one flag per adapter; it is not specific to Bayesian-LoRA, see `LoraModel._enable_probabilistic_sampling`
+            module.probabilistic_sampling = {}
+            module.other_param_names = module.other_param_names + ("probabilistic_sampling",)
+        # in eval mode, the point estimate is used unless sampling is explicitly enabled
+        module.probabilistic_sampling[adapter_name] = False
+
+        r = module.r[adapter_name]
+        lora_A = module.lora_A[adapter_name]
+        module.lora_bayesian_A[adapter_name] = InducingWeight(module.in_features, r, bayesian_lora_config)
+        module.lora_bayesian_B[adapter_name] = InducingWeight(r, module.out_features, bayesian_lora_config)
+        if config.init_lora_weights:
+            module.lora_bayesian_B[adapter_name].zero_init_()
+        for container in (module.lora_bayesian_A, module.lora_bayesian_B):
+            container[adapter_name].to(device=lora_A.weight.device, dtype=lora_A.weight.dtype)
+
+        # The factors are given by the inducing weights, so the regular LoRA weights are unused and frozen. They are
+        # kept, as the LoRA layer relies on them, e.g. to determine which adapters exist and their device and dtype.
+        _register_frozen_peft_weight(module, adapter_name, "lora_A")
+        _register_frozen_peft_weight(module, adapter_name, "lora_B")
+        # The weights are sampled in training mode, so a new layer must not stay in the default training mode of
+        # nn.Module when the model is in eval mode.
+        module.train(module.get_base_layer().training)
+
+    @staticmethod
+    @torch.no_grad()
+    def _get_delta_weight(module: Linear, active_adapter: str) -> torch.Tensor:
+        weight_A = module.lora_bayesian_A[active_adapter](sample=False)
+        weight_B = module.lora_bayesian_B[active_adapter](sample=False)
+        return transpose(weight_B @ weight_A, module.fan_in_fan_out) * module.scaling[active_adapter]
+
+    @staticmethod
+    def merge_safe(module: Linear, active_adapter: str, orig_weight: torch.Tensor) -> torch.Tensor:
+        delta_weight = BayesianLoraLinearVariant._get_delta_weight(module, active_adapter)
+        return orig_weight + delta_weight.to(orig_weight.dtype)
+
+    @staticmethod
+    def merge_unsafe(module: Linear, active_adapter: str, orig_weight: torch.Tensor) -> None:
+        delta_weight = BayesianLoraLinearVariant._get_delta_weight(module, active_adapter)
+        orig_weight.data += delta_weight.to(orig_weight.dtype)
+
+    @staticmethod
+    def unmerge(module: Linear, active_adapter: str, orig_weight: torch.Tensor) -> torch.Tensor:
+        delta_weight = BayesianLoraLinearVariant._get_delta_weight(module, active_adapter)
+        return orig_weight - delta_weight.to(orig_weight.dtype)
+
+    @staticmethod
+    def forward(module: Linear, active_adapter: str, x: torch.Tensor, result: torch.Tensor, **kwargs) -> torch.Tensor:
+        sample = module.training or module.probabilistic_sampling[active_adapter]
+        # one weight sample per forward pass, shared across the batch
+        weight_A = module.lora_bayesian_A[active_adapter](sample=sample)
+        weight_B = module.lora_bayesian_B[active_adapter](sample=sample)
+        x = module.lora_dropout[active_adapter](x.to(weight_A.dtype))
+        output = F.linear(F.linear(x, weight_A), weight_B) * module.scaling[active_adapter]
+        return result + output.to(result.dtype)

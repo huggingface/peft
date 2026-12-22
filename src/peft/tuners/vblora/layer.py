@@ -58,6 +58,10 @@ class VBLoRALayer(BaseTunerLayer):
         self.out_features = out_features
         self.kwargs = kwargs
 
+    def _all_available_adapter_names(self) -> list[str]:
+        # The vector bank is shared across all VBLoRA layers.
+        return sorted(self.vblora_logits_A)
+
     @property
     def merged(self) -> bool:
         return bool(self.merged_adapters)
@@ -254,6 +258,9 @@ class Linear(nn.Linear, VBLoRALayer):
 
     def supports_lora_conversion(self, adapter_name: str = "default") -> bool:
         return True
+
+    def _get_additive_delta(self, adapter_name: str = "default") -> torch.Tensor:
+        return self.get_delta_weight(adapter_name)
 
     def __repr__(self) -> str:
         rep = super().__repr__()

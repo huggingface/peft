@@ -21,9 +21,21 @@ A collection of helper functions for PEFT.
 [[autodoc]] helpers.disable_input_dtype_casting
     - all
 
+## Context manager to enable probabilistic sampling (e.g. Monte Carlo prediction with Bayesian-LoRA)
+
+[[autodoc]] helpers.enable_probabilistic_sampling
+    - all
+
 ## Context manager to enable DoRA caching (faster at inference time but requires more memory)
 
 [[autodoc]] helpers.DoraCaching
+    - all
+
+## Creating a dummy LoRA configuration for hotswapping
+
+See [starting with a dummy adapter](hotswap#starting-with-a-dummy-adapter) for the workflow and command-line script.
+
+[[autodoc]] helpers.create_dummy_lora_config
     - all
 
 ## KappaTune target selection

@@ -33,6 +33,7 @@ from scipy import stats
 from torch import nn
 from transformers import (
     AutoModelForCausalLM,
+    AutoModelForSeq2SeqLM,
     DistilBertConfig,
     DistilBertForSequenceClassification,
     LlamaConfig,
@@ -41,8 +42,10 @@ from transformers import (
 from transformers.pytorch_utils import Conv1D
 
 from peft import (
+    ActivationSteeringConfig,
     AdaLoraConfig,
     AdamssConfig,
+    BayesianLoraConfig,
     BeftConfig,
     BOFTConfig,
     C3AConfig,
@@ -887,6 +890,37 @@ class TestLoraInitialization:
         assert torch.allclose(
             model.linear.weight, model_converted.base_model.model.linear.base_layer.weight, atol=tol, rtol=tol
         )
+
+    @pytest.mark.parametrize("init_lora_weights", ["pissa", "olora"])
+    @pytest.mark.parametrize(
+        "extra_config", [{"modules_to_save": ["embed"]}, {"trainable_token_indices": {"embed": [1, 2]}}]
+    )
+    def test_lora_init_conversion_keeps_non_lora_weights(self, init_lora_weights, extra_config, data, tmp_path):
+        # Converting PiSSA/OLoRA to LoRA used to drop all weights that are not lora_A/lora_B, e.g. a trained
+        # modules_to_save classifier, so that the converted checkpoint could not be loaded. See #4184.
+        model = self.get_model()
+
+        config = LoraConfig(init_lora_weights=init_lora_weights, target_modules=["linear"], r=8, **extra_config)
+        peft_model = get_peft_model(deepcopy(model), config)
+        peft_model.save_pretrained(tmp_path / "init-model")
+
+        # modify the weights, or else the adapter performs an identity transformation
+        peft_model.base_model.linear.lora_B["default"].weight.data *= 2.0
+        if "modules_to_save" in extra_config:
+            peft_model.base_model.model.embed.modules_to_save["default"].weight.data *= 2.0
+        else:
+            peft_model.base_model.model.embed.token_adapter.trainable_tokens_delta["default"].data *= 2.0
+        output_trained = peft_model(data)
+
+        peft_model.save_pretrained(
+            tmp_path / "converted-model", path_initial_model_for_weight_conversion=tmp_path / "init-model"
+        )
+        model_converted = PeftModel.from_pretrained(deepcopy(model), tmp_path / "converted-model")
+        output_converted = model_converted(data)
+
+        tol = MUTATED_BASE_TOL
+        for output_expected, output in zip(output_trained, output_converted):
+            assert torch.allclose(output_expected, output, atol=tol, rtol=tol)
 
     def test_lora_pissa_conversion_same_output_after_loading_with_alpha_pattern(self, data, tmp_path):
         # same as above, but using alpha_pattern
@@ -2578,6 +2612,116 @@ class TestVeloraInitialization:
             VeloraConfig(**config_kwargs)
 
 
+class TestBayesianLoraInitialization:
+    @pytest.mark.parametrize(
+        "config_kwargs, msg",
+        [
+            pytest.param(
+                {"inducing_rows": 0},
+                "`inducing_rows` and `inducing_cols` must be positive integers; got 0 and 9.",
+                id="inducing-rows",
+            ),
+            pytest.param(
+                {"inducing_cols": -1},
+                "`inducing_rows` and `inducing_cols` must be positive integers; got 9 and -1.",
+                id="inducing-cols",
+            ),
+            pytest.param({"prior_sd": 0.0}, "`prior_sd` must be positive; got 0.0.", id="prior-sd"),
+            pytest.param({"max_lambda": 0.0}, "`max_lambda` must be positive or `None`; got 0.0.", id="max-lambda"),
+            pytest.param(
+                {"max_inducing_sd": -0.1},
+                "`max_inducing_sd` must be positive or `None`; got -0.1.",
+                id="max-inducing-sd",
+            ),
+            pytest.param(
+                {"num_flow_layers": 0},
+                "`num_flow_layers` must be a positive integer; got 0.",
+                id="num-flow-layers",
+            ),
+            pytest.param(
+                {"use_flow": False, "num_flow_layers": 2},
+                "`num_flow_layers` is only used by the flow, but `use_flow=False`; got `num_flow_layers=2`.",
+                id="num-flow-layers-without-flow",
+            ),
+            pytest.param(
+                {"flow_hidden_features": 0},
+                "`flow_hidden_features` must be a positive integer; got 0.",
+                id="flow-hidden-features",
+            ),
+            pytest.param(
+                {"use_flow": False, "flow_hidden_features": 16},
+                "`flow_hidden_features` is only used by the flow, but `use_flow=False`; got "
+                "`flow_hidden_features=16`.",
+                id="flow-hidden-features-without-flow",
+            ),
+        ],
+    )
+    def test_bayesian_lora_config_invalid_values_raise(self, config_kwargs, msg):
+        with pytest.raises(ValueError, match=re.escape(msg)):
+            BayesianLoraConfig(**config_kwargs)
+
+    def test_bayesian_lora_config_flow_defaults(self):
+        # the defaults of the flow arguments depend on whether the flow is used
+        config = BayesianLoraConfig()
+        assert config.num_flow_layers == 1
+        assert config.flow_hidden_features == 16
+
+        config = BayesianLoraConfig(num_flow_layers=2, flow_hidden_features=8)
+        assert config.num_flow_layers == 2
+        assert config.flow_hidden_features == 8
+
+        config = BayesianLoraConfig(use_flow=False)
+        assert config.num_flow_layers is None
+        assert config.flow_hidden_features is None
+
+    def test_bayesian_lora_config_no_bounds(self):
+        config = BayesianLoraConfig(max_lambda=None, max_inducing_sd=None)
+        assert config.max_lambda is None
+        assert config.max_inducing_sd is None
+
+    @staticmethod
+    def get_model(num_flow_layers):
+        torch.manual_seed(0)
+        config = LoraConfig(
+            target_modules=["lin0"], bayesian_lora_config=BayesianLoraConfig(num_flow_layers=num_flow_layers)
+        )
+        base_model = nn.Sequential()
+        base_model.add_module("lin0", nn.Linear(10, 20))
+        return get_peft_model(base_model, config)
+
+    @staticmethod
+    def get_num_flow_params(model):
+        return sum(p.numel() for n, p in model.named_parameters() if ".flow_" in n)
+
+    def test_bayesian_lora_num_flow_layers_adds_parameters(self):
+        # each flow layer has its own autoregressive network
+        num_params = self.get_num_flow_params(self.get_model(num_flow_layers=1))
+        assert num_params > 0
+        assert self.get_num_flow_params(self.get_model(num_flow_layers=3)) == 3 * num_params
+
+    def test_bayesian_lora_multiple_flow_layers_init_is_identity(self):
+        # with the default init, the adapter must not change the output, irrespective of the number of flow layers
+        model = self.get_model(num_flow_layers=3).eval()
+        x = torch.randn(4, 10)
+        with torch.no_grad():
+            output = model(x)
+            with model.disable_adapter():
+                output_base = model(x)
+        assert torch.allclose(output, output_base)
+
+    def test_bayesian_lora_multiple_flow_layers_training_step(self):
+        # all flow layers take part in the forward pass and in the KL divergence
+        model = self.get_model(num_flow_layers=2).train()
+        loss = model(torch.randn(4, 10)).sum() + model.base_model._get_bayesian_lora_loss()
+        assert torch.isfinite(loss)
+        loss.backward()
+        flow_weights = [(n, p) for n, p in model.named_parameters() if ".flow_weight_" in n]
+        assert len(flow_weights) == 2 * 2 * 6  # factors A and B, 2 flow layers with 6 linear layers each
+        for name, param in flow_weights:
+            assert param.grad is not None, name
+            assert torch.isfinite(param.grad).all(), name
+
+
 class TestKasaInitialization:
     class MLP(nn.Module):
         def __init__(self, in_features=16, hidden=12, out_features=10, bias=False):
@@ -3652,6 +3796,18 @@ class TestHraInitialization:
             output_merged = model(x)
 
         assert torch.allclose(output, output_merged, atol=1e-5, rtol=1e-5)
+
+
+class TestOftInitialization:
+    """Test class to check the initialization of OFT adapters."""
+
+    def test_error_raised_for_conv2d_groups_greater_than_one(self):
+        # OFT's rotation acts on in_channels * kernel_height * kernel_width inputs, which does not match the weight of a
+        # grouped conv (in_channels // groups), so constructing the adapter must fail immediately and clearly.
+        base_model = nn.Sequential(nn.Conv2d(4, 8, kernel_size=3, groups=2))
+        config = OFTConfig(target_modules=["0"], r=0, oft_block_size=2)
+        with pytest.raises(NotImplementedError, match="OFT does not support Conv2d layers with groups > 1"):
+            get_peft_model(base_model, config)
 
 
 class TestPacaInitialization:
@@ -7505,6 +7661,130 @@ class TestWeightTying:
         assert embed_lora_A.data_ptr() == lm_lora_B.data_ptr()
         assert embed_lora_B.data_ptr() == lm_lora_A.data_ptr()
 
+    def get_tied_model(self, dtype=torch.float32):
+        # tiny OPT model whose lm_head is tied to embed_tokens
+        model_id = "peft-internal-testing/tiny-random-OPTForCausalLM"
+        with hub_online_once(model_id):
+            model = AutoModelForCausalLM.from_pretrained(model_id, dtype=dtype)
+        return model.to(self.torch_device).eval()
+
+    def get_lora_tied_pairs(self, model, adapter_name="default"):
+        emb = model.get_input_embeddings()
+        head = model.base_model.model.lm_head
+        return [
+            (emb.lora_embedding_A[adapter_name], head.lora_B[adapter_name].weight),
+            (emb.lora_embedding_B[adapter_name], head.lora_A[adapter_name].weight),
+        ]
+
+    def assert_lora_tied(self, model, dtype, adapter_name="default"):
+        for source, target in self.get_lora_tied_pairs(model, adapter_name):
+            assert source.data_ptr() == target.data_ptr()
+            assert source.dtype == target.dtype == dtype
+            torch.testing.assert_close(source.t(), target, rtol=0, atol=0)
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+    @pytest.mark.parametrize("autocast_adapter_dtype", [True, False])
+    def test_weight_tying_lora_survives_adapter_dtype_cast(self, dtype, autocast_adapter_dtype):
+        # Upcasting the adapter weights of a float16/bfloat16 model must not untie the lm_head LoRA weights from the
+        # embedding LoRA weights, see #3929
+        model = self.get_tied_model(dtype)
+        config = LoraConfig(
+            target_modules=["embed_tokens", "lm_head"], ensure_weight_tying=True, init_lora_weights=False
+        )
+        model = get_peft_model(model, config, autocast_adapter_dtype=autocast_adapter_dtype)
+        expected_dtype = torch.float32 if autocast_adapter_dtype else dtype
+        self.assert_lora_tied(model, expected_dtype)
+
+        # the weights stay tied during training
+        model.train()
+        optimizer = torch.optim.SGD([p for p in model.parameters() if p.requires_grad], lr=0.1)
+        input_ids = torch.arange(10, device=self.torch_device).view(1, -1)
+        model(input_ids=input_ids, labels=input_ids).loss.backward()
+        optimizer.step()
+        self.assert_lora_tied(model, expected_dtype)
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+    @pytest.mark.parametrize("low_cpu_mem_usage", [False, True])
+    def test_weight_tying_lora_save_load(self, tmp_path, recwarn, dtype, low_cpu_mem_usage):
+        config = LoraConfig(
+            target_modules=["embed_tokens", "lm_head"], ensure_weight_tying=True, init_lora_weights=False
+        )
+        model = get_peft_model(self.get_tied_model(dtype), config)
+        input_ids = torch.arange(10, device=self.torch_device).view(1, -1)
+        with torch.inference_mode():
+            logits = model(input_ids).logits
+        model.save_pretrained(tmp_path)
+
+        loaded = PeftModel.from_pretrained(
+            self.get_tied_model(dtype), tmp_path, is_trainable=True, low_cpu_mem_usage=low_cpu_mem_usage
+        )
+        assert not any("diverged" in str(w.message) for w in recwarn)
+        self.assert_lora_tied(loaded, torch.float32)
+        with torch.inference_mode():
+            logits_loaded = loaded(input_ids).logits
+        torch.testing.assert_close(logits_loaded, logits)
+
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+    @pytest.mark.parametrize("low_cpu_mem_usage", [False, True])
+    def test_weight_tying_lora_load_diverged_checkpoint(self, tmp_path, dtype, low_cpu_mem_usage):
+        # The old bug only untied the LoRA weights when upcasting adapters on an fp16 or bf16 base model.
+        # The normal, still-tied fp32 checkpoint is covered by test_weight_tying_lora_save_load.
+        config = LoraConfig(
+            target_modules=["embed_tokens", "lm_head"], ensure_weight_tying=True, init_lora_weights=False
+        )
+        model = get_peft_model(self.get_tied_model(dtype), config)
+        head = model.base_model.model.lm_head
+        # Simulate separate optimizer updates to the accidentally untied head weights.
+        for lora_layer in (head.lora_A["default"], head.lora_B["default"]):
+            weight = lora_layer.weight.detach().clone()
+            lora_layer.weight = nn.Parameter(weight + 0.125)
+        expected_pairs = self.get_lora_tied_pairs(model)
+
+        input_ids = torch.arange(10, device=self.torch_device).view(1, -1)
+        if not low_cpu_mem_usage:
+            with torch.inference_mode():
+                logits = model(input_ids).logits
+        model.save_pretrained(tmp_path)
+
+        with pytest.warns(UserWarning, match="have diverged"):
+            loaded = PeftModel.from_pretrained(
+                self.get_tied_model(dtype), tmp_path, is_trainable=True, low_cpu_mem_usage=low_cpu_mem_usage
+            )
+        # Low-memory loading rounds through the base dtype before the adapters are upcast again.
+        checkpoint_dtype = dtype if low_cpu_mem_usage else torch.float32
+        for (expected_source, expected_target), (source, target) in zip(
+            expected_pairs, self.get_lora_tied_pairs(loaded), strict=True
+        ):
+            assert source.data_ptr() != target.data_ptr()
+            assert not torch.allclose(source.t(), target)
+            torch.testing.assert_close(source, expected_source.to(checkpoint_dtype).float(), rtol=0, atol=0)
+            torch.testing.assert_close(target, expected_target.to(checkpoint_dtype).float(), rtol=0, atol=0)
+
+        if not low_cpu_mem_usage:
+            with torch.inference_mode():
+                logits_loaded = loaded(input_ids).logits
+            torch.testing.assert_close(logits_loaded, logits)
+
+    @pytest.mark.parametrize("init_lora_weights", ["pissa", "pissa_niter_2", "olora", "orthogonal", "mica"])
+    def test_weight_tying_lora_incompatible_init_raises(self, init_lora_weights):
+        # These initializations replace the tied LoRA weights (and some also the tied base weight) of lm_head
+        model = self.get_tied_model()
+        config = LoraConfig(
+            target_modules=["embed_tokens", "lm_head"], ensure_weight_tying=True, init_lora_weights=init_lora_weights
+        )
+        msg = f"init_lora_weights='{init_lora_weights}' is not supported with ensure_weight_tying=True"
+        with pytest.raises(ValueError, match=re.escape(msg)):
+            get_peft_model(model, config)
+
+    @pytest.mark.parametrize("init_lora_weights", [True, False, "gaussian", "nora"])
+    def test_weight_tying_lora_compatible_init(self, init_lora_weights):
+        model = self.get_tied_model()
+        config = LoraConfig(
+            target_modules=["embed_tokens", "lm_head"], ensure_weight_tying=True, init_lora_weights=init_lora_weights
+        )
+        model = get_peft_model(model, config)
+        self.assert_lora_tied(model, torch.float32)
+
     @pytest.mark.parametrize("target_modules", [".*embed_tokens$", ".*lm_head$", ".*(embed_tokens|lm_head)$"])
     def test_weight_tying_tied_model_target_modules_str_lora(self, target_modules):
         # Same as `test_weight_tying_tied_model_target_modules_lora` but the tied module
@@ -8049,3 +8329,74 @@ class TestAdapterNameCollisionFiltering:
             module_name = key.rpartition(".")[0]
             weight = model.get_submodule(module_name)["lora_A"].weight
             assert torch.equal(lora_a_state_dict[key], weight)
+
+
+class TestActivationSteeringInitialization:
+    @pytest.fixture
+    def model(self):
+        block = nn.Sequential()
+        block.add_module("down_proj", nn.Linear(3, 2, bias=False))
+        model = nn.Sequential()
+        model.add_module("block", block)
+        return model
+
+    def get_config(self, **kwargs):
+        spec = {"indices": [0], "init_val": -1.0}
+        spec.update(kwargs)
+        return ActivationSteeringConfig(steering_pattern={"block.down_proj": spec})
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"indices": []},
+            {"indices": [0, 0]},
+            {"indices": [-1]},
+            {"init_val": float("nan")},
+            {"indices": [0, 1], "init_val": [1.0]},
+            {"dose": 1.0},
+        ],
+    )
+    def test_invalid_steering_configuration_raises(self, kwargs):
+        with pytest.raises(ValueError):
+            self.get_config(**kwargs)
+
+    def test_missing_targets_raise(self):
+        with pytest.raises(ValueError, match="Specify `target_modules`"):
+            ActivationSteeringConfig()
+
+    def test_invalid_dose_unit_raises(self):
+        with pytest.raises(ValueError, match="dose_unit"):
+            ActivationSteeringConfig(target_modules=["down_proj"], dose_unit="residual")
+
+    def test_steering_pattern_is_the_only_target(self, model):
+        config = self.get_config()
+        assert config.target_modules is None
+        model = get_peft_model(model, config)
+        assert model.base_model.targeted_module_names == ["block.down_proj"]
+        # target_modules stays unset, so the saved config has the steering pattern as its only targets.
+        assert model.peft_config["default"].target_modules is None
+
+    @pytest.mark.parametrize(
+        "kwargs", [{"target_modules": ["down_proj"]}, {"layers_to_transform": [0]}, {"exclude_modules": ["up_proj"]}]
+    )
+    def test_target_filters_with_steering_pattern_raise(self, kwargs):
+        pattern = {"block.down_proj": {"indices": [0], "init_val": 1.0}}
+        with pytest.raises(ValueError, match="cannot be combined with `steering_pattern`"):
+            ActivationSteeringConfig(steering_pattern=pattern, **kwargs)
+
+    @pytest.mark.parametrize(
+        "target,indices",
+        [("missing.down_proj", [0]), ("block.missing", [0]), ("block.down_proj", [3])],
+    )
+    def test_unknown_target_or_neuron_raises(self, model, target, indices):
+        config = ActivationSteeringConfig(steering_pattern={target: {"indices": indices, "init_val": 1.0}})
+        with pytest.raises(ValueError):
+            get_peft_model(model, config)
+
+    def test_encoder_decoder_model_raises(self):
+        model_id = "peft-internal-testing/tiny-random-BartForConditionalGeneration"
+        with hub_online_once(model_id):
+            model = AutoModelForSeq2SeqLM.from_pretrained(model_id)
+        config = ActivationSteeringConfig(target_modules=["fc2"])
+        with pytest.raises(ValueError, match="encoder-decoder"):
+            get_peft_model(model, config)

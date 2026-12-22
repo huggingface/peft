@@ -27,20 +27,17 @@ from typing import Any, Union
 from unittest.mock import patch
 
 import numpy as np
-import packaging
 import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 import torch.nn.functional as F
-import transformers
-from accelerate import infer_auto_device_map
+from accelerate import dispatch_model, infer_auto_device_map
 from accelerate.test_utils.testing import get_backend, run_command
 from accelerate.utils import patch_environment
 from accelerate.utils.imports import is_bf16_available
 from accelerate.utils.memory import clear_device_cache
 from datasets import Audio, Dataset, DatasetDict, load_dataset
-from packaging import version
 from parameterized import parameterized
 from safetensors.torch import load_file, save_file
 from torch.distributed import init_process_group
@@ -53,6 +50,8 @@ from transformers import (
     BitsAndBytesConfig,
     DataCollatorForLanguageModeling,
     FineGrainedFP8Config,
+    Qwen2Config,
+    Qwen2ForCausalLM,
     Seq2SeqTrainer,
     Seq2SeqTrainingArguments,
     TorchAoConfig,
@@ -83,6 +82,7 @@ from peft import (
     RandLoraConfig,
     RoadConfig,
     TaskType,
+    TrainableTokensConfig,
     VeraConfig,
     create_arrow_model,
     get_eva_state_dict,
@@ -100,7 +100,6 @@ from peft.import_utils import (
     is_diffusers_available,
     is_te_available,
     is_torchao_ge_v0_18_0,
-    is_transformers_ge_v5,
     is_transformers_ge_v5_13_0,
     is_xpu_available,
 )
@@ -4115,13 +4114,10 @@ class MixedPrecisionTests(unittest.TestCase):
             trainer.train()  # does not raise
 
 
+# TODO: Remove the AQLM GPU tests in PEFT v1.2.
 @require_non_xpu
 @require_torch_gpu
 @require_aqlm
-@pytest.mark.skipif(
-    not version.parse(importlib.metadata.version("transformers")) >= version.parse("4.38.0"),
-    reason="test requires `transformers>=4.38.0`",
-)
 class PeftAqlmGPUTests(unittest.TestCase):
     r"""
     AQLM + peft tests
@@ -4168,7 +4164,11 @@ class PeftAqlmGPUTests(unittest.TestCase):
                 bias="none",
                 task_type="CAUSAL_LM",
             )
-            model = get_peft_model(model, config)
+            with pytest.warns(
+                FutureWarning,
+                match=r"AQLM support is deprecated and will be removed in PEFT v1\.2",
+            ):
+                model = get_peft_model(model, config)
 
             data = load_dataset_english_quotes()
             data = data.map(lambda samples: self.tokenizer(samples["quote"]), batched=True)
@@ -4200,13 +4200,10 @@ class PeftAqlmGPUTests(unittest.TestCase):
             assert trainer.state.log_history[-1]["train_loss"] is not None
 
 
+# TODO: Remove the HQQ GPU tests in PEFT v1.2.
 @require_non_xpu
 @require_torch_gpu
 @require_hqq
-@pytest.mark.skipif(
-    not version.parse(importlib.metadata.version("transformers")) >= version.parse("4.36.1"),
-    reason="test requires `transformers>=4.36.1`",
-)
 class PeftHqqGPUTests(unittest.TestCase):
     r"""
     HQQ + peft tests
@@ -4225,7 +4222,6 @@ class PeftHqqGPUTests(unittest.TestCase):
 
     @pytest.mark.xfail(
         reason="HQQ is not yet supported by Transformers v5",
-        condition=is_transformers_ge_v5,
         strict=True,
         raises=NotImplementedError,
     )
@@ -4262,7 +4258,8 @@ class PeftHqqGPUTests(unittest.TestCase):
                 task_type="CAUSAL_LM",
                 use_dora=use_dora,
             )
-            model = get_peft_model(model, config)
+            with pytest.warns(FutureWarning, match=r"HQQ support is deprecated and will be removed in PEFT v1\.2"):
+                model = get_peft_model(model, config)
 
             data = load_dataset_english_quotes()
             data = data.map(lambda samples: self.tokenizer(samples["quote"]), batched=True)
@@ -4295,7 +4292,6 @@ class PeftHqqGPUTests(unittest.TestCase):
 
     @pytest.mark.xfail(
         reason="HQQ is not yet supported by Transformers v5",
-        condition=is_transformers_ge_v5,
         strict=True,
         raises=NotImplementedError,
     )
@@ -4339,7 +4335,8 @@ class PeftHqqGPUTests(unittest.TestCase):
             quantization_config=quant_config,
         )
         torch.manual_seed(0)
-        model = get_peft_model(model, config).eval()
+        with pytest.warns(FutureWarning, match=r"HQQ support is deprecated and will be removed in PEFT v1\.2"):
+            model = get_peft_model(model, config).eval()
         with torch.inference_mode():
             output_hqq = model(**inputs).logits
 
@@ -4371,7 +4368,8 @@ class PeftHqqGPUTests(unittest.TestCase):
                 dtype=compute_dtype,
                 quantization_config=quant_config,
             )
-            model = PeftModel.from_pretrained(model, tmp_dir)
+            with pytest.warns(FutureWarning, match=r"HQQ support is deprecated and will be removed in PEFT v1\.2"):
+                model = PeftModel.from_pretrained(model, tmp_dir)
             with torch.inference_mode():
                 output_loaded = model(**inputs).logits
 
@@ -4558,6 +4556,7 @@ class PeftAwqGPUTests(unittest.TestCase):
             assert trainer.state.log_history[-1]["train_loss"] is not None
 
 
+# TODO: Remove the EETQ GPU tests in PEFT v1.2.
 @require_non_xpu
 @require_torch_gpu
 @require_eetq
@@ -4614,7 +4613,8 @@ class PeftEetqGPUTests(unittest.TestCase):
                 bias="none",
                 task_type="CAUSAL_LM",
             )
-            model = get_peft_model(model, config)
+            with pytest.warns(FutureWarning, match=r"EETQ support is deprecated and will be removed in PEFT v1\.2"):
+                model = get_peft_model(model, config)
 
             data = load_dataset_english_quotes()
             data = data.map(lambda samples: self.tokenizer(samples["quote"]), batched=True)
@@ -4683,7 +4683,8 @@ class PeftEetqGPUTests(unittest.TestCase):
                 task_type="CAUSAL_LM",
             )
 
-            model = get_peft_model(model, config)
+            with pytest.warns(FutureWarning, match=r"EETQ support is deprecated and will be removed in PEFT v1\.2"):
+                model = get_peft_model(model, config)
 
             data = load_dataset_english_quotes()
             data = data.map(lambda samples: self.tokenizer(samples["quote"]), batched=True)
@@ -5425,7 +5426,7 @@ class TestUnshardedLoRASaveUnderZeRO3:
         deepspeed = pytest.importorskip("deepspeed")
         if dist.is_initialized():
             _teardown_dist()
-        _setup_dist(rank=0, world_size=1, port=29555)
+        _setup_dist(rank=0, world_size=1, init_method=(tmp_path / "rendezvous").as_uri())
 
         try:
             ds_config = {"train_batch_size": dist.get_world_size(), "zero_optimization": {"stage": 3}}
@@ -5453,7 +5454,7 @@ class TestUnshardedLoRASaveUnderZeRO3:
         deepspeed = pytest.importorskip("deepspeed")
         if dist.is_initialized():
             _teardown_dist()
-        _setup_dist(rank=0, world_size=1, port=29555)
+        _setup_dist(rank=0, world_size=1, init_method=(tmp_path / "rendezvous").as_uri())
 
         try:
             ds_config = {"train_batch_size": dist.get_world_size(), "zero_optimization": {"stage": 3}}
@@ -6911,13 +6912,12 @@ class TestTransformerEngine:
 
 
 @pytest.mark.skipif(not hasattr(torch, "float8_e4m3fn"), reason="Platform does not support torch.float8_e4m3fn")
-@require_torch_gpu
+@require_non_cpu
 @pytest.mark.single_gpu_tests
 class TestDtypeFp8:
     """Tests that float8 models work.
 
-    Note that at this time, these lower dtypes require a GPU, so these tests cannot be added to the standard CPU test
-    suite.
+    These lower dtypes require a CUDA or XPU device, so these tests cannot be added to the standard CPU test suite.
     """
 
     @pytest.fixture(scope="class", autouse=True)
@@ -7086,10 +7086,13 @@ def _setup_dist(rank, world_size, init_method):
     os.environ["LOCAL_RANK"] = str(rank)
     os.environ["RANK"] = str(rank)
     os.environ["WORLD_SIZE"] = str(world_size)
-    if torch.cuda.is_available():
-        dist.init_process_group(backend="nccl", init_method=init_method, rank=rank, world_size=world_size)
-    else:
-        dist.init_process_group(backend="gloo", init_method=init_method, rank=rank, world_size=world_size)
+    torch.get_device_module(torch_device).set_device(rank)
+    dist.init_process_group(
+        backend=dist.get_default_backend_for_device(torch_device),
+        init_method=init_method,
+        rank=rank,
+        world_size=world_size,
+    )
 
 
 def _teardown_dist():
@@ -7122,8 +7125,7 @@ def _test_lora_weight_synchronization(rank, world_size, init_lora_weights, lora_
     torch.manual_seed(rank)
     model = get_peft_model(model, lora_config)
 
-    torch.cuda.set_device(rank)
-    device = torch.device("cuda", rank)
+    device = torch.device(torch_device, rank)
     model.to(device)
 
     tokenizer = AutoTokenizer.from_pretrained(TINY_MODEL_ID)
@@ -7197,8 +7199,7 @@ def _test_lora_gradient_synchronization(rank, world_size):
     lora_config = LoraConfig(r=4, target_modules=TARGET_MODULES, init_lora_weights=True)
     model = get_peft_model(model, lora_config)
 
-    torch.cuda.set_device(rank)
-    device = torch.device("cuda", rank)
+    device = torch.device(torch_device, rank)
     model.to(device)
 
     tokenizer = AutoTokenizer.from_pretrained(TINY_MODEL_ID)
@@ -7261,8 +7262,7 @@ def _test_load_from_checkpoint(rank, world_size, tmp_dir):
 
     dist.barrier()
 
-    torch.cuda.set_device(rank)
-    device = torch.device("cuda", rank)
+    device = torch.device(torch_device, rank)
 
     tp_base = AutoModelForCausalLM.from_pretrained(TINY_MODEL_ID, **_get_tp_kwargs(tp_plan=TP_PLAN))
     tp_base.to(device)
@@ -7321,8 +7321,7 @@ def _test_save_unsharded_weights(rank, world_size, tmp_dir_reference, tmp_dir_tp
 
     dist.barrier()
 
-    torch.cuda.set_device(rank)
-    device = torch.device("cuda", rank)
+    device = torch.device(torch_device, rank)
 
     tp_base = AutoModelForCausalLM.from_pretrained(TINY_MODEL_ID, **_get_tp_kwargs(tp_plan=TP_PLAN))
     tp_base.to(device)
@@ -7368,8 +7367,7 @@ def _test_save_gathers_only_adapter_weights(rank, world_size):
     from torch.distributed.tensor import DTensor
     from transformers.integrations import tensor_parallel
 
-    torch.cuda.set_device(rank)
-    device = torch.device("cuda", rank)
+    device = torch.device(torch_device, rank)
 
     model = AutoModelForCausalLM.from_pretrained(TINY_MODEL_ID, **_get_tp_kwargs(tp_plan=TP_PLAN))
     model.to(device)
@@ -7405,8 +7403,7 @@ def _test_save_gathers_only_adapter_weights(rank, world_size):
 
 def _test_multiple_adapters(rank, world_size):
     """Two LoRA adapters coexist on a TP model and can be switched between."""
-    torch.cuda.set_device(rank)
-    device = torch.device("cuda", rank)
+    device = torch.device(torch_device, rank)
     model = AutoModelForCausalLM.from_pretrained(TINY_MODEL_ID, **_get_tp_kwargs(tp_plan=TP_PLAN))
     model.to(device)
 
@@ -7435,8 +7432,7 @@ def _test_load_adapter_forward(rank, world_size, tmp_dir_reference):
     """
     from torch.distributed.tensor import DTensor
 
-    torch.cuda.set_device(rank)
-    device = torch.device("cuda", rank)
+    device = torch.device(torch_device, rank)
 
     if rank == 0:
         plain_model = AutoModelForCausalLM.from_pretrained(TINY_MODEL_ID)
@@ -7492,8 +7488,7 @@ def _test_load_adapter_save(rank, world_size, tmp_dir_reference, tmp_dir_tp):
 
     dist.barrier()
 
-    torch.cuda.set_device(rank)
-    device = torch.device("cuda", rank)
+    device = torch.device(torch_device, rank)
 
     tp_base = AutoModelForCausalLM.from_pretrained(TINY_MODEL_ID, **_get_tp_kwargs(tp_plan=TP_PLAN))
     tp_base.load_adapter(tmp_dir_reference)
@@ -7531,15 +7526,7 @@ def _test_load_adapter_save(rank, world_size, tmp_dir_reference, tmp_dir_tp):
             )
 
 
-# transformers >= 5.4.0 is required for TP integration
-# transformers >= 5.6.0 is required for PreTrainedModel.load_adapter with TP models integration
-is_transformers_ge_v5_6_0 = packaging.version.parse(transformers.__version__) >= packaging.version.parse("5.6.0")
-
-
-@require_torch_gpu
-@pytest.mark.skipif(
-    not is_transformers_ge_v5_6_0, reason="transformers TP integration supported for transformers >= 5.6.0"
-)
+@require_torch_multi_accelerator
 @pytest.mark.multi_gpu_tests
 class TestLoraTensorParallel:
     def _spawn(self, fn, *extra_args):
@@ -7647,3 +7634,56 @@ class TestKappaTune:
         # loose bound. Without dequantization, the condition numbers would be off by a much larger factor.
         for name, kappa_fp in kappas_fp.items():
             assert 0.5 < kappas_8bit[name] / kappa_fp < 2
+
+
+@require_non_cpu
+@pytest.mark.single_gpu_tests
+class TestTrainableTokens:
+    @pytest.fixture
+    def model(self):
+        config = Qwen2Config(
+            num_hidden_layers=2,
+            hidden_size=32,
+            intermediate_size=64,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            vocab_size=32,
+            tie_word_embeddings=True,
+        )
+        device_map = {
+            "model.embed_tokens": "cpu",
+            "model.rotary_emb": torch_device,
+            "model.layers": torch_device,
+            "model.norm": torch_device,
+            "lm_head": "cpu",
+        }
+        # Execute the tied head on CPU instead of offloading its weights onto the GPU.
+        model = dispatch_model(Qwen2ForCausalLM(config).eval(), device_map=device_map, main_device="cpu")
+        assert model.model.norm.weight.device != model.lm_head.weight.device
+        return model
+
+    @pytest.fixture(params=[True, False], ids=["standalone", "lora"])
+    def peft_config(self, request):
+        if request.param:
+            return TrainableTokensConfig(token_indices=[7, 8])
+        return LoraConfig(target_modules=["q_proj"], trainable_token_indices=[7, 8])
+
+    def test_embedding_cross_device(self, model, peft_config):
+        # Regression for the embedding path of https://github.com/huggingface/peft/issues/4278.
+        inputs = torch.tensor([[6, 7, 8]], device=torch_device)
+        with torch.inference_mode():
+            model.get_input_embeddings()(inputs)
+
+        model = get_peft_model(model, peft_config).eval()
+        with torch.inference_mode():
+            model.get_input_embeddings()(inputs)
+
+    def test_lm_head_cross_device(self, model, peft_config):
+        # Regression for https://github.com/huggingface/peft/issues/4278.
+        inputs = torch.tensor([[6, 7, 8]])
+        with torch.inference_mode():
+            model(inputs)
+
+        model = get_peft_model(model, peft_config).eval()
+        with torch.inference_mode():
+            model(inputs)

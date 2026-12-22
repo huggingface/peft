@@ -13,6 +13,7 @@ from transformers import (
 )
 
 from peft import LoraConfig
+from peft.utils import infer_device
 
 
 DEFAULT_CHATML_CHAT_TEMPLATE = "{% for message in messages %}\n{{'<|im_start|>' + message['role'] + '\n' + message['content'] + '<|im_end|>' + '\n'}}{% if loop.last and add_generation_prompt %}{{'<|im_start|>assistant\n' }}{% endif %}{% endfor %}"
@@ -112,10 +113,10 @@ def create_and_prepare_model(args, data_args, training_args):
         )
 
         if compute_dtype == torch.float16 and args.use_4bit_quantization:
-            major, _ = torch.cuda.get_device_capability()
-            if major >= 8:
+            device_type = infer_device()
+            if device_type != "cpu" and getattr(torch, device_type).is_bf16_supported():
                 print("=" * 80)
-                print("Your GPU supports bfloat16, you can accelerate training with the argument --bf16")
+                print("Your accelerator supports bfloat16, you can accelerate training with the argument --bf16")
                 print("=" * 80)
     elif args.use_8bit_quantization:
         bnb_config = BitsAndBytesConfig(load_in_8bit=args.use_8bit_quantization)
@@ -185,18 +186,20 @@ def create_and_prepare_model(args, data_args, training_args):
         )
         tokenizer.chat_template = chat_template
 
-        # make embedding resizing configurable?
-        # Transformers 4.46.0+ defaults uses mean_resizing by default, which fails with QLoRA + FSDP because the
-        # embedding could be on meta device, therefore, we set mean_resizing=False in that case (i.e. the status quo
-        # ante). See https://github.com/huggingface/accelerate/issues/1620.
-        uses_transformers_4_46 = packaging.version.parse(transformers.__version__) >= packaging.version.parse("4.46.0")
-        uses_fsdp = os.environ.get("ACCELERATE_USE_FSDP", "false").lower() == "true"
-        # Check if the model is quantized
-        is_quantized = (bnb_config is not None) or (getattr(model, "hf_quantizer", None) is not None)
-        if is_quantized and uses_fsdp and uses_transformers_4_46:
-            model.resize_token_embeddings(len(tokenizer), pad_to_multiple_of=8, mean_resizing=False)
-        else:
-            model.resize_token_embeddings(len(tokenizer), pad_to_multiple_of=8)
+        if len(tokenizer) > model.get_input_embeddings().num_embeddings:
+            # Transformers 4.46.0+ defaults uses mean_resizing by default, which fails with QLoRA + FSDP because the
+            # embedding could be on meta device, therefore, we set mean_resizing=False in that case (i.e. the status quo
+            # ante). See https://github.com/huggingface/accelerate/issues/1620.
+            uses_transformers_4_46 = packaging.version.parse(transformers.__version__) >= packaging.version.parse(
+                "4.46.0"
+            )
+            uses_fsdp = os.environ.get("ACCELERATE_USE_FSDP", "false").lower() == "true"
+            # Check if the model is quantized
+            is_quantized = (bnb_config is not None) or (getattr(model, "hf_quantizer", None) is not None)
+            if is_quantized and uses_fsdp and uses_transformers_4_46:
+                model.resize_token_embeddings(len(tokenizer), pad_to_multiple_of=8, mean_resizing=False)
+            else:
+                model.resize_token_embeddings(len(tokenizer), pad_to_multiple_of=8)
     else:
         tokenizer = AutoTokenizer.from_pretrained(args.model_name_or_path, trust_remote_code=True)
         tokenizer.pad_token = tokenizer.eos_token

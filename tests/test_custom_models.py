@@ -20,8 +20,9 @@ import shutil
 import tempfile
 import time
 from contextlib import contextmanager
+from dataclasses import fields
 from functools import partial
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import packaging.version
 import pytest
@@ -46,6 +47,7 @@ from transformers.pytorch_utils import Conv1D
 from peft import (
     AdaLoraConfig,
     AdamssConfig,
+    BayesianLoraConfig,
     BeftConfig,
     BOFTConfig,
     C3AConfig,
@@ -96,6 +98,7 @@ from peft import (
 from peft.tuners import lora
 from peft.tuners.lora.config import BdLoraConfig
 from peft.tuners.lora.monteclora import MontecloraSampler
+from peft.tuners.oft.layer import MultiplicativeDropoutLayer
 from peft.tuners.tuners_utils import BaseTunerLayer
 from peft.utils import AuxiliaryTrainingWrapper, infer_device
 
@@ -296,6 +299,27 @@ TEST_CASES = [
         {
             "target_modules": ["lin0"],
             "monteclora_config": MontecloraConfig(num_samples=2),
+        },
+    ),
+    #################
+    # Bayesian-LoRA #
+    #################
+    (
+        "Vanilla MLP 1 LoRA with Bayesian-LoRA",
+        "MLP",
+        LoraConfig,
+        {"target_modules": ["lin0"], "bayesian_lora_config": BayesianLoraConfig()},
+    ),
+    (
+        "Vanilla MLP 2 LoRA with Bayesian-LoRA",
+        "MLP",
+        LoraConfig,
+        {
+            "target_modules": ["lin0", "lin1"],
+            "lora_dropout": 0.1,
+            "bayesian_lora_config": BayesianLoraConfig(
+                use_flow=False, inducing_rows=3, inducing_cols=4, max_lambda=None
+            ),
         },
     ),
     #######
@@ -1295,6 +1319,13 @@ TEST_CASES = [
         PsoftConfig,
         {"target_modules": ["lin0"], "r": 4, "psoft_alpha": 4, "ab_svd_init": "pissa_init"},
     ),
+    (
+        # fan_in_fan_out=True is not correct for nn.Linear and should be set to False when the layer is created
+        "Vanilla MLP PSOFT fan_in_fan_out",
+        "MLP",
+        PsoftConfig,
+        {"target_modules": ["lin0"], "r": 2, "psoft_alpha": 2, "fan_in_fan_out": True},
+    ),
     ########
     # Lily  #
     ########
@@ -2230,10 +2261,11 @@ class ModelConv1DGroups(nn.Module):
 
 
 class ModelConv2D(nn.Module):
-    def __init__(self, bias=True):
+    def __init__(self, bias=True, kernel_size=3, **conv_kwargs):
         super().__init__()
-        self.conv2d = nn.Conv2d(5, 10, 3, bias=bias)
+        self.conv2d = nn.Conv2d(5, 10, kernel_size, bias=bias, **conv_kwargs)
         self.relu = nn.ReLU()
+        self.pool = nn.AdaptiveAvgPool2d(1)
         self.flat = nn.Flatten()
         self.lin0 = nn.Linear(10, 2)
         self.sm = nn.LogSoftmax(dim=-1)
@@ -2241,9 +2273,12 @@ class ModelConv2D(nn.Module):
 
     def forward(self, X):
         X = X.to(self.dtype)
-        X = X.reshape(-1, 5, 3, 3)
+        # Preserve existing flattened 2D inputs while allowing direct 4D inputs for padding tests.
+        if X.ndim == 2:
+            X = X.reshape(-1, 5, 3, 3)
         X = self.conv2d(X)
         X = self.relu(X)
+        X = self.pool(X)
         X = self.flat(X)
         X = self.lin0(X)
         X = self.sm(X)
@@ -2720,12 +2755,88 @@ class TestPeftCustomModel(PeftCommonTester):
         config_kwargs = set_init_weights_false(config_cls, config_kwargs)
         self._test_merge_layers_multi(model_id, config_cls, config_kwargs)
 
+    @pytest.mark.parametrize(
+        "test_name, model_id, config_cls, config_kwargs", [case for case in TEST_CASES if case[1] == "Conv2d"]
+    )
+    @pytest.mark.parametrize(
+        "conv_kwargs",
+        [
+            pytest.param({"padding": "same"}, id="same-odd"),
+            pytest.param({"padding": "same", "kernel_size": 2, "padding_mode": "reflect"}, id="same-even-reflect"),
+            pytest.param(
+                {"padding": "same", "kernel_size": (2, 4), "dilation": (1, 2)},
+                id="same-rectangular-dilated",
+            ),
+            pytest.param({"padding": "valid", "stride": (2, 1)}, id="valid-strided"),
+            pytest.param({"padding": (2, 1), "stride": (1, 2), "dilation": (2, 1)}, id="numeric-strided"),
+            pytest.param({"padding": "valid", "kernel_size": 1, "stride": 2}, id="valid-pointwise"),
+        ],
+    )
+    @pytest.mark.parametrize("init_weights", [True, False])
+    @torch.no_grad()
+    def test_conv2d_padding(self, test_name, model_id, config_cls, config_kwargs, conv_kwargs, init_weights, request):
+        # Exercise different Conv2d padding configurations, including "same" and "valid" strings, previously broken
+        # for HRA (#4151). Check raw convolution outputs so pooling or the classifier cannot hide incorrect shapes
+        # or boundary values.
+        torch.manual_seed(0)
+        base = ModelConv2D(**conv_kwargs).to(self.torch_device).eval()
+        inputs = torch.randn(2, 5, 7, 8, device=self.torch_device)
+        expected = base(inputs)
+        expected_conv = base.conv2d(inputs)
+        config_kwargs = config_kwargs.copy()
+        config_kwargs.pop("init_lora_weights", None)
+        if not init_weights:
+            config_kwargs = set_init_weights_false(config_cls, config_kwargs)
+
+        if config_cls is BOFTConfig and config_kwargs.get("boft_block_size"):
+            # Match each flattened filter's size so varying kernels retain valid block divisibility.
+            config_kwargs["boft_block_size"] = base.conv2d.weight[0].numel()
+        if config_cls is OFTConfig:
+            # One block fits every filter size and avoids trivial 1x1 blocks for pointwise kernels.
+            config_kwargs["r"] = 1
+            # Use exact Cayley so approximation error cannot affect the padding assertions.
+            config_kwargs["use_cayley_neumann"] = False
+
+        model = get_peft_model(base, config_cls(**config_kwargs)).eval()
+        output = model(inputs)
+        conv_output = model.get_base_model().conv2d(inputs)
+        assert conv_output.shape == expected_conv.shape
+        if init_weights:
+            torch.testing.assert_close(output, expected, atol=1e-5, rtol=1e-4)
+            torch.testing.assert_close(conv_output, expected_conv, atol=1e-5, rtol=1e-4)
+        else:
+            assert not torch.equal(conv_output, expected_conv)
+
+    @pytest.mark.parametrize("test_name, model_id, config_cls, config_kwargs", TEST_CASES)
+    def test_merge_layers_after_adding_adapter(self, test_name, model_id, config_cls, config_kwargs):
+        _skip_tests_with_multiple_adapters_with_target_parameters(config_cls, config_kwargs)
+
+        config_kwargs = set_init_weights_false(config_cls, config_kwargs)
+        self._test_merge_layers_after_adding_adapter(model_id, config_cls, config_kwargs)
+
     @pytest.mark.parametrize("test_name, model_id, config_cls, config_kwargs", TEST_CASES)
     def test_merge_layers_fp16(self, test_name, model_id, config_cls, config_kwargs):
         _skip_if_merging_not_supported(model_id, config_cls, config_kwargs)
 
         config_kwargs = set_init_weights_false(config_cls, config_kwargs)
         self._test_merge_layers_fp16(model_id, config_cls, config_kwargs)
+
+    @pytest.mark.parametrize("test_name, model_id, config_cls, config_kwargs", TEST_CASES)
+    @pytest.mark.parametrize(
+        "conversion_kwargs",
+        [{"dtype": torch.float64}, {"device": "meta"}],
+        ids=["dtype", "device"],
+    )
+    def test_merge_layers_dtype_device_conversion(
+        self, test_name, model_id, config_cls, config_kwargs, conversion_kwargs
+    ):
+        config_kwargs = set_init_weights_false(config_cls, config_kwargs)
+        self._test_merge_layers_dtype_device_conversion(model_id, config_cls, config_kwargs, conversion_kwargs)
+
+    @pytest.mark.parametrize("test_name, model_id, config_cls, config_kwargs", TEST_CASES)
+    def test_merge_layers_load_state_dict(self, test_name, model_id, config_cls, config_kwargs):
+        config_kwargs = set_init_weights_false(config_cls, config_kwargs)
+        self._test_merge_layers_load_state_dict(model_id, config_cls, config_kwargs)
 
     @pytest.mark.parametrize("test_name, model_id, config_cls, config_kwargs", TEST_CASES)
     def test_merge_layers_is_idempotent(self, test_name, model_id, config_cls, config_kwargs):
@@ -2782,6 +2893,70 @@ class TestPeftCustomModel(PeftCommonTester):
                 )
 
     @pytest.mark.parametrize("test_name, model_id, config_cls, config_kwargs", TEST_CASES)
+    def test_dropout_is_applied_in_train_mode(self, test_name, model_id, config_cls, config_kwargs):
+        # Test for https://github.com/huggingface/peft/issues/3830: the dropout arguments of a PEFT config must
+        # change the output in train mode and must have no effect in eval mode. The dropout arguments are not named
+        # uniformly (`lora_dropout`, `rank_dropout`, `module_dropout`, ...), so all fields of the config class ending in
+        # "dropout" are set to 0.5, also in test cases that don't set them. At 0.5, the block-wise multiplicative dropout
+        # of OFT and BOFT replaces at least one block of every layer that has more than one block.
+        dropout_kwargs = [field.name for field in fields(config_cls) if field.name.endswith("dropout")]
+        if not dropout_kwargs:
+            pytest.skip(f"{config_cls.__name__} has no dropout argument.")
+        # test cases in which the dropout cannot change the output
+        if config_kwargs.get("target_parameters"):
+            pytest.skip("Dropout is not supported with target_parameters.")
+        if config_kwargs.get("target_modules") == ["emb"]:
+            pytest.skip("Dropout is not applied to nn.Embedding layers.")
+        if config_kwargs.get("target_modules") == ["mha"]:
+            # TODO: LoRA ignores lora_dropout for nn.MultiheadAttention, which is a bug, see
+            # https://github.com/huggingface/peft/issues/4293
+            pytest.skip("Dropout is not applied to nn.MultiheadAttention layers.")
+        if config_kwargs.get("block_share") or (test_name in ("Conv2d 1 BOFT", "Conv2d 2 BOFT")):
+            pytest.skip("OFT and BOFT don't drop the only block of a layer.")
+        if config_kwargs.get("para"):
+            pytest.skip("DeFT applies the dropout to the injection term, which PaRa doesn't have.")
+        if config_kwargs.get("init_weights") == "bat":
+            pytest.skip("MiSS with init_weights='bat' is an identity transform at initialization.")
+        if (config_cls is SupertuningConfig) and (config_kwargs.get("r") is None):
+            pytest.skip("Supertuning ignores lora_dropout when r is None.")
+        config_kwargs = set_init_weights_false(config_cls, config_kwargs)
+        config_kwargs = {**config_kwargs, **dict.fromkeys(dropout_kwargs, 0.5)}
+
+        with hub_online_once(model_id, is_custom_model=True):
+            base = self.transformers_class.from_pretrained(model_id)
+            # disable the dropout of the base model (e.g. MLP.drop), so that only the PEFT dropout can be the source of
+            # randomness
+            for module in base.modules():
+                if isinstance(module, nn.Dropout):
+                    module.p = 0.0
+            config = config_cls(base_model_name_or_path=model_id, **config_kwargs)
+            model = get_peft_model(base, config).to(self.torch_device)
+            inputs = self.prepare_inputs_for_testing()
+
+            model.eval()
+            with torch.no_grad():
+                output_eval = model(**inputs)
+                assert torch.allclose(output_eval, model(**inputs))
+
+            # Compare with the eval output rather than between the train outputs: some dropouts have only two outcomes
+            # (e.g. module_dropout on a layer with a single output channel), so a few train outputs can all be equal
+            model.train()
+            torch.manual_seed(0)
+            with torch.no_grad():
+                outputs = [model(**inputs) for _ in range(5)]
+            assert any(not torch.allclose(output_eval, output) for output in outputs), (
+                f"{', '.join(dropout_kwargs)} had no effect in train mode for {test_name}"
+            )
+
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+    def test_oft_module_dropout_keeps_adapter_dtype(self, dtype):
+        # The module_dropout of OFT replaces blocks of the rotation with identity blocks, which must have the dtype of
+        # the rotation, otherwise the forward pass fails in train mode with adapter weights in float16 or bfloat16.
+        dropout = MultiplicativeDropoutLayer(p=0.5).train()
+        rotation_blocks = torch.rand(4, 3, 3, dtype=dtype, device=self.torch_device)
+        assert dropout(rotation_blocks).dtype == dtype
+
+    @pytest.mark.parametrize("test_name, model_id, config_cls, config_kwargs", TEST_CASES)
     def test_safe_merge(self, test_name, model_id, config_cls, config_kwargs):
         _skip_if_merging_not_supported(model_id, config_cls, config_kwargs)
 
@@ -2789,12 +2964,108 @@ class TestPeftCustomModel(PeftCommonTester):
         config_kwargs = set_init_weights_false(config_cls, config_kwargs)
         self._test_safe_merge(model_id, config_cls, config_kwargs)
 
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16], ids=["fp32", "bf16", "fp16"])
+    @pytest.mark.parametrize("test_name, model_id, config_cls, config_kwargs", TEST_CASES)
+    def test_get_additive_delta_corresponds_to_merged_weight(
+        self, test_name, model_id, config_cls, config_kwargs, dtype
+    ):
+        _skip_if_merging_not_supported(model_id, config_cls, config_kwargs)
+        if (config_cls == LoraConfig) and config_kwargs.get("use_bdlora"):
+            # BD-LoRA: get_delta_weight does not unpack the block-diagonal factors, so the delta does not correspond
+            # to the merged weight
+            pytest.skip("BD-LoRA delta weight computation does not handle block-diagonal factors")
+
+        config_kwargs = set_init_weights_false(config_cls, config_kwargs)
+        self._test_get_additive_delta_corresponds_to_merged_weight(model_id, config_cls, config_kwargs, dtype=dtype)
+
+    @pytest.mark.parametrize("config_cls", ALL_PEFT_CONFIG_CLASSES)
+    def test_get_additive_delta_uses_adapter_dtype(self, config_cls):
+        # The additive delta should have the dtype of the adapter weights, not the dtype of the base weight. E.g. if
+        # the base model is in bf16 but the adapter is in fp32 (the default when autocasting the adapter dtype is
+        # enabled), the additive delta should be fp32. This is relevant e.g. for quantized base weights, whose dtype
+        # is not a floating point type.
+        # Use a representative test case for this config class.
+        _, model_id, _, config_kwargs = next(row for row in TEST_CASES if row[2] is config_cls)
+        _skip_if_merging_not_supported(model_id, config_cls, config_kwargs)
+        with hub_online_once(model_id):
+            model = self.transformers_class.from_pretrained(model_id, dtype=torch.bfloat16)
+            config = config_cls(base_model_name_or_path=model_id, **config_kwargs)
+            model = get_peft_model(model, config)  # default autocast_adapter_dtype=True -> adapter in fp32
+        if not model.supports_lora_conversion():
+            pytest.skip(f"{config_cls.__name__} does not support LoRA conversion")
+        for name, module in model.named_modules():
+            if isinstance(module, BaseTunerLayer):
+                delta = module.get_additive_delta()
+                assert delta.dtype == torch.float32, f"{name}: expected fp32 additive delta, got {delta.dtype}"
+
     @pytest.mark.parametrize("test_name, model_id, config_cls, config_kwargs", TEST_CASES)
     def test_safe_merge_broken_adapter_leaves_base_layer_unchanged(
         self, test_name, model_id, config_cls, config_kwargs
     ):
         _skip_if_merging_not_supported(model_id, config_cls, config_kwargs)
         self._test_safe_merge_broken_adapter_leaves_base_layer_unchanged(model_id, config_cls, config_kwargs)
+
+    @pytest.mark.parametrize("test_name, model_id, config_cls, config_kwargs", TEST_CASES)
+    def test_merge_into_parametrized_base_layer_raises(self, test_name, model_id, config_cls, config_kwargs):
+        _skip_if_merging_not_supported(model_id, config_cls, config_kwargs)
+        if model_id == "MHA" and config_kwargs["target_modules"] == ["mha"]:
+            # here, a weight of the MHA layer gets parametrized, which LoRA on MultiheadAttention cannot handle, see
+            # test_merge_lora_mha_with_parametrized_weight_raises
+            pytest.skip("LoRA on MultiheadAttention cannot handle parametrized weights")
+        config_kwargs = set_init_weights_false(config_cls, config_kwargs)
+        self._test_merge_into_parametrized_base_layer_raises(model_id, config_cls, config_kwargs)
+
+    @pytest.mark.xfail(
+        reason="LoRA on MultiheadAttention deletes and re-registers its weights, which fails if they are parametrized",
+        raises=AttributeError,
+        strict=True,
+    )
+    @pytest.mark.parametrize("weight_name", ["in_proj_weight", "out_proj.base_layer.weight"])
+    def test_merge_lora_mha_with_parametrized_weight_raises(self, weight_name):
+        # Merging should raise because the weight is parametrized, but LoRA on MultiheadAttention fails before that.
+        model = get_peft_model(ModelMha(), LoraConfig(target_modules=["mha"], init_lora_weights=False))
+        mha = model.base_model.model.mha.get_base_layer()
+        module_name, _, tensor_name = weight_name.rpartition(".")
+        torch.nn.utils.parametrizations.weight_norm(mha.get_submodule(module_name), name=tensor_name)
+
+        with pytest.raises(ValueError, match="parametrized"):
+            model.merge_adapter()
+
+    @pytest.mark.parametrize("test_name, model_id, config_cls, config_kwargs", TEST_CASES)
+    def test_merge_with_other_parametrized_tensor_works(self, test_name, model_id, config_cls, config_kwargs):
+        _skip_if_merging_not_supported(model_id, config_cls, config_kwargs)
+        config_kwargs = set_init_weights_false(config_cls, config_kwargs)
+        self._test_merge_with_other_parametrized_tensor_works(model_id, config_cls, config_kwargs)
+
+    @pytest.mark.parametrize("test_name, model_id, config_cls, config_kwargs", TEST_CASES)
+    def test_get_merge_targets_returns_merged_tensors(self, test_name, model_id, config_cls, config_kwargs):
+        _skip_if_merging_not_supported(model_id, config_cls, config_kwargs)
+        config_kwargs = set_init_weights_false(config_cls, config_kwargs)
+        self._test_get_merge_targets_returns_merged_tensors(model_id, config_cls, config_kwargs)
+
+    @pytest.mark.parametrize("config_kwargs", [{"config_C": "none", "config_D_E": "none"}, {"config_A_B": "none"}])
+    def test_glora_get_merge_targets_follow_paths(self, config_kwargs):
+        # GLoRA only changes the weight or the bias if the corresponding paths are used
+        config_kwargs = {"target_modules": ["lin0"], **config_kwargs}
+        self._test_get_merge_targets_returns_merged_tensors("MLP", GloraConfig, config_kwargs)
+
+    @pytest.mark.parametrize(
+        "config_cls, config_kwargs, expected",
+        [
+            (LoraConfig, {"lora_bias": True}, ["weight"]),
+            (IA3Config, {"feedforward_modules": []}, ["weight"]),
+            (RoadConfig, {"group_size": 2}, ["weight"]),
+            (AdamssConfig, {"r": 8}, ["weight"]),
+            (GloraConfig, {}, ["weight"]),
+            (BeftConfig, {}, []),
+        ],
+        ids=["LoRA", "IA3", "RoAd", "AdaMSS", "GLoRA", "BEFT"],
+    )
+    def test_get_merge_targets_without_bias(self, config_cls, config_kwargs, expected):
+        # get_merge_targets must not return the bias if the base layer has none
+        model = get_peft_model(MLP(bias=False), config_cls(target_modules=["lin0"], **config_kwargs))
+        layer = model.base_model.model.lin0
+        assert layer.get_merge_targets(layer.active_adapters) == expected
 
     @pytest.mark.parametrize("test_name, model_id, config_cls, config_kwargs", TEST_CASES)
     def test_safe_merge_non_finite_bias_leaves_base_layer_unchanged(
@@ -3209,7 +3480,6 @@ class TestPeftCustomModel(PeftCommonTester):
     @pytest.mark.parametrize("test_name, model_id, config_cls, config_kwargs", TEST_CASES)
     @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
     @pytest.mark.parametrize("autocast_adapter_dtype", [True, False])
-    @pytest.mark.parametrize("low_cpu_mem_usage", [False, True])
     def test_adapter_dtype_autocast(
         self,
         test_name,
@@ -3218,7 +3488,6 @@ class TestPeftCustomModel(PeftCommonTester):
         config_kwargs,
         dtype,
         autocast_adapter_dtype,
-        low_cpu_mem_usage,
         tmp_path,
     ):
         """checks that the dtype of the PEFT adapter corresponds to the expected dtype.
@@ -3262,19 +3531,23 @@ class TestPeftCustomModel(PeftCommonTester):
         model.save_pretrained(tmp_path, save_embedding_layers=False)
         del model
 
-        model = self.transformers_class.from_pretrained(model_id, dtype=dtype).to(self.torch_device)
-        model = PeftModel.from_pretrained(
-            model, tmp_path, autocast_adapter_dtype=autocast_adapter_dtype, low_cpu_mem_usage=low_cpu_mem_usage
-        )
-        if supports_multi_adapter:
-            model.load_adapter(
-                tmp_path / "other",
-                adapter_name="other",
-                autocast_adapter_dtype=autocast_adapter_dtype,
-                low_cpu_mem_usage=low_cpu_mem_usage,
+        # note: don't parametrize over low_cpu_mem_usage because the common part above is relatively slow, so running it
+        # twice would impact CI runtime
+        for low_cpu_mem_usage in (False, True):
+            model = self.transformers_class.from_pretrained(model_id, dtype=dtype).to(self.torch_device)
+            model = PeftModel.from_pretrained(
+                model, tmp_path, autocast_adapter_dtype=autocast_adapter_dtype, low_cpu_mem_usage=low_cpu_mem_usage
             )
-        peft_params = [p for n, p in model.named_parameters() if model.prefix in n]
-        assert all(p.dtype == expected_dtype for p in peft_params)
+            if supports_multi_adapter:
+                model.load_adapter(
+                    tmp_path / "other",
+                    adapter_name="other",
+                    autocast_adapter_dtype=autocast_adapter_dtype,
+                    low_cpu_mem_usage=low_cpu_mem_usage,
+                )
+            peft_params = [p for n, p in model.named_parameters() if model.prefix in n]
+            assert all(p.dtype == expected_dtype for p in peft_params), f"{low_cpu_mem_usage=}"
+            del model
 
     @pytest.mark.parametrize("test_name, model_id, config_cls, config_kwargs", TEST_CASES)
     def test_only_params_are_updated(self, test_name, model_id, config_cls, config_kwargs):
@@ -3300,6 +3573,7 @@ class TestPeftCustomModel(PeftCommonTester):
         model_before = copy.deepcopy(model)
 
         is_monteclora = config_kwargs.get("monteclora_config", None) is not None
+        is_bayesian_lora = config_kwargs.get("bayesian_lora_config", None) is not None
 
         model.train()
         lr = 0.5
@@ -3320,7 +3594,12 @@ class TestPeftCustomModel(PeftCommonTester):
             lr = 50.0
         elif is_monteclora:
             lr = 1e-3
-        optimizer = torch.optim.SGD(model.parameters(), lr=lr)
+        if is_bayesian_lora:
+            # The gradients of the Bayesian-LoRA parameters differ by orders of magnitude (some are scaled by a small
+            # prior standard deviation), so no single SGD learning rate moves all of them without diverging.
+            optimizer = torch.optim.Adam(model.parameters(), lr=1e-2)
+        else:
+            optimizer = torch.optim.SGD(model.parameters(), lr=lr)
 
         # train at least 3 steps for all parameters to be updated (probably this is required because of symmetry
         # breaking of some LoRA layers that are initialized with constants)
@@ -3331,6 +3610,9 @@ class TestPeftCustomModel(PeftCommonTester):
             loss = y_pred.sum()
             if is_monteclora:
                 loss = loss + model._get_monteclora_loss()
+            if is_bayesian_lora:
+                # some variational parameters, e.g. lambda, are mainly driven by the KL term of the objective
+                loss = loss + model._get_bayesian_lora_loss()
             loss.backward()
             optimizer.step()
 
@@ -3427,6 +3709,8 @@ class TestPeftCustomModel(PeftCommonTester):
             lr = 1e-6
         elif is_monteclora:
             lr = 1e-3
+        elif config_kwargs.get("bayesian_lora_config", None) is not None:
+            lr = 0.01  # otherwise we get nan
         optimizer = torch.optim.SGD(model.parameters(), lr=lr)
 
         # train at least 3 steps for all parameters to be updated (probably this is required because of symmetry
@@ -4621,24 +4905,38 @@ class TestPeftCustomModel(PeftCommonTester):
         model.set_adapter("other")
         model(**inputs)
 
-    def test_multiple_adapters_mixed_modules_to_save_merging_adapters(self):
+    @pytest.mark.parametrize("config_cls", [IA3Config, LoraConfig])
+    @pytest.mark.parametrize("source_first", [True, False])
+    def test_multiple_adapters_mixed_modules_to_save_merging_adapters(self, config_cls, source_first):
         # See issue 1574
         # This test is similar to test_multiple_adapters_mixed_modules_to_save, but it also checks that merging adapter
         # weights works when one adapter has a modules_to_save and the other hasn't
-        config0 = LoraConfig(target_modules=["lin0"], modules_to_save=["lin1"])
-        config1 = LoraConfig(target_modules=["lin0"])
+        if config_cls == IA3Config:
+            # IA³ scales the input of feedforward modules and the output of the others; which of the two is used
+            # doesn't matter for modules_to_save, so only the feedforward case is tested
+            config_cls = partial(config_cls, feedforward_modules=["lin0"])
+        config0 = config_cls(target_modules=["lin0"], modules_to_save=["lin1"])
+        config1 = config_cls(target_modules=["lin0"])
         model = MLP()
         model = get_peft_model(model, config0).to(self.torch_device)
         model.add_adapter("other", config1)
+        lin1 = model.base_model.model.lin1
+        # simulate training of the modules_to_save copy
+        with torch.no_grad():
+            lin1.modules_to_save["default"].weight.add_(1.0)
 
         # check that this does not raise
-        model.add_weighted_adapter(["default", "other"], weights=[1.0, 1.0], adapter_name="merged")
+        adapters = ["default", "other"] if source_first else ["other", "default"]
+        model.add_weighted_adapter(adapters, weights=[1.0, 1.0], adapter_name="merged")
 
         # since one of the adapters that was merged has a modules_to_save, that one should be used for the merged
         # adapter
-        assert "default" in model.base_model.model.lin1.modules_to_save
-        assert "other" not in model.base_model.model.lin1.modules_to_save
-        assert "merged" in model.base_model.model.lin1.modules_to_save
+        assert "default" in lin1.modules_to_save
+        assert "other" not in lin1.modules_to_save
+        assert "merged" in lin1.modules_to_save
+        assert torch.equal(lin1.modules_to_save["merged"].weight, lin1.modules_to_save["default"].weight)
+        assert lin1.modules_to_save["merged"].weight is not lin1.modules_to_save["default"].weight
+        assert model.peft_config["merged"].modules_to_save == ["lin1"]
 
         # check that using the merged adapter does not raise
         model.set_adapter("merged")
@@ -4660,6 +4958,41 @@ class TestPeftCustomModel(PeftCommonTester):
             "Cannot add weighted adapters if they target the same module with modules_to_save, but found 1 such "
             "instance(s)."
         )
+        with pytest.raises(ValueError, match=msg):
+            model.add_weighted_adapter(["default", "other"], weights=[1.0, 1.0], adapter_name="merged")
+
+    @pytest.mark.parametrize("source_first", [True, False])
+    def test_add_weighted_adapter_copies_trainable_token_indices(self, source_first):
+        model = ModelEmbConv1D()
+        config0 = LoraConfig(target_modules=["lin0"], trainable_token_indices={"emb": [0, 1]})
+        config1 = LoraConfig(target_modules=["lin0"])
+        model = get_peft_model(model, config0, adapter_name="source")
+        model.add_adapter("other", config1)
+
+        trainable_tokens = model.base_model.model.emb.token_adapter
+        with torch.no_grad():
+            trainable_tokens.trainable_tokens_delta["source"].add_(1.0)
+
+        adapters = ["source", "other"] if source_first else ["other", "source"]
+        model.add_weighted_adapter(adapters, weights=[1.0, 1.0], adapter_name="merged", combination_type="cat")
+
+        assert model.peft_config["merged"].trainable_token_indices == {"emb": [0, 1]}
+        assert trainable_tokens.token_indices["merged"] == trainable_tokens.token_indices["source"]
+        assert torch.equal(
+            trainable_tokens.trainable_tokens_delta["merged"], trainable_tokens.trainable_tokens_delta["source"]
+        )
+        assert (
+            trainable_tokens.trainable_tokens_delta["merged"] is not trainable_tokens.trainable_tokens_delta["source"]
+        )
+
+    def test_add_weighted_adapter_with_multiple_trainable_token_indices_raises(self):
+        model = ModelEmbConv1D()
+        config0 = LoraConfig(target_modules=["lin0"], trainable_token_indices={"emb": [0]})
+        config1 = LoraConfig(target_modules=["lin0"], trainable_token_indices={"emb": [1]})
+        model = get_peft_model(model, config0, adapter_name="default")
+        model.add_adapter("other", config1)
+
+        msg = "Cannot add weighted adapters when more than one source adapter has trainable_token_indices"
         with pytest.raises(ValueError, match=msg):
             model.add_weighted_adapter(["default", "other"], weights=[1.0, 1.0], adapter_name="merged")
 
@@ -4850,7 +5183,8 @@ class TestPeftCustomModel(PeftCommonTester):
             nn.Conv3d(10, 10, 3),
         ],
     )
-    def test_add_weighted_adapter_svd_conv_layers(self, conv_layer):
+    @pytest.mark.parametrize("svd_lowrank", [False, True])
+    def test_add_weighted_adapter_svd_conv_layers(self, conv_layer, svd_lowrank):
         # SVD based combination types used to flatten the delta weight only for Conv2d, so Conv1d and Conv3d failed
         torch.manual_seed(0)
 
@@ -4873,6 +5207,7 @@ class TestPeftCustomModel(PeftCommonTester):
             adapter_name="merged",
             combination_type="svd",
             svd_rank=8,
+            svd_lowrank=svd_lowrank,
         )
 
         module = model.base_model.model.conv
@@ -4880,6 +5215,76 @@ class TestPeftCustomModel(PeftCommonTester):
         dw_merged = module.get_delta_weight("merged")
         assert dw_merged.shape == module.base_layer.weight.shape
         assert torch.allclose(dw_merged, expected, atol=1e-5, rtol=1e-5)
+
+    @pytest.mark.parametrize(
+        "combination_type", ["svd", "ties_svd", "dare_linear_svd", "dare_ties_svd", "magnitude_prune_svd"]
+    )
+    @pytest.mark.parametrize("weights", [[1.0, 1.0], [0.5, -0.3]])
+    @pytest.mark.parametrize(
+        "layer_cls, layer_args",
+        [(nn.Linear, (20, 10)), (nn.Embedding, (100, 10)), (Conv1D, (10, 20))],
+    )
+    def test_add_weighted_adapter_svd_lowrank_matches_svd(self, combination_type, weights, layer_cls, layer_args):
+        # The default q spans the smaller layer dimension here, so the low-rank merge should match dense SVD.
+        torch.manual_seed(0)
+        config = LoraConfig(target_modules=["0"], r=8, init_lora_weights=False)
+        model = get_peft_model(nn.Sequential(layer_cls(*layer_args)), config, adapter_name="adapter1")
+        model.add_adapter("adapter2", LoraConfig(target_modules=["0"], r=4, init_lora_weights=False))
+        for adapter_name, svd_lowrank in [("dense", False), ("lowrank", True)]:
+            # same seed, so that the DARE masks match and the randomized low-rank decomposition is reproducible
+            torch.manual_seed(1)
+            model.add_weighted_adapter(
+                adapters=["adapter1", "adapter2"],
+                weights=weights,
+                adapter_name=adapter_name,
+                combination_type=combination_type,
+                density=0.5,
+                svd_lowrank=svd_lowrank,
+            )
+
+        module = model.base_model.model[0]
+        dw_dense = module.get_delta_weight("dense")
+        dw_lowrank = module.get_delta_weight("lowrank")
+        assert torch.allclose(dw_lowrank, dw_dense, atol=1e-4, rtol=1e-4)
+
+    def test_add_weighted_adapter_svd_lowrank_q_and_niter(self):
+        # Check the default and explicit q and niter arguments passed to torch.svd_lowrank.
+        torch.manual_seed(0)
+        config = LoraConfig(target_modules=["lin0"], r=4, init_lora_weights=False)
+        model = get_peft_model(MLP(), config, adapter_name="adapter1")
+        model.add_adapter("adapter2", LoraConfig(target_modules=["lin0"], r=4, init_lora_weights=False))
+
+        with patch("torch.svd_lowrank", wraps=torch.svd_lowrank) as mock_svd_lowrank:
+            # The default q sums the input ranks even when the requested output rank is smaller.
+            model.add_weighted_adapter(["adapter1", "adapter2"], [1.0, 1.0], "default_q", svd_rank=3, svd_lowrank=True)
+            assert mock_svd_lowrank.call_args.kwargs == {"q": 8, "niter": 2}
+
+            # A larger output rank raises the default q.
+            model.add_weighted_adapter(
+                ["adapter1", "adapter2"], [1.0, 1.0], "large_rank", svd_rank=9, svd_lowrank=True
+            )
+            assert mock_svd_lowrank.call_args.kwargs == {"q": 9, "niter": 2}
+            model.delete_adapter("large_rank")
+            # The sum of ranks (4 + 10) exceeds the smaller dimension of lin0 (10 x 20), so q is capped at 10.
+            model.add_adapter("adapter3", LoraConfig(target_modules=["lin0"], r=10, init_lora_weights=False))
+            model.add_weighted_adapter(["adapter1", "adapter3"], [1.0, 1.0], "capped_q", svd_lowrank=True)
+            assert mock_svd_lowrank.call_args.kwargs == {"q": 10, "niter": 2}
+
+            model.add_weighted_adapter(
+                ["adapter1", "adapter2"],
+                [1.0, 1.0],
+                "custom_q",
+                svd_lowrank=True,
+                svd_lowrank_q=5,
+                svd_lowrank_niter=4,
+            )
+            assert mock_svd_lowrank.call_args.kwargs == {"q": 5, "niter": 4}
+
+        msg = re.escape("svd_lowrank_q (3) must be at least the rank of the merged adapter (4).")
+        with pytest.raises(ValueError, match=msg):
+            model.add_weighted_adapter(
+                ["adapter1", "adapter2"], [1.0, 1.0], "small_q", svd_lowrank=True, svd_lowrank_q=3
+            )
 
     def test_multiple_adapters_no_needless_copy_modules_to_save(self):
         # See 2206
@@ -5226,6 +5631,22 @@ class TestPeftCustomModel(PeftCommonTester):
         assert trainable_params1 == trainable_params2 == trainable_params3
         assert all_params1 == all_params2 == all_params3
 
+    @pytest.mark.parametrize("operation", ["named_modules", "state_dict", "_restore_weights"])
+    def test_mha_parameter_identity_is_stable(self, operation):
+        model = get_peft_model(ModelMha(), LoraConfig(target_modules=["mha"]))
+        mha = model.base_model.model.mha
+        base = mha.get_base_layer()
+        in_proj_weight = base.in_proj_weight
+        out_proj_weight = base.out_proj.get_base_layer().weight
+        if operation == "named_modules":
+            list(model.named_modules())
+        elif operation == "state_dict":
+            model.state_dict()
+        else:
+            mha._restore_weights()
+        assert base.in_proj_weight is in_proj_weight
+        assert base.out_proj.get_base_layer().weight is out_proj_weight
+
     @pytest.mark.parametrize("with_forward_call", [False, True])
     def test_mha_gradients_set_correctly(self, with_forward_call):
         # check for this bug: https://github.com/huggingface/peft/issues/761#issuecomment-1893804738
@@ -5256,6 +5677,22 @@ class TestPeftCustomModel(PeftCommonTester):
         model.base_model.model.mha._restore_weights()
         assert model.base_model.model.mha.base_layer.out_proj.base_layer.weight.requires_grad is True
         assert model.base_model.model.mha.base_layer.in_proj_weight.requires_grad is True
+
+    @pytest.mark.parametrize("merged", [False, True])
+    def test_lora_mha_traversal_preserves_parameter_identity(self, merged):
+        model = get_peft_model(ModelMha(), LoraConfig(target_modules=["mha"]))
+        if merged:
+            model.merge_adapter()
+        model.state_dict()
+        mha = model.base_model.model.mha.base_layer
+        in_proj_weight = mha.in_proj_weight
+        out_proj_weight = mha.out_proj.base_layer.weight
+
+        model.state_dict()
+        list(model.named_modules())
+
+        assert mha.in_proj_weight is in_proj_weight
+        assert mha.out_proj.base_layer.weight is out_proj_weight
 
     def test_mha_merge_applies_delta_weight_once(self):
         # check for this bug: https://github.com/huggingface/peft/pull/3774
@@ -5765,6 +6202,19 @@ class TestMultipleActiveAdapters:
 
         assert torch.allclose(disabled_adapter_output, base_output, atol=1e-4)
 
+    def test_merge_with_parametrized_weight_in_layer_of_other_adapter(self):
+        # Only the layers that an adapter is merged into are checked for parametrized tensors, so a parametrized weight
+        # in a layer that only has another adapter must not prevent merging.
+        torch.manual_seed(0)
+        model = get_peft_model(MLP(), LoraConfig(target_modules=["lin0"], init_lora_weights=False), "adapter0")
+        model.add_adapter("adapter1", LoraConfig(target_modules=["lin1"], init_lora_weights=False))
+        torch.nn.utils.parametrizations.weight_norm(model.base_model.model.lin1.get_base_layer())
+
+        model.merge_adapter(adapter_names=["adapter0"])  # must not raise
+        assert model.base_model.model.lin0.merged
+        with pytest.raises(ValueError, match=r"`lin1\.base_layer\.weight`"):
+            model.merge_adapter(adapter_names=["adapter1"])
+
     def test_oft_merge_multiple_active_adapters_matches_forward(self):
         # OFT rotations compose in the opposite order on the weight than on the input, so merging
         # multiple adapters must reverse their order.
@@ -6032,6 +6482,35 @@ class TestMultipleActiveAdapters:
             return peft_model.base_model.model.get_submodule(module_name).get_base_layer().weight.data.clone()
 
         assert torch.equal(merged_weight(safe_merge=True), merged_weight(safe_merge=False))
+
+    @pytest.mark.parametrize(
+        "test_name, tuner_method, config_cls, config_kwargs_1, config_kwargs_2", MULTIPLE_ACTIVE_ADAPTERS_TEST_CASES
+    )
+    def test_delete_active_adapter_keeps_remaining_adapter_active(
+        self, test_name, tuner_method, config_cls, config_kwargs_1, config_kwargs_2
+    ):
+        # See #4174. For disjoint targets, ensure that deleting the active adapter doesn't leave the layer in a broken
+        # state.
+        _skip_tests_with_multiple_adapters_with_target_parameters(config_cls, config_kwargs_2)
+
+        model = self.resolve_model_cls(tuner_method).to(self.torch_device)
+        model = get_peft_model(model, config_cls(**config_kwargs_1), adapter_name="adapter_1")
+        model.add_adapter("adapter_2", config_cls(**config_kwargs_2))
+        model.eval()
+        inputs = self.prepare_inputs_for_testing()
+
+        model.set_adapter("adapter_2")
+        with torch.inference_mode():
+            expected = model(**inputs)
+
+        model.set_adapter("adapter_1")
+        model.delete_adapter("adapter_1")
+
+        assert list(model.peft_config) == ["adapter_2"]
+        assert model.active_adapter == "adapter_2"
+        assert model.active_adapters == ["adapter_2"]
+        with torch.inference_mode():
+            torch.testing.assert_close(model(**inputs), expected)
 
 
 class MLP_2x_same_shape(nn.Module):
@@ -8979,9 +9458,6 @@ class TestPeftFsdpStateDict:
         if (config_cls == DeftConfig) and config_kwargs.get("para"):
             pytest.skip(reason="DEFT with PaRa does not change the base output")
 
-        if fsdp_version == 2 and model_id == "MHA":
-            pytest.skip("FSDP2 cannot map the parameters exposed by LoRA MultiheadAttention")
-
         config_kwargs_init_false = set_init_weights_false(config_cls, config_kwargs)
         config = config_cls(**config_kwargs_init_false)
         torch.manual_seed(0)
@@ -9014,6 +9490,27 @@ class TestPeftFsdpStateDict:
         with torch.no_grad():
             output_after = model(**X)
         assert torch.allclose(output_after, output_before)
+
+    def test_load_adapter_into_fsdp_wrapped_model(self):
+        # Regression test for loading an adapter directly into an FSDP-wrapped model, see #4223.
+        source = get_peft_model(
+            nn.Sequential(nn.Linear(8, 8), nn.Linear(8, 2)),
+            LoraConfig(r=2, target_modules=["0", "1"], init_lora_weights=False),
+        )
+        target = get_peft_model(
+            nn.Sequential(nn.Linear(8, 8), nn.Linear(8, 2)), LoraConfig(r=2, target_modules=["0", "1"])
+        )
+        target = FSDP(target, use_orig_params=True, device_id=self.torch_device)
+
+        state_dict = get_peft_model_state_dict(source)
+        result = set_peft_model_state_dict(target, state_dict)
+
+        assert not result.unexpected_keys
+        source_params = get_peft_model_state_dict(source)
+        target_params = get_peft_model_state_dict(target.module)
+        assert source_params.keys() == target_params.keys()
+        for name in source_params:
+            assert torch.allclose(source_params[name].detach().cpu(), target_params[name].detach().cpu())
 
     @pytest.mark.parametrize("test_name, model_id, config_cls, config_kwargs", TEST_CASES)
     @pytest.mark.parametrize("bias_arg", ["bias_all", "bias_peft_method_only"])
@@ -9170,18 +9667,28 @@ class TestPeftCheckpointWrapperStateDict:
 @pytest.mark.usefixtures("fsdp_process_group")
 class TestFsdp2UnshardedParams:
     """
-    Changes to `requires_grad` must reach the FSDP2 shards while a forward left unsharded parameters, see #3800.
+    Changes to `requires_grad` and merges must reach the FSDP2 shards while a forward left unsharded parameters, see
+    #3800.
     """
 
-    def get_model(self, adapter_names=("default",), reshard_after_forward=False, fsdp_module_names=("lin0",)):
+    def get_model(
+        self,
+        peft_config=None,
+        adapter_names=("default",),
+        reshard_after_forward=False,
+        fsdp_module_names=("lin0",),
+    ):
         # imported here, as FSDP2 is public from torch 2.6 on
         from torch.distributed.fsdp import fully_shard
 
+        if peft_config is None:
+            # init_lora_weights=False gives lora_B a random (non-zero) initialization, so the delta of an adapter is
+            # non-zero and a merge changes the weights.
+            peft_config = LoraConfig(target_modules=["lin0", "lin1"], init_lora_weights=False)
         torch.manual_seed(0)
-        config = LoraConfig(target_modules=["lin0", "lin1"], init_lora_weights=False)
-        model = get_peft_model(MLP(), config, adapter_name=adapter_names[0])
+        model = get_peft_model(MLP(), peft_config, adapter_name=adapter_names[0])
         for adapter_name in adapter_names[1:]:
-            model.add_adapter(adapter_name, config)
+            model.add_adapter(adapter_name, peft_config)
         mesh = init_device_mesh("cpu", (1,))
         # by default, lin0 gets its own FSDP module and lin1 belongs to the root FSDP module, which is the PeftModel
         for name in fsdp_module_names:
@@ -9200,6 +9707,22 @@ class TestFsdp2UnshardedParams:
         assert len(params) == 4
         assert all(isinstance(param, DTensor) for param in params)
         return params
+
+    def test_merge_into_parametrized_weight_raises(self):
+        # The check for parametrized tensors before merging must also work when the weights are sharded DTensors.
+        from torch.distributed.fsdp import fully_shard
+
+        torch.manual_seed(0)
+        base_model = MLP()
+        torch.nn.utils.parametrizations.weight_norm(base_model.lin1)
+        model = get_peft_model(base_model, LoraConfig(target_modules=["lin0", "lin1"], init_lora_weights=False))
+        fully_shard(model, mesh=init_device_mesh("cpu", (1,)))
+        assert isinstance(model.base_model.model.lin0.base_layer.weight, DTensor)
+
+        with pytest.raises(ValueError, match=r"`lin1\.base_layer\.weight`"):
+            model.merge_adapter()
+        # lin0 comes before lin1, but nothing is merged, since the check runs before merging
+        assert not model.base_model.model.lin0.merged
 
     @pytest.mark.parametrize("reshard_after_forward", [False, None])
     def test_disable_adapter_after_backward(self, reshard_after_forward):
@@ -9345,3 +9868,249 @@ class TestFsdp2UnshardedParams:
         for name, base_weight in base_weights.items():
             weight = state_dict[f"base_model.model.{name}.base_layer.weight"].full_tensor()
             assert torch.allclose(weight, base_weight, atol=1e-6)
+
+    def test_merge_after_forward_reaches_shards(self):
+        # A merge after a forward goes into the unsharded parameters, which the next reshard drops without writing
+        # them back, so the merged weights never reach the shards that FSDP2 keeps, see #3800.
+        model = self.get_model()
+        names = ("lin0", "lin1")
+        base_weights = {
+            name: model.base_model.model.get_submodule(name).base_layer.weight.full_tensor().clone() for name in names
+        }
+        deltas = {
+            name: model.base_model.model.get_submodule(name).get_delta_weight("default").full_tensor().clone()
+            for name in names
+        }
+        assert any(delta.abs().sum() > 0 for delta in deltas.values())
+
+        with torch.no_grad():
+            model(self.get_input())
+        model.merge_adapter()
+
+        # the state dict is gathered from the shards, so it only contains the merged weights if the merge reached them
+        state_dict = model.state_dict()
+        for name in names:
+            weight = state_dict[f"base_model.model.{name}.base_layer.weight"].full_tensor()
+            assert torch.allclose(weight, base_weights[name] + deltas[name], atol=1e-6)
+
+    def test_unmerge_after_forward_reaches_shards(self):
+        # The unmerge has to subtract the delta from the shards as well, otherwise the next reshard brings the merged
+        # weights back, see #3800.
+        model = self.get_model()
+        names = ("lin0", "lin1")
+        base_weights = {
+            name: model.base_model.model.get_submodule(name).base_layer.weight.full_tensor().clone() for name in names
+        }
+
+        model.merge_adapter()
+        with torch.no_grad():
+            model(self.get_input())  # the forward leaves the unsharded parameters registered
+        model.unmerge_adapter()
+
+        state_dict = model.state_dict()  # reshards, so this returns the sharded weights
+        for name in names:
+            weight = state_dict[f"base_model.model.{name}.base_layer.weight"].full_tensor()
+            assert torch.allclose(weight, base_weights[name], atol=1e-6)
+
+    @pytest.mark.parametrize("reshard_after_forward", [False, None])
+    @pytest.mark.parametrize(
+        "get_config, safe_merge",
+        [
+            pytest.param(
+                lambda: LoraConfig(target_modules=["lin0", "lin1"], init_lora_weights=False), False, id="lora"
+            ),
+            pytest.param(
+                lambda: LoraConfig(target_modules=["lin0", "lin1"], init_lora_weights=False),
+                True,
+                id="lora-safe-merge",
+            ),
+            pytest.param(
+                lambda: LoraConfig(target_modules=["lin0", "lin1"], init_lora_weights=False, use_dora=True),
+                False,
+                id="dora",
+            ),
+            pytest.param(
+                lambda: LoraConfig(target_modules=["lin0", "lin1"], init_lora_weights=False, use_dora=True),
+                True,
+                id="dora-safe-merge",
+            ),
+            pytest.param(
+                lambda: IA3Config(
+                    target_modules=["lin0", "lin1"], feedforward_modules=["lin1"], init_ia3_weights=False
+                ),
+                False,
+                id="ia3",
+            ),
+            pytest.param(
+                lambda: IA3Config(
+                    target_modules=["lin0", "lin1"], feedforward_modules=["lin1"], init_ia3_weights=False
+                ),
+                True,
+                id="ia3-safe-merge",
+            ),
+        ],
+    )
+    def test_merge_and_unmerge_reach_shards(self, get_config, safe_merge, reshard_after_forward):
+        # Merging under FSDP2 has to change the sharded base weights, not just report `merged=True`, and the unmerge
+        # has to restore the base weights without subtracting a delta that was never added, see #3800 and #3839.
+        X = self.get_input()
+
+        torch.manual_seed(0)
+        plain = get_peft_model(MLP(), get_config()).eval()
+        with torch.no_grad():
+            out_base = plain(X)
+            plain.merge_adapter(safe_merge=safe_merge)
+            out_merged = plain(X)
+            assert torch.allclose(out_merged, out_base, atol=1e-4)
+        plain_state_dict = plain.state_dict()
+
+        model = self.get_model(peft_config=get_config(), reshard_after_forward=reshard_after_forward).eval()
+        base_weights = {
+            name: param.full_tensor().clone()
+            for name, param in model.state_dict().items()
+            if name.endswith(".base_layer.weight")
+        }
+        with torch.no_grad():
+            model(X)  # leaves the unsharded parameters registered
+            model.merge_adapter(safe_merge=safe_merge)
+            out = model(X)
+            assert model.base_model.model.lin0.merged
+            assert model.base_model.model.lin1.merged
+
+        # the state dict is gathered from the shards, so it only contains the merged weights if the merge reached them
+        state_dict = model.state_dict()
+        assert state_dict.keys() == plain_state_dict.keys()
+        for name in base_weights:
+            assert torch.allclose(state_dict[name].full_tensor(), plain_state_dict[name], atol=1e-5), name
+        assert torch.allclose(out, out_merged, atol=1e-4)
+
+        with torch.no_grad():
+            model.unmerge_adapter()
+            assert not model.base_model.model.lin0.merged
+            out = model(X)
+
+        state_dict = model.state_dict()
+        assert state_dict.keys() == plain_state_dict.keys()
+        for name, base_weight in base_weights.items():
+            assert torch.allclose(state_dict[name].full_tensor(), base_weight, atol=1e-5), name
+        assert torch.allclose(out, out_base, atol=1e-4)
+
+    @pytest.mark.parametrize("reshard_after_forward", [False, None])
+    @pytest.mark.parametrize(
+        "get_config",
+        [
+            pytest.param(lambda: LoraConfig(target_modules=["lin0", "lin1"], init_lora_weights=False), id="lora"),
+            pytest.param(
+                lambda: LoraConfig(target_modules=["lin0", "lin1"], init_lora_weights=False, use_dora=True), id="dora"
+            ),
+            pytest.param(
+                lambda: IA3Config(
+                    target_modules=["lin0", "lin1"], feedforward_modules=["lin1"], init_ia3_weights=False
+                ),
+                id="ia3",
+            ),
+        ],
+    )
+    def test_disable_adapter_unmerges_merged_layers(self, get_config, reshard_after_forward):
+        # With the merged weights in the FSDP2 shards, entering `disable_adapter()` unmerges first, so that the
+        # context forwards the true base weights and the unmerge reaches the sharded parameters.
+        X = self.get_input()
+
+        torch.manual_seed(0)
+        plain = get_peft_model(MLP(), get_config()).eval()
+        with torch.no_grad(), plain.disable_adapter():
+            out_base = plain(X)
+        with torch.no_grad():
+            out_adapter = plain(X)
+        assert not torch.allclose(out_adapter, out_base, atol=1e-4)
+
+        model = self.get_model(peft_config=get_config(), reshard_after_forward=reshard_after_forward).eval()
+        base_weights = {
+            name: param.full_tensor().clone()
+            for name, param in model.state_dict().items()
+            if name.endswith(".base_layer.weight")
+        }
+        with torch.no_grad():
+            model(X)  # leaves the unsharded parameters registered
+            model.merge_adapter()
+            with model.disable_adapter():
+                out_disabled = model(X)
+            assert torch.allclose(out_disabled, out_base, atol=1e-4)
+            assert not model.base_model.model.lin0.merged
+            out_enabled = model(X)
+
+        # the unmerge of the merged layers reached the shards, i.e. the base weights are back in the state dict
+        state_dict = model.state_dict()
+        for name, base_weight in base_weights.items():
+            assert torch.allclose(state_dict[name].full_tensor(), base_weight, atol=1e-5), name
+        assert torch.allclose(out_enabled, out_adapter, atol=1e-4)
+
+    @pytest.mark.parametrize(
+        "model_factory, wrap_name, config, X",
+        [
+            pytest.param(
+                ModelEmbConv1D,
+                "emb",
+                LoraConfig(target_modules=["emb", "conv1d", "lin0"], init_lora_weights=False),
+                torch.arange(90).view(9, 10),
+                id="lora-embedding-conv1d",
+            ),
+            pytest.param(
+                ModelConv2D,
+                "conv2d",
+                LoraConfig(target_modules=["conv2d"], init_lora_weights=False),
+                torch.rand(2, 45),
+                id="lora-conv2d",
+            ),
+        ],
+    )
+    def test_merge_reaches_shards_embedding_and_conv(self, model_factory, wrap_name, config, X):
+        # The merge has to reach the FSDP2 sharded parameters also for `Embedding` and convolutional layers, not only
+        # `Linear`. DoRA and (IA)^3 are not parametrized here, as their conv merge is not supported yet, so it raises
+        # instead of silently leaving the weights unchanged as before.
+        # imported here, as FSDP2 is public from torch 2.6 on
+        from torch.distributed.fsdp import fully_shard
+
+        torch.manual_seed(0)
+        plain = get_peft_model(model_factory(), config).eval()
+        with torch.no_grad():
+            plain.merge_adapter()
+            out_merged = plain(X)
+        plain_merged_state_dict = plain.state_dict()
+
+        torch.manual_seed(0)
+        model = get_peft_model(model_factory(), config).eval()
+        mesh = init_device_mesh("cpu", (1,))
+        fully_shard(model.base_model.model.get_submodule(wrap_name), mesh=mesh, reshard_after_forward=False)
+        fully_shard(model, mesh=mesh, reshard_after_forward=False)
+        base_weights = {
+            name: param.full_tensor().clone()
+            for name, param in model.state_dict().items()
+            if name.endswith(".base_layer.weight")
+        }
+        with torch.no_grad():
+            model(X)  # leaves the unsharded parameters registered
+            model.merge_adapter()
+            out = model(X)
+
+        state_dict = model.state_dict()
+        assert state_dict.keys() == plain_merged_state_dict.keys()
+        for name in base_weights:
+            assert torch.allclose(state_dict[name].full_tensor(), plain_merged_state_dict[name], atol=1e-5), name
+        assert torch.allclose(out, out_merged, atol=1e-4)
+
+        with torch.no_grad():
+            model.unmerge_adapter()
+        state_dict = model.state_dict()
+        assert state_dict.keys() == plain_merged_state_dict.keys()
+        for name, base_weight in base_weights.items():
+            assert torch.allclose(state_dict[name].full_tensor(), base_weight, atol=1e-5), name
+
+
+class TestBayesianLoraRestrictions:
+    def test_add_weighted_adapter_raises(self):
+        # The factors of Bayesian-LoRA live in lora_bayesian_A / lora_bayesian_B; combining the unused lora_A / lora_B
+        # would silently drop the adapter, so add_weighted_adapter must refuse.
+        model = get_peft_model(MLP(), LoraConfig(target_modules=["lin0"], bayesian_lora_config=BayesianLoraConfig()))
+        with pytest.raises(ValueError, match="add_weighted_adapter does not support Bayesian-LoRA"):
+            model.add_weighted_adapter(["default"], [1.0], adapter_name="weighted", combination_type="linear")

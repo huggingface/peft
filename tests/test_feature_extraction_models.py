@@ -510,6 +510,15 @@ class TestPeftFeatureExtractionModel(PeftCommonTester):
 
     @pytest.mark.parametrize("model_id", PEFT_FEATURE_EXTRACTION_MODELS_TO_TEST)
     @pytest.mark.parametrize("config_cls,config_kwargs", ALL_CONFIGS)
+    def test_weighted_combination_of_adapters_multiple_trainable_tokens_raises(
+        self, model_id, config_cls, config_kwargs
+    ):
+        self._test_weighted_combination_of_adapters_multiple_trainable_tokens_raises(
+            model_id, config_cls, config_kwargs.copy()
+        )
+
+    @pytest.mark.parametrize("model_id", PEFT_FEATURE_EXTRACTION_MODELS_TO_TEST)
+    @pytest.mark.parametrize("config_cls,config_kwargs", ALL_CONFIGS)
     def test_passing_input_embeds_works(self, model_id, config_cls, config_kwargs):
         skip_non_prompt_learning(config_cls)
         self._test_passing_input_embeds_works("test input embeds work", model_id, config_cls, config_kwargs)

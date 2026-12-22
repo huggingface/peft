@@ -19,7 +19,9 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from safetensors import SafetensorError
 from torch import nn
+from torch.utils.checkpoint import checkpoint
 from transformers import (
     AutoModelForCausalLM,
     AutoModelForQuestionAnswering,
@@ -40,8 +42,8 @@ from peft import (
     VeraConfig,
     get_peft_model,
     get_peft_model_state_dict,
+    load_peft_weights,
 )
-from peft.import_utils import is_transformers_ge_v5_1_0, is_transformers_ge_v5_6_0
 from peft.utils.other import (
     ModulesToSaveWrapper,
     _get_module_names_tied_with_embedding,
@@ -1005,39 +1007,12 @@ class TestGetNoSplitModules:
         model_id = "hf-internal-testing/tiny-random-LlavaForConditionalGeneration"
         model = LlavaForConditionalGeneration.from_pretrained(model_id)
 
-        # model._no_split_modules is recursively generated as of transformers 5.1.0 so
-        # depending on which transformers version we have in the test environment the
-        # attribute will deliver either the same result as `_get_no_split_modules`
-        # or an empty list.
-        #
-        # TODO remove this distinction once transformers <5.1.0 is not supported anymore
-        if not is_transformers_ge_v5_1_0:
-            # sanity check: just visiting the model itself is not enough:
-            assert model._no_split_modules == []
-            no_split_modules = _get_no_split_modules(model)
-            assert no_split_modules == {"CLIPEncoderLayer", "LlamaDecoderLayer"}
-        elif not is_transformers_ge_v5_6_0:
-            # TODO remove this once transformers <5.6.0 is not supported anymore
-            assert model._no_split_modules == {"CLIPEncoderLayer", "LlamaDecoderLayer"}
-            no_split_modules = _get_no_split_modules(model)
-            assert no_split_modules == {"CLIPEncoderLayer", "LlamaDecoderLayer"}
-        else:
-            # in transformers > 5.5.0, the structure of the model was changed, see
-            # https://github.com/huggingface/transformers/pull/45361
-            # https://github.com/huggingface/transformers/pull/45448
-            assert model._no_split_modules == {
-                "CLIPEncoderLayer",
-                "CLIPTextEmbeddings",
-                "CLIPVisionEmbeddings",
-                "LlamaDecoderLayer",
-            }
-            no_split_modules = _get_no_split_modules(model)
-            assert no_split_modules == {
-                "CLIPEncoderLayer",
-                "CLIPTextEmbeddings",
-                "CLIPVisionEmbeddings",
-                "LlamaDecoderLayer",
-            }
+        assert _get_no_split_modules(model) == {
+            "CLIPEncoderLayer",
+            "CLIPTextEmbeddings",
+            "CLIPVisionEmbeddings",
+            "LlamaDecoderLayer",
+        }
 
 
 class TestGetModuleNamesTiedWithEmbedding:
@@ -1180,6 +1155,23 @@ class TestPrepareModelForKbitTraining:
             prepare_model_for_kbit_training(fp16_model, use_gradient_checkpointing=False, auto_clear_cache=False)
         mock_empty_cache.assert_not_called()
 
+    def test_gradient_checkpointing_defaults_to_non_reentrant(self):
+        # We want the default to be use_reentrant=False
+        model_id = "peft-internal-testing/tiny-random-LlamaForCausalLM"
+        with hub_online_once(model_id):
+            model = AutoModelForCausalLM.from_pretrained(model_id)
+
+        with patch("transformers.modeling_utils.checkpoint", wraps=checkpoint) as mock_checkpoint:
+            # Exercise k-bit checkpointing setup without requiring a quantization backend.
+            with patch.object(model, "is_loaded_in_4bit", True, create=True):
+                prepare_model_for_kbit_training(model)
+            model = get_peft_model(model, LoraConfig())
+            model.train()
+            model(input_ids=torch.tensor([[1, 2, 3]]), use_cache=False)
+
+        assert mock_checkpoint.call_count == 2  # 2 layers
+        assert all(call.kwargs.get("use_reentrant") is False for call in mock_checkpoint.call_args_list)
+
 
 # The task-type subclasses that add their head to modules_to_save. One tiny BERT checkpoint covers all three, since the
 # auto classes build the matching head from the same config.
@@ -1245,3 +1237,46 @@ class TestInferDevice:
 
         monkeypatch.setattr(_FakeAccelerator, "is_available", staticmethod(lambda: False))
         assert infer_device() == "cpu"
+
+    def test_load_adapter_when_torch_accelerator_is_a_device_safetensors_cannot_load_to(self, monkeypatch, tmp_path):
+        # Out-of-tree accelerators, such as torch_neuronx ("neuron") or torch_tpu ("tpu"), are found through
+        # `torch.accelerator`, but safetensors only loads to the device types it knows and raises for others. The
+        # adapter should still load, and the weights should end up on the device of the model. "privateuseone" stands
+        # in for such a backend: torch accepts it as a device type without the backend being installed.
+        torch.manual_seed(0)
+        config = LoraConfig(target_modules=["other_layer"], init_lora_weights=False)
+        model = get_peft_model(ModelWithModuleDict(), config)
+        model.save_pretrained(tmp_path)
+
+        monkeypatch.setattr("peft.peft_model.infer_device", lambda: "privateuseone")
+        loaded = PeftModel.from_pretrained(ModelWithModuleDict(), tmp_path)
+
+        expected = get_peft_model_state_dict(model)
+        actual = get_peft_model_state_dict(loaded)
+        assert expected.keys() == actual.keys()
+        for key, value in expected.items():
+            assert actual[key].device.type == "cpu"
+            assert torch.allclose(actual[key], value)
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            SafetensorError("Error while deserializing header: header too large"),
+            RuntimeError("PyTorch is not linked with support for this device"),
+        ],
+    )
+    def test_load_peft_weights_raises_errors_other_than_an_invalid_device(self, monkeypatch, tmp_path, error):
+        # `load_peft_weights` retries on CPU only when safetensors raises "device <device> is invalid", which it does
+        # for device types it doesn't support. Any other error, e.g. from a corrupt file or from torch when the backend
+        # is not linked, must be raised instead of being hidden by loading to CPU.
+        get_peft_model(ModelWithModuleDict(), LoraConfig(target_modules=["other_layer"])).save_pretrained(tmp_path)
+        devices = []
+
+        def safe_load_file(filename, device):
+            devices.append(device)
+            raise error
+
+        monkeypatch.setattr("peft.utils.save_and_load.safe_load_file", safe_load_file)
+        with pytest.raises(type(error), match=str(error)):
+            load_peft_weights(str(tmp_path), device="cuda")
+        assert devices == ["cuda"]
