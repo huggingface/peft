@@ -214,6 +214,7 @@ def get_peft_model(
             adapter_name=adapter_name,
             autocast_adapter_dtype=autocast_adapter_dtype,
             low_cpu_mem_usage=low_cpu_mem_usage,
+            weight_conversion=False,  # likely a fresh model, not a loaded checkpoint
         )
     else:
         peft_model = MODEL_TYPE_TO_PEFT_MODEL_MAPPING[peft_config.task_type](
@@ -222,6 +223,7 @@ def get_peft_model(
             adapter_name=adapter_name,
             autocast_adapter_dtype=autocast_adapter_dtype,
             low_cpu_mem_usage=low_cpu_mem_usage,
+            weight_conversion=False,  # likely a fresh model, not a loaded checkpoint
         )
 
     if runtime_checks:

@@ -67,12 +67,10 @@ class AdamssModel(BaseTuner):
     tuner_layer_cls = AdamssLayer
     target_module_mapping = TRANSFORMERS_MODELS_TO_ADAMSS_TARGET_MODULES_MAPPING
 
-    def __init__(
-        self, model, config, adapter_name, low_cpu_mem_usage: bool = False, state_dict: Optional[dict] = None
-    ) -> None:
+    def __init__(self, model, config, adapter_name, **kwargs) -> None:
         # Initialize ASA tracking before BaseTuner injects adapters so attribute exists.
         self._asa_total_subspaces = {}
-        super().__init__(model, config, adapter_name, low_cpu_mem_usage=low_cpu_mem_usage, state_dict=state_dict)
+        super().__init__(model, config, adapter_name, **kwargs)
 
     @staticmethod
     def _check_target_module_exists(adamss_config, key):
