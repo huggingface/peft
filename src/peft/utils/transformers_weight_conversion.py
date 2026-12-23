@@ -15,6 +15,7 @@
 # NOTE: don't import from this module unless transformers v5+ is used
 import copy
 import re
+from collections import defaultdict
 from typing import Any
 
 import torch
@@ -377,13 +378,20 @@ def _resolve_string_target_modules(
     param_keys = [name for name, _ in model.named_parameters()]
 
     # Preserve full paths for non-legacy modules (e.g. attention projections) when a regex only matches a subset of
-    # occurrences, while collapsing unscoped matches to leaf names. Legacy MoE targets keep leaf-name resolution so
-    # downstream `_convert_peft_config_moe` stays unchanged.
+    # occurrences, e.g. `r"model\.layers\.1\.self_attn\.(q_proj|v_proj)"` keeps full paths while `r".*\.q_proj"`
+    # collapses to `"q_proj"`. Legacy MoE targets keep leaf-name resolution so downstream `_convert_peft_config_moe`
+    # stays unchanged.
     # TODO: legacy MoE targets in `target_module_mapping` still collapse to leaf names here, so layer-scoped regexes
     # targeting MoE experts/routers (e.g. `r"model\.layers\.1\.mlp\.experts\.(gate_proj|up_proj)"`) still broaden.
-    all_keys_by_leaf: dict[str, set[str]] = {}
-    matched_keys_by_leaf: dict[str, set[str]] = {}
+    all_keys_by_leaf: defaultdict[str, set[str]] = defaultdict(set)
+    matched_keys_by_leaf: defaultdict[str, set[str]] = defaultdict(set)
+    # Final resolved target strings returned to `_convert_peft_config_moe`: leaf names for legacy MoE targets and
+    # unscoped matches, and full dotted module paths for layer-scoped non-legacy matches.
     matched: set[str] = set()
+
+    # 1. Scan real model modules (skipping existing adapter internals such as `lora_A` / `base_layer`). Legacy MoE
+    # targets collapse to their leaf name immediately; non-legacy modules are grouped by leaf so we can tell below
+    # whether the regex matched every occurrence or only a scoped subset.
     for key, _ in named_modules:
         if not key or key.startswith(existing_adapter_prefixes):
             continue
@@ -392,16 +400,21 @@ def _resolve_string_target_modules(
             if check_target_module_exists(peft_config, key):
                 matched.add(leaf)
         else:
-            all_keys_by_leaf.setdefault(leaf, set()).add(key)
+            all_keys_by_leaf[leaf].add(key)
             if check_target_module_exists(peft_config, key):
-                matched_keys_by_leaf.setdefault(leaf, set()).add(key)
+                matched_keys_by_leaf[leaf].add(key)
 
+    # 2. Collapse non-legacy matches back to a leaf name only when every occurrence in the model matched; otherwise
+    # keep the full dotted paths so layer scoping is preserved.
     for leaf, keys in matched_keys_by_leaf.items():
         if keys == all_keys_by_leaf[leaf]:
             matched.add(leaf)
         else:
             matched.update(keys)
 
+    # 3. Scan parameters only for legacy MoE names (e.g. `down_proj` on stacked experts). Skipping non-legacy
+    # parameters prevents trailing-wildcard regexes like `r"model\.layers\.1\.self_attn\.[qv]_proj.*"` from adding
+    # `.weight` parameter names into `target_modules`.
     for key in param_keys:
         leaf = key.rsplit(".", 1)[-1]
         if leaf in target_module_mapping and check_target_module_exists(peft_config, key):

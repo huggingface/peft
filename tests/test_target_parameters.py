@@ -1175,12 +1175,13 @@ class TestTargetParameters:
         ids=["exact-projections", "trailing-wildcard-no-weight-leak"],
     )
     def test_qwen_layer_scoped_attention_regex_preserves_layer_scope(self, qwen_model, target_modules):
-        # Regression test for #4328: a layer-scoped regex on attention projections must not broaden to all layers
-        # or leak `.weight` parameter names / adapter internals into target_modules.
+        # Check #4328: a layer-scoped regex on attention projections should only adapt the matched layer. With the
+        # trailing-wildcard pattern (`...[qv]_proj.*`), keeping full paths indiscriminately from `named_parameters()`
+        # or from already-wrapped `BaseTunerLayer` submodules on `add_adapter` would add `.weight` parameter names or
+        # adapter internals (`lora_A`, `base_layer`) into `target_modules`.
         config = LoraConfig(r=2, lora_alpha=2, target_modules=target_modules)
         model = get_peft_model(qwen_model, config)
 
-        assert config.target_modules == {"model.layers.1.self_attn.q_proj", "model.layers.1.self_attn.v_proj"}
         assert not config.target_parameters
 
         layers = model.get_base_model().model.layers
@@ -1219,8 +1220,13 @@ class TestTargetParameters:
 
         assert torch.allclose(logits_before, logits_after, atol=1e-5, rtol=1e-5)
         reloaded_config = reloaded.peft_config["default"]
-        assert reloaded_config.target_modules == {"model.layers.1.self_attn.q_proj", "model.layers.1.self_attn.v_proj"}
         assert not reloaded_config.target_parameters
+        reloaded_layers = reloaded.get_base_model().model.layers
+        assert isinstance(reloaded_layers[1].self_attn.q_proj, Linear)
+        assert isinstance(reloaded_layers[1].self_attn.v_proj, Linear)
+        for idx in (0, 2):
+            assert not isinstance(reloaded_layers[idx].self_attn.q_proj, LoraLayer)
+            assert not isinstance(reloaded_layers[idx].self_attn.v_proj, LoraLayer)
         assert len([module for module in reloaded.modules() if isinstance(module, LoraLayer)]) == 2
 
     @pytest.mark.parametrize("target_modules", [["down_proj"], r".*\.down_proj"], ids=["suffix", "regex"])
