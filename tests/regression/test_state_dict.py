@@ -44,6 +44,10 @@
 # leaving the other artifacts on the Hub untouched. This is also the way to go when a change to PEFT intentionally
 # alters the saved state dict of a method (e.g. a bug fix that removes keys that were never needed): once the new
 # format is considered correct, re-create the artifacts of the affected cases.
+#
+# Some artifacts can't be created with the installed versions, e.g. checkpoints in the layout of an older Transformers
+# version. Their cases use variant="external": their notes say how the artifact was created, and creation mode only
+# checks that it exists.
 
 import json
 import os
@@ -60,10 +64,10 @@ from typing import Literal
 import pytest
 import torch
 import transformers
-from huggingface_hub import snapshot_download, upload_folder
+from huggingface_hub import file_exists, snapshot_download, upload_folder
 from safetensors.torch import load_file as safe_load_file
 from safetensors.torch import save_file as safe_save_file
-from transformers import AutoModelForCausalLM, AutoModelForSeq2SeqLM
+from transformers import AutoModelForCausalLM, AutoModelForImageTextToText, AutoModelForSeq2SeqLM
 
 import peft
 from peft import (
@@ -175,6 +179,8 @@ MODEL_T5 = "peft-internal-testing/tiny-random-T5ForConditionalGeneration-calibra
 MODEL_GEMMA4 = "peft-internal-testing/tiny-random-gemma4-E2B"
 # model for targeting MoE parameters
 MODEL_GPTOSS = "peft-internal-testing/tiny-GptOssForCausalLM"
+# vision-language model whose language model and vision tower were moved in Transformers v4.52
+MODEL_QWEN2_5_VL = "peft-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration"
 # local model used to exercise LoRA's special MultiheadAttention wrapper
 MODEL_MHA = "custom-multihead-attention-model"
 
@@ -198,6 +204,7 @@ class MhaModel(torch.nn.Module):
 
 MODEL_CLASSES = {
     "AutoModelForCausalLM": AutoModelForCausalLM,
+    "AutoModelForImageTextToText": AutoModelForImageTextToText,
     "AutoModelForSeq2SeqLM": AutoModelForSeq2SeqLM,
     "MhaModel": MhaModel,
 }
@@ -232,10 +239,27 @@ class Case:
     model_id: str = MODEL_OPT
     model_cls: str = "AutoModelForCausalLM"
     inputs: dict = field(default_factory=lambda: dict(INPUTS_DECODER))
-    # special creation flows that go beyond get_peft_model + save_pretrained
-    variant: None | Literal["multi_adapter", "pissa_conversion"] = None
+    # special creation flows that go beyond get_peft_model + save_pretrained; "external" artifacts can't be created
+    # with the installed versions (e.g. checkpoints in the layout of an older Transformers version), so they are
+    # created separately, as described in the notes, and creation mode only checks that they exist
+    variant: None | Literal["multi_adapter", "pissa_conversion", "external"] = None
+    # for checkpoints in an outdated layout: maps their key prefixes to the ones of the current layout, which is the
+    # layout of the keys after loading and thus also after saving again
+    renamed_key_prefixes: dict[str, str] = field(default_factory=dict)
     notes: str = ""
 
+
+# Qwen2-VL and Qwen2.5-VL checkpoints from before Transformers v4.52 have the decoder layers under "model.layers" and
+# the vision tower under "visual"; Transformers v4.52 moved them to "model.language_model.layers" and "model.visual"
+QWEN2_5_VL_PRE_TRANSFORMERS_4_52_KEY_PREFIXES = {
+    "base_model.model.model.layers.": "base_model.model.model.language_model.layers.",
+    "base_model.model.visual.": "base_model.model.model.visual.",
+}
+QWEN2_5_VL_PRE_TRANSFORMERS_4_52_NOTES = (
+    "created with Transformers 4.51.3 and PEFT 0.15.2 by the script in #4333, i.e. in the layout from before "
+    "Transformers v4.52; the inputs don't reach the vision tower, so its adapter weights (qkv) are only checked by "
+    "test_save_load_roundtrip"
+)
 
 CASES = [
     Case("adalora", AdaLoraConfig, {"task_type": "CAUSAL_LM", "total_step": 1}),
@@ -337,6 +361,26 @@ CASES = [
         {"task_type": "CAUSAL_LM", "r": 8, "init_lora_weights": "pissa", "target_modules": ["q_proj", "v_proj"]},
         variant="pissa_conversion",
         notes="saved via path_initial_model_for_weight_conversion, loadable as a plain LoRA on the unmutated base",
+    ),
+    Case(
+        "lora_qwen2_5_vl_dora_pre_transformers_4_52",
+        LoraConfig,
+        {"target_modules": ["q_proj", "v_proj", "qkv"], "r": 8, "use_dora": True},
+        model_id=MODEL_QWEN2_5_VL,
+        model_cls="AutoModelForImageTextToText",
+        variant="external",
+        renamed_key_prefixes=QWEN2_5_VL_PRE_TRANSFORMERS_4_52_KEY_PREFIXES,
+        notes=QWEN2_5_VL_PRE_TRANSFORMERS_4_52_NOTES,
+    ),
+    Case(
+        "lora_qwen2_5_vl_pre_transformers_4_52",
+        LoraConfig,
+        {"target_modules": ["q_proj", "v_proj", "qkv"], "r": 8},
+        model_id=MODEL_QWEN2_5_VL,
+        model_cls="AutoModelForImageTextToText",
+        variant="external",
+        renamed_key_prefixes=QWEN2_5_VL_PRE_TRANSFORMERS_4_52_KEY_PREFIXES,
+        notes=QWEN2_5_VL_PRE_TRANSFORMERS_4_52_NOTES,
     ),
     Case(
         "lora_target_embedding",
@@ -441,7 +485,7 @@ def download_artifact(case_name):
     if not (case_dir / MANIFEST_NAME).exists():
         pytest.fail(
             f"No regression artifact found for case '{case_name}' in {HF_REPO}. Create it first by running with "
-            "REGRESSION_CREATION_MODE=1."
+            "REGRESSION_CREATION_MODE=1, or for an external case, as described in its notes."
         )
     return case_dir
 
@@ -594,11 +638,24 @@ def load_model_from_artifact(case_dir, manifest, adapter_name="default"):
     return model
 
 
+def rename_key_prefix(key, renamed_key_prefixes):
+    for old_prefix, new_prefix in renamed_key_prefixes.items():
+        if key.startswith(old_prefix):
+            return new_prefix + key.removeprefix(old_prefix)
+    return key
+
+
 @pytest.mark.regression
 class TestCreateArtifacts:
     @pytest.mark.skipif(not CREATION_MODE, reason="Set REGRESSION_CREATION_MODE=1 to create regression artifacts")
     @pytest.mark.parametrize("case", CASES, ids=CASE_IDS)
     def test_create_artifact(self, case, tmp_path):
+        if case.variant == "external":
+            # the artifact can't be created with the installed versions, so it must have been created separately
+            assert file_exists(HF_REPO, f"{case.name}/{MANIFEST_NAME}"), (
+                f"No artifact found for '{case.name}' in {HF_REPO}, create it as described in the notes: {case.notes}"
+            )
+            pytest.skip("this artifact can't be created with the installed versions, see the notes of the case")
         case_dir = Path(REGRESSION_DIR) / case.name
         case_dir.mkdir(parents=True)
 
@@ -670,7 +727,13 @@ class TestStateDictRegression:
 
         old_state_dict = safe_load_file(case_dir / ADAPTER_WEIGHTS_NAME)
         new_state_dict = safe_load_file(tmp_path / ADAPTER_WEIGHTS_NAME)
-        assert set(new_state_dict.keys()) == set(manifest["state_dict_keys"])
+        if case.renamed_key_prefixes:
+            # the checkpoint is in an outdated layout: loading converts its keys to the current layout, so the model is
+            # saved in the current layout, too; convert the keys of the checkpoint in the same way to compare them
+            old_state_dict = {
+                rename_key_prefix(key, case.renamed_key_prefixes): val for key, val in old_state_dict.items()
+            }
+        assert set(new_state_dict.keys()) == set(old_state_dict.keys())
 
         atol, rtol = self.get_tolerances_for_model(model)
         for key in sorted(new_state_dict.keys()):

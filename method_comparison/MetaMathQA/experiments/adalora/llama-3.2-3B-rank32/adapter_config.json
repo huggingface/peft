@@ -17,7 +17,7 @@
   "layers_pattern": null,
   "layers_to_transform": null,
   "loftq_config": {},
-  "lora_alpha": 8,
+  "lora_alpha": 128,
   "lora_bias": false,
   "lora_dropout": 0.0,
   "megatron_config": null,

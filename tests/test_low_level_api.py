@@ -540,7 +540,8 @@ class TestInjectAdapterFromStateDict:
         # conversion. This checks a regression reported by Sayak of this Diffusers test:
         # tests/lora/test_lora_layers_flux.py::FluxLoRATests::test_low_cpu_mem_usage_with_injection
         config = LoraConfig(target_modules=["q_proj", "v_proj"])
-        # must be a model with `get_checkpoint_conversion_mapping(model_type) != None`
+        # must be a model with a weight conversion, i.e. `get_model_conversion_mapping(model, add_legacy=False)` is not
+        # empty
         model_id = "peft-internal-testing/tiny-clip-text-2"
 
         with hub_online_once(model_id):
@@ -557,7 +558,8 @@ class TestInjectAdapterFromStateDict:
         # similar test to test_inject_from_state_dict_low_cpu_mem_usage_with_weight_conversion but without
         # low_cpu_mem_usage
         config = LoraConfig(target_modules=["q_proj", "v_proj"])
-        # must be a model with `get_checkpoint_conversion_mapping(model_type) != None`
+        # must be a model with a weight conversion, i.e. `get_model_conversion_mapping(model, add_legacy=False)` is not
+        # empty
         model_id = "peft-internal-testing/tiny-clip-text-2"
 
         with hub_online_once(model_id):

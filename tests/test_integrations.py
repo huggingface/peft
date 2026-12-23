@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
 import re
 
 import pytest
@@ -20,7 +21,7 @@ import transformers
 from torch import nn
 from transformers import AutoModelForCausalLM, AutoModelForImageTextToText
 
-from peft import LoraConfig, PeftModel, get_peft_model
+from peft import LoraConfig, PeftModel, get_peft_model, get_peft_model_state_dict
 from peft.tuners import lora
 from peft.utils import infer_device
 from peft.utils.integrations import init_empty_weights, skip_init_on_device
@@ -287,6 +288,29 @@ class TestTransformersV5:
             model = AutoModelForImageTextToText.from_pretrained(model_id)
             config = LoraConfig(target_modules=["q_proj", "v_proj"])
             get_peft_model(model, config)  # does not raise
+
+    @pytest.mark.parametrize("low_cpu_mem_usage", [False, True])
+    @pytest.mark.parametrize("use_dora", [False, True])
+    def test_qwen2_5_vl_lora_checkpoint_in_current_layout_loads(self, tmp_path, use_dora, low_cpu_mem_usage):
+        # https://github.com/huggingface/peft/issues/4290
+        # The adapter checkpoints of Qwen2-VL and Qwen2.5-VL go through convert_peft_adapter_state_dict_for_transformers
+        # when loading (since Transformers v5.9, their conversions are registered by class name); checkpoints in the
+        # current layout must load unchanged. Checkpoints in the layout from before Transformers v4.52 are covered by
+        # the Qwen2.5-VL cases of tests/regression/test_state_dict.py.
+        model_id = "peft-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration"
+        with hub_online_once(model_id):
+            base_model = AutoModelForImageTextToText.from_pretrained(model_id)
+        # target modules in both the language model and the vision tower
+        config = LoraConfig(target_modules=["q_proj", "v_proj", "qkv"], init_lora_weights=False, use_dora=use_dora)
+        model = get_peft_model(copy.deepcopy(base_model), config)
+        expected_state_dict = get_peft_model_state_dict(model)
+        model.save_pretrained(tmp_path)
+
+        loaded = PeftModel.from_pretrained(base_model, tmp_path, low_cpu_mem_usage=low_cpu_mem_usage)
+        loaded_state_dict = get_peft_model_state_dict(loaded)
+        assert loaded_state_dict.keys() == expected_state_dict.keys()
+        for key, value in expected_state_dict.items():
+            assert torch.equal(loaded_state_dict[key], value), key
 
     @pytest.mark.parametrize(
         "target_modules", [["up_proj", "down_proj", "score"], r".*\.(up_proj|down_proj)"], ids=["list", "regex"]
