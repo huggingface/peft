@@ -67,6 +67,9 @@ PR descriptions for AI-assisted work must include:
 - `make style`: runs formatters and linters (ruff), necessary to pass code style checks. Ensure that your local `ruff` version corresponds to the one indicated in `setup.py`.
 - If you find that the formatter makes changes to unrelated files, it means it uses the wrong version or the config is not correctly picked up. Undo all those changes.
 
+### Example implementations
+
+The exemplary tuner in src/peft/tuners/exemplary can and should be used as a reference implementation for PEFT tuners. It is used to explore and implement new library-wide features. If you are planning to integrate a new feature that targets all PEFT tuners in the future, you should explore these changes with the exemplary tuner.
 
 ### Code comments
 

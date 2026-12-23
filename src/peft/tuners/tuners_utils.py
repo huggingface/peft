@@ -22,6 +22,7 @@ import warnings
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from contextlib import contextmanager, nullcontext
+from functools import partial
 from typing import Any, Optional, Union, overload
 
 import torch
@@ -263,6 +264,26 @@ def _extend_unique(existing: list[str], new_names: list[str]) -> None:
         if name not in seen:
             existing.append(name)
             seen.add(name)
+
+
+def _forward_kwargs_pre_forward_hook(target, args, kwargs, new_kwargs):
+    # pre-forward hook to inject the forward_kwargs from the model's forward() to the adapter layer's forward().
+    # the idea is to have one hook per overwritten kwarg.
+    kwargs.update(new_kwargs)
+    return args, kwargs
+
+
+def _get_encoder(model: nn.Module) -> nn.Module | None:
+    """Check if the model has an encoder and if it has, returns it; otherwise returns None"""
+    if not hasattr(model, "get_encoder"):
+        return None
+
+    encoder = model.get_encoder()
+    # https://github.com/huggingface/transformers/pull/42156
+    # new logic in transformers v5: all PretrainedModels return a model here, but it is self if there is no encoder
+    if encoder is model:
+        return None
+    return encoder
 
 
 class BaseTuner(nn.Module, ABC):
@@ -1759,6 +1780,143 @@ class BaseTuner(nn.Module, ABC):
             if name == "model":  # see #1892: prevent infinite recursion if class is not initialized
                 raise
             return getattr(self.model, name)
+
+    def is_peft_adapter_forward_hook_required(self, forward_kwargs):
+        """Adapter forward kwargs are keyword args that are passed from the model's forward to the adapter
+        layer forward. This can be useful for PEFT features like mixed-batch inference where you need to pass adapter
+        names to the adapter layers which a transformers model would not understand and reject.
+
+        This function returns `True` if the adapter needs the forward hook machinery. If the tuner layer implements
+        `_mixed_batch_forward`, the `adapter_names` keyword is automatically assumed for mixed batch inference. A tuner
+        can, for example, decide to return True here if a keyword argument is present in the `forward_kwargs`, i.e. the
+        kwargs received by `PeftModel.forward()`.
+
+        The mechanism of applying these kwargs to the adapters using hooks is implemented in
+        `_enable_peft_forward_hooks`.
+        """
+        return hasattr(self.tuner_layer_cls, "_mixed_batch_forward") and "adapter_names" in forward_kwargs
+
+    def _process_adapter_forward_kwargs(self, forward_kwargs):
+        """Sanity checking and post-processing of adapter forward kwargs. Overwrite this function if you want
+        to add adapter forward kwargs to your tuner. This may raise exceptions without side-effects in contrast to
+        `_register_peft_forward_hooks`.
+        """
+        processed_kwargs = {}
+        if "adapter_names" in forward_kwargs:
+            processed_kwargs["adapter_names"] = self._process_mixed_adapter_batch_forward_kwargs(forward_kwargs)
+        return processed_kwargs
+
+    def _process_mixed_adapter_batch_forward_kwargs(self, kwargs):
+        """Handling of mixed-batch inference-specific kwarg sanitation. This is in the BaseTuner since this
+        is a general feature (potentially) that any tuner may implement.
+        """
+        if self.training:
+            raise ValueError("Cannot pass `adapter_names` when the model is in training mode.")
+
+        adapter_names = kwargs["adapter_names"]
+
+        # Check that users only passed actually existing adapters.
+        # Note: We cannot do this on the layer level, as each individual layer may not have each adapter. Still, we want
+        # to check that there is at least one layer with the given name, or else something like typos can easily slip.
+        expected_adapters = set()
+        for layer in self.modules():
+            if isinstance(layer, self.tuner_layer_cls):
+                expected_adapters |= set(layer._all_available_adapter_names())
+        unique_adapters = {name for name in adapter_names if name != "__base__"}
+        unexpected_adapters = unique_adapters - expected_adapters
+        if unexpected_adapters:
+            raise ValueError(f"Trying to infer with non-existing adapter(s): {', '.join(sorted(unexpected_adapters))}")
+
+        # deal with beam search
+        num_beams = kwargs.get("num_beams", None)
+        uses_beam_search = isinstance(num_beams, int) and (num_beams > 1)
+        if uses_beam_search:
+            if not isinstance(adapter_names, (list, tuple)):
+                raise TypeError(f"Got adapter names of type {type(adapter_names)}, expected a list of str.")
+            # When there is beam search, the inputs are repeated n times, thus we repeat each adapter name n times and
+            # then flatten the nested list. For encoder-decoder models, this extended list should not be applied to the
+            # encoder part. In `register_peft_forward_hooks_mixed_batch` the original argument is thus restored for
+            # the encoder.
+            adapter_names = [n for n in adapter_names for _ in range(num_beams)]
+
+        return adapter_names
+
+    def _register_peft_forward_hooks(self, forward_kwargs, adapter_forward_kwargs):
+        """Handles registration of adapter forward hooks to add the kwargs in `adapter_forward_kwargs`
+        for each adapter forward using pre-forward hooks. A tuner needing its own adapter forward kwargs needs to
+        override this function and handle the adapter kwarg specifically.
+        """
+        hook_handles = []
+
+        if "adapter_names" in forward_kwargs:
+            hook_handles.extend(self._register_peft_forward_hooks_mixed_batch(forward_kwargs, adapter_forward_kwargs))
+
+        return hook_handles
+
+    def _register_peft_forward_hooks_mixed_batch(self, forward_kwargs, adapter_forward_kwargs):
+        # mixed batch needs its own handling since beam search generation in encoder/decoder models
+        # has a special case where the decoder will receive the unmodified (without beam duplication)
+        # list of adapters since only the decoder is using beams.
+        hook_handles = []
+
+        # general case: register adapter_names kwarg on all layers
+        for module in self.modules():
+            if isinstance(module, (self.tuner_layer_cls, AuxiliaryTrainingWrapper)):
+                pre_forward = partial(_forward_kwargs_pre_forward_hook, new_kwargs=adapter_forward_kwargs)
+                handle = module.register_forward_pre_hook(pre_forward, with_kwargs=True)
+                hook_handles.append(handle)
+
+        # special case: overwrite the encoder forward adapter_names with the unmodified arguments
+        # in case beam search is requested since only the decoder uses beam search.
+        adapter_forward_kwargs_encoder = {"adapter_names": forward_kwargs["adapter_names"][:]}
+        encoder = _get_encoder(self.model)
+        num_beams = forward_kwargs.get("num_beams", None)
+        uses_beam_search = isinstance(num_beams, int) and (num_beams > 1)
+        if uses_beam_search and (encoder is not None):
+            # For encoder-decoder models, even when applying beam search, the encoder part of the model should not use
+            # the extended adapter_names. This is because the encoder still uses the original, non-extended samples.
+            for module in encoder.modules():
+                if isinstance(module, (self.tuner_layer_cls, AuxiliaryTrainingWrapper)):
+                    # Add another hook to overwrite the kwargs with the original adapter names -- this is easier than
+                    # trying to exclude the encoder.
+                    pre_forward = partial(_forward_kwargs_pre_forward_hook, new_kwargs=adapter_forward_kwargs_encoder)
+                    handle = module.register_forward_pre_hook(pre_forward, with_kwargs=True)
+                    hook_handles.append(handle)
+        return hook_handles
+
+    @contextmanager
+    def _enable_peft_forward_hooks(self, *args, **kwargs):
+        """Entrypoint for the PEFT (adapter) forward hook machinery.
+
+        Sometimes, e.g. for mixed-batch forward, you want the adapter know a specific keyword argument passed to
+        forward. Since adapters are deeply embedded in existing models, usually we do not have access to the adapters
+        directly and the forward of the adapted model is unlikely to support our custom kwarg. The solution is to
+        install temporary pre-forward hooks on the adapter modules in PeftModel.forward() and uninstall them
+        afterwards. This is what this context manager is doing.
+
+        If you want a tuner to support forward keyword arguments, implement `_process_adapter_forward_kwargs` and
+        `_register_peft_forward_hooks`.
+
+        The passed kwargs are assumed to be the kwargs of the model forward including the kwargs that need passing to
+        the adapter. The kwargs are not modified and anything incompatible with the model needs stripping by the user.
+        """
+        if not self.is_peft_adapter_forward_hook_required(kwargs):
+            # nothing to do
+            yield
+            return
+
+        adapter_forward_kwargs = self._process_adapter_forward_kwargs(kwargs)
+        hook_handles = []
+
+        try:
+            hook_handles = self._register_peft_forward_hooks(
+                forward_kwargs=kwargs,
+                adapter_forward_kwargs=adapter_forward_kwargs,
+            )
+            yield
+        finally:
+            for handle in hook_handles:
+                handle.remove()
 
 
 class BasePromptEncoder(torch.nn.Module):

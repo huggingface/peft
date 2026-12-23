@@ -126,6 +126,12 @@ class RoadLayer(BaseTunerLayer):
             return ["weight", "bias"]
         return ["weight"]
 
+    # dummy implementation to signal that at least one of the layers supports mixed batch forward (road.Linear)
+    # so that the PEFT model can enable the necessary PEFT forward hooks.
+    def _mixed_batch_forward(
+        self, x: torch.Tensor, *args: Any, adapter_names: list[str], **kwargs: Any
+    ) -> torch.Tensor: ...
+
 
 class Linear(nn.Module, RoadLayer):
     # Road implemented in a dense layer
@@ -199,8 +205,8 @@ class Linear(nn.Module, RoadLayer):
         return result
 
     def _mixed_batch_forward(
-        self, x: torch.Tensor, *args: Any, adapter_names: list[str], **kwargs: Any
-    ) -> torch.Tensor:
+        self, x: torch.tensor, *args: any, adapter_names: list[str], **kwargs: any
+    ) -> torch.tensor:
         # This is a special method that handles the case when users pass the argument `adapter_names`. This is an
         # extra argument that allows mixing different adapters in the same batch at inference time.
         result = self.base_layer(x, *args, **kwargs)

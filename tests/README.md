@@ -53,7 +53,7 @@ Do not add standalone test scripts or new files that duplicate what the matrix a
 
 ### Tests for a new PEFT method
 
-When adding a new method, coverage means adding it to the existing matrices rather than writing a separate suite:
+When adding a new method, coverage means adding it to the existing matrices rather than writing a separate suite. The exemplary tuner (`src/peft/tuners/exemplary`) serves as the reference implementation for how a method integrates with these matrices:
 
 1. Add test cases to `TEST_CASES` and `MULTIPLE_ACTIVE_ADAPTERS_TEST_CASES` in `test_custom_models.py` first; this covers most of the PEFT functionality and is quick to iterate on.
 2. Add entries to the model-architecture files (`test_decoder_models.py` etc.) as applicable to the method's task types. If the method supports `nn.Conv2d`, also extend `test_vision_models.py`.

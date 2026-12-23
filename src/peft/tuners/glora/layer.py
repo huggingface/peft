@@ -304,6 +304,12 @@ class GloraLayer(BaseTunerLayer):
             if any(not isinstance(path[name], GloraEmptyPath) for path in paths for name in adapter_names)
         ]
 
+    # dummy implementation to signal that at least one of the layers supports mixed batch forward (GloraLinear)
+    # so that the PEFT model can enable the necessary PEFT forward hooks.
+    def _mixed_batch_forward(
+        self, x: torch.Tensor, *args: Any, adapter_names: list[str], **kwargs: Any
+    ) -> torch.Tensor: ...
+
 
 class GloraLinear(nn.Module, GloraLayer):
     """GLoRA adapter wrapping a dense [`~torch.nn.Linear`] `base_layer`."""

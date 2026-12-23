@@ -26,6 +26,7 @@ from transformers import AutoModelForCausalLM, BitsAndBytesConfig, TorchAoConfig
 from peft import (
     ActivationSteeringConfig,
     BOFTConfig,
+    ExemplaryConfig,
     MissConfig,
     OFTConfig,
     PacaConfig,
@@ -204,6 +205,10 @@ TEST_CASES = [
     (
         PacaConfig,
         {"r": 8, "random_seed": 42},
+    ),
+    (
+        ExemplaryConfig,
+        {},
     ),
     (
         ShiraConfig,

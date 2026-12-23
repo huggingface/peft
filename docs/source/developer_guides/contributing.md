@@ -156,7 +156,7 @@ New parameter-efficient fine-tuning methods are developed all the time. If you w
 
 1. If you're _not_ an author of the original paper, check for existing implementations and double check with the authors that they don't plan to submit a PR themselves.
 2. Open a proposal issue and wait for explicit approval as described above, before starting the core integration work listed below.
-3. Check recent commits for new PEFT methods being added to take as inspiration.
+3. Base your implementation on the "exemplary" tuner (`src/peft/tuners/exemplary`) for the new PEFT method.
 4. After the proposal is approved, it can be useful to open a draft PR early once the method basically works and first tests pass, then ask for feedback. Reference the approved issue in the draft PR description.
 
 ### Core integration of a new PEFT method
@@ -182,7 +182,7 @@ New parameter-efficient fine-tuning methods are developed all the time. If you w
 - [ ] Add docs in `docs/source/package_reference/` with a short explanation, paper link, usage snippet, and autodoc blocks. Explain the pros and cons compared to other methods like LoRA. Register that doc page in `docs/source/_toctree.yml`.
 - [ ] Add a runnable example under `examples/` (can be a copy of an existing example), with a short `README.md`.
 - [ ] Check the benchmarks in `method_comparison/` and add experiment settings for your new method. This is a good place to sanity check that the PEFT method trains as expected. Include one or two reasonable benchmark configurations (one default, one optimized for the benchmark).
-- [ ] Recommended: Add generic quantization support. Instead of having to explicitly add quantization layer types for each quantization method, support generic quantization. As an example, check how it's implemented in [BOFT](https://github.com/huggingface/peft/tree/main/src/peft/tuners/boft). Extend https://github.com/huggingface/peft/blob/main/tests/test_quantization.py by adding your PEFT method there. Ask maintainers for help if needed.
+- [ ] Recommended: Add generic quantization support. Instead of having to explicitly add quantization layer types for each quantization method, support generic quantization. As an example, check how it's implemented in the [exemplary tuner](https://github.com/huggingface/peft/tree/main/src/peft/tuners/exemplary) or [BOFT](https://github.com/huggingface/peft/tree/main/src/peft/tuners/boft). Extend [`test_quantization.py`](https://github.com/huggingface/peft/blob/main/tests/test_quantization.py) by adding your PEFT method there. Ask maintainers for help if needed.
 
 
 ## Making changes to existing PEFT methods
