@@ -1337,6 +1337,63 @@ class TestModelAndLayerStatus:
         model_status = large_model.get_model_status()
         assert model_status.merged_adapters == "irregular"
 
+    def test_model_merged_adapters_with_modules_to_save(self, small_base_model_cls):
+        # see #4303: ModulesToSaveWrapper cannot be merged, so merging all tuner layers must not report "irregular"
+        model = small_base_model_cls()
+        config = LoraConfig(target_modules=["lin0"], modules_to_save=["lin1"])
+        model = get_peft_model(model, config)
+
+        assert model.get_model_status().merged_adapters == []
+
+        model.merge_adapter()
+        assert model.get_model_status().merged_adapters == ["default"]
+
+        model.unmerge_adapter()
+        assert model.get_model_status().merged_adapters == []
+
+    def test_model_merged_adapters_with_modules_to_save_multiple_adapters(self, small_base_model_cls):
+        # see #4303: multi-adapter merge/unmerge with modules_to_save stays consistent
+        model = small_base_model_cls()
+        config = LoraConfig(target_modules=["lin0"], modules_to_save=["lin1"])
+        model = get_peft_model(model, config)
+        model.add_adapter("other", config)
+
+        model.merge_adapter(["default"])
+        assert model.get_model_status().merged_adapters == ["default"]
+
+        model.merge_adapter(["other"])
+        assert model.get_model_status().merged_adapters == ["default", "other"]
+
+        model.unmerge_adapter()
+        assert model.get_model_status().merged_adapters == []
+
+    def test_model_merged_adapters_irregular_with_modules_to_save(self):
+        # see #4303: genuine partial merges across BaseTunerLayers must still report "irregular" with modules_to_save
+        class ThreeLayerModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.lin0 = nn.Linear(10, 10)
+                self.lin1 = nn.Linear(10, 10)
+                self.head = nn.Linear(10, 2)
+
+        config = LoraConfig(target_modules=["lin0", "lin1"], modules_to_save=["head"])
+        model = get_peft_model(ThreeLayerModel(), config)
+
+        model.base_model.model.lin0.merge(["default"])
+        assert model.get_model_status().merged_adapters == "irregular"
+
+    def test_model_merged_adapters_with_trainable_tokens(self, small_base_emb_model_cls):
+        # TrainableTokensLayer is a BaseTunerLayer and participates in merging normally
+        model = small_base_emb_model_cls()
+        config = LoraConfig(target_modules=["lin0"], trainable_token_indices={"emb": [0, 1, 2]})
+        model = get_peft_model(model, config)
+
+        model.merge_adapter()
+        assert model.get_model_status().merged_adapters == ["default"]
+
+        model.unmerge_adapter()
+        assert model.get_model_status().merged_adapters == []
+
     def test_model_requires_grad_model_small(self, small_model):
         model_status = small_model.get_model_status()
         assert model_status.requires_grad == {"default": True}
@@ -1884,6 +1941,18 @@ class TestHealthcheck:
         assert healthcheck["is_ready"] is True
         expected_findings = {"MERGED_ADAPTERS"}
         assert {finding["code"] for finding in healthcheck["findings"]} == expected_findings
+
+    def test_merged_adapters_with_modules_to_save_not_irregular(self):
+        # see #4303: merging a model with modules_to_save should only emit MERGED_ADAPTERS warning, not an error
+        model = nn.Sequential(nn.Linear(8, 8), nn.ReLU(), nn.Linear(8, 2))
+        model = get_peft_model(model, LoraConfig(target_modules=["0"], modules_to_save=["2"]))
+        model.merge_adapter()
+
+        healthcheck = model.healthcheck(max_trainable_params_percent=100)
+
+        assert healthcheck["is_ready"] is True
+        assert healthcheck["adapter_state"]["merged_adapters"] == ["default"]
+        assert {finding["code"] for finding in healthcheck["findings"]} == {"MERGED_ADAPTERS"}
 
     def test_irregular_merged_adapters_are_flagged(self):
         model = self.get_peft_model()
