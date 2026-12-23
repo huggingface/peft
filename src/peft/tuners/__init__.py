@@ -56,6 +56,7 @@ from .lora import (
 )
 from .miss import MissConfig, MissModel
 from .mixed import MixedModel
+from .moe_to_dense import MoeToDenseConfig, MoeToDenseModel
 from .multitask_prompt_tuning import MultitaskPromptEmbedding, MultitaskPromptTuningConfig, MultitaskPromptTuningInit
 from .oft import OFTConfig, OFTModel
 from .osf import OSFConfig, OSFModel
@@ -139,6 +140,8 @@ __all__ = [
     "MissConfig",
     "MissModel",
     "MixedModel",
+    "MoeToDenseConfig",
+    "MoeToDenseModel",
     "MontecloraConfig",
     "MultitaskPromptEmbedding",
     "MultitaskPromptTuningConfig",
