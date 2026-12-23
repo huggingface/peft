@@ -269,6 +269,8 @@ class PeftModel(PushToHubMixin, torch.nn.Module):
         are no active adapters (enabled but inactive). They are two separate mechanisms but sometimes it is helpful to
         know whether the model has any active/enabled adapter at all.
         """
+        if not isinstance(self.active_adapter, str) or self.active_adapter not in self.peft_config:
+            return False
         if self.peft_config[self.active_adapter].is_prompt_learning:
             return not self._adapters_disabled
 
@@ -1029,6 +1031,9 @@ class PeftModel(PushToHubMixin, torch.nn.Module):
         ```
         """
         was_disabled = self._adapters_disabled
+        if not isinstance(self.active_adapter, str) or self.active_adapter not in self.peft_config:
+            yield
+            return
         if self.peft_config[self.active_adapter].is_prompt_learning:
             try:
                 # TODO: consider replacing this patching of methods with a more robust mechanism: setting a flag and
@@ -1090,7 +1095,12 @@ class PeftModel(PushToHubMixin, torch.nn.Module):
         """
         Returns the base model.
         """
-        return self.base_model if self.active_peft_config.is_prompt_learning else self.base_model.model
+        is_prompt_learning = (
+            self.active_peft_config.is_prompt_learning
+            if isinstance(self.active_adapter, str) and self.active_adapter in self.peft_config
+            else self._is_prompt_learning
+        )
+        return self.base_model if is_prompt_learning else self.base_model.model
 
     def add_adapter(
         self,
@@ -1211,7 +1221,9 @@ class PeftModel(PushToHubMixin, torch.nn.Module):
         # Note: PeftModel assumes that there is exactly one active adapter, so we should theoretically raise if
         # num_adapters != 1. However, we have allowed this in the past (maybe inadvertently), so we let it slip and
         # don't introduce a backwards incompatibility by raising an error.
-        if num_adapters == 1:
+        if num_adapters == 0:
+            self.active_adapter = []
+        elif num_adapters == 1 or self.active_adapter not in new_active_adapters:
             self.active_adapter = new_active_adapters[0]
 
     @property
@@ -1922,6 +1934,8 @@ class PeftModel(PushToHubMixin, torch.nn.Module):
 
     @property
     def active_peft_config(self):
+        if not isinstance(self.active_adapter, str) or self.active_adapter not in self.peft_config:
+            raise ValueError(f"No active adapter found (active_adapter={self.active_adapter!r}).")
         return self.peft_config[self.active_adapter]
 
     def _adjust_prompt_learning_kwargs(

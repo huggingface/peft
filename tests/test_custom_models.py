@@ -4577,6 +4577,28 @@ class TestPeftCustomModel(PeftCommonTester):
         assert model.active_adapters == ["adapter1"]
         model(**inputs)  # does not raise
 
+        # delete the last adapter; active_adapter must clear and forward/disable_adapter must work
+        model.delete_adapter("adapter1")
+        assert model.active_adapters == []
+        assert model.active_adapter == []
+        assert not model.has_active_enabled_adapter
+        with model.disable_adapter():
+            model(**inputs)  # does not raise
+        model(**inputs)  # does not raise
+
+    def test_delete_active_adapter_from_multiple_simultaneously_active_adapters(self):
+        config = LoraConfig(target_modules=["lin0"])
+        model = get_peft_model(MLP(), config, adapter_name="a").to(self.torch_device)
+        model.add_adapter("b", config)
+        model.add_adapter("c", config)
+        model.base_model.set_adapter(["a", "b", "c"])
+
+        inputs = self.prepare_inputs_for_testing()
+        model.delete_adapter("a")
+        assert model.active_adapters == ["b", "c"]
+        assert model.active_adapter == "b"
+        model(**inputs)  # does not raise
+
     def test_delete_adapter_multiple_adapters_with_modules_to_save(self):
         # There are 3 adapters. Adapter 0 has modules_to_save. Delete it, we should switch to adapter 1, which does not
         # have modules_to_save. Then, we delete it too, switching to adapter 2, which has modules_to_save. Finally, we
