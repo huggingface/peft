@@ -608,14 +608,16 @@ class ALoraLinearVariant(LoraVariant):
         result: torch.Tensor,
         **kwargs,
     ) -> torch.Tensor:
+        is_2d = result.ndim == 2
         T = result.shape[1] if result.ndim == 3 else 1
         offsets = _alora_offsets_as_list(kwargs.get("alora_offsets"), T)
 
         scaling = module.scaling[active_adapter]
         lora_A = module.lora_A[active_adapter]
         lora_B = module.lora_B[active_adapter]
+        dropout = module.lora_dropout[active_adapter]
 
-        x = module._cast_input_dtype(x, module.lora_A[active_adapter].weight.dtype)
+        x = module._cast_input_dtype(x, lora_A.weight.dtype)
 
         if offsets is None:
             # invocation sequence not found in any row -> base model only.
@@ -629,14 +631,21 @@ class ALoraLinearVariant(LoraVariant):
             # activation (offset == T), i.e. a plain LoRA forward pass. This is especially helpful for cases like
             # Multi Token Prediction where we append a fixed amount of tokens to the end.
             offset = offsets[0]
-            result[:, T - offset :, :] = result[:, T - offset :, :] + lora_B(lora_A(x[:, T - offset :, :])) * scaling
-            return result
+            if is_2d or offset == T:
+                return result + lora_B(lora_A(dropout(x))) * scaling
+
+            activation_start = T - offset
+            delta = lora_B(lora_A(dropout(x[:, activation_start:]))) * scaling
+            active = result[:, activation_start:] + delta
+            return torch.cat([result[:, :activation_start].to(active.dtype), active], dim=1)
 
         # Ragged batch: the adapter is applied to the full input and the inactive positions are zeroed
         # out. Computing the adapter only over the active positions would be cheaper in FLOPs, but needs
         # a gather and a scatter per layer, which costs more than the saved matmul work.
-        delta = lora_B(lora_A(x)) * scaling
+        delta = lora_B(lora_A(dropout(x))) * scaling
         mask = _alora_mask(offsets, T, result.device)
+        if is_2d:
+            return result + delta * mask
         return result + delta * mask.unsqueeze(-1)
 
 
@@ -648,10 +657,15 @@ def _alora_offsets_as_list(alora_offsets: Optional[list[Optional[int]]], T: int)
     found in the input (its offset is None). Otherwise, offsets are clamped to the sequence length T. Rows without a
     valid invocation sequence get an offset of 0 and stay inactive.
     """
-    if alora_offsets is None:
+    # Also treat an empty list (e.g. returned by calculate_alora_offsets when input_ids is None) as inactive,
+    # avoiding max([]) raising ValueError below.
+    if not alora_offsets:
         return None
 
-    offsets = [0 if offset is None else min(offset, T) for offset in alora_offsets]
+    # Clamp to [0, T]: calculate_alora_offsets only yields positive ints or None, but manual callers may pass
+    # non-positive values; clamping keeps offsets in the documented [0, T] range so negative values cannot
+    # bypass the `max(offsets) == 0` check or produce out-of-bounds slices (`T - offset > T`).
+    offsets = [0 if offset is None else max(0, min(offset, T)) for offset in alora_offsets]
     if max(offsets) == 0:
         return None
     return offsets
