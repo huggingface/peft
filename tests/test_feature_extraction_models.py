@@ -261,6 +261,15 @@ ALL_CONFIGS = [
         },
     ),
     (
+        PacaConfig,
+        {
+            "r": 2,
+            "task_type": "FEATURE_EXTRACTION",
+            "target_modules": None,
+            "use_rapa": True,
+        },
+    ),
+    (
         ShiraConfig,
         {
             "r": 1,

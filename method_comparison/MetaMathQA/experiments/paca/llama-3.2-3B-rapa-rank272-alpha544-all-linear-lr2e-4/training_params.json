@@ -1,0 +1,6 @@
+{
+  "optimizer_kwargs": {
+    "lr": 2e-4,
+    "weight_decay": 0.1
+  }
+}

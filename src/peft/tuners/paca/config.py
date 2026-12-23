@@ -30,11 +30,16 @@ class PacaConfig(PeftConfig):
     columns are swapped into the pretrained weight and restored right after it, so forward and backward each run a
     single GEMM, and only the `r` selected input channels are kept in memory for the backward pass.
 
+    With `use_rapa=True`, RAPA (Recursively Aligned Pathway Adaptation, https://aclanthology.org/2026.emnlp-main.2360/)
+    is used instead: a submatrix of selected rows and columns is fine-tuned, and the selected indices are aligned
+    across layers so that the trainable weights form consistent pathways through the network.
+
     Args:
         r (`int`, *optional*, defaults to `8`):
             Number of input columns (partial connections) that are fine-tuned in each targeted layer. For a weight of
             shape `(out_features, in_features)`, PaCA trains `r * out_features` parameters, the same number as the `B`
-            matrix of a LoRA adapter with rank `r`. Must not exceed `in_features`.
+            matrix of a LoRA adapter with rank `r`. Must not exceed `in_features`. With `use_rapa=True`, this is the
+            number of selected indices along the model dimension instead, see `use_rapa`.
         paca_alpha (`int`, *optional*, defaults to `8`):
             Scaling factor. The update of the selected columns is `paca_alpha / r * delta`. Like `lora_alpha`, this
             acts as a multiplier of the effective learning rate of the adapter.
@@ -57,14 +62,31 @@ class PacaConfig(PeftConfig):
         random_seed (`int`, *optional*, defaults to `None`):
             Seed used to select the partial connections. Each layer uses a different selection derived from this seed
             and the layer name. If `None`, the global torch random number generator is used. The selected indices are
-            always stored in the adapter checkpoint, so the seed is not needed to load a trained adapter.
+            always stored in the adapter checkpoint, so the seed is not needed to load a trained adapter. With
+            `use_rapa=True`, all layers use this seed (if `None`, a seed drawn from the global torch random number
+            generator), which aligns their selected indices.
         paca_indices_pattern (`dict`, *optional*):
             Optional mapping from layer names or regexp expressions to the input column indices that are fine-tuned in
             the matching layers instead of `r` randomly selected ones, for example
             `{'^model.layers.0.self_attn.q_proj': [0, 2, 4]}`. This also allows a different number of columns per
             layer. The indices of a layer must be unique and smaller than `in_features`. The scaling is `paca_alpha /
             r` with the `r` of this config in all layers, independent of the number of given indices. Targeted layers
-            that match no key use `r` randomly selected columns.
+            that match no key use `r` randomly selected columns. Cannot be used together with `use_rapa=True`.
+        use_rapa (`bool`, *optional*, defaults to `False`):
+            Enable RAPA (Recursively Aligned Pathway Adaptation, https://aclanthology.org/2026.emnlp-main.2360/).
+            Instead of `r` full columns, a submatrix of selected rows and columns of each targeted weight is
+            fine-tuned. `r` indices are selected along the shorter dimension of a weight and `int(r * long / short)`
+            along the longer one, so that the submatrix is balanced, e.g. `r x r` for the attention projections and
+            `int(r * intermediate_size / hidden_size) x r` for the MLP up projection of a Llama model. If the longer
+            dimension is the hidden size of the model config, e.g. for the key and value projections with grouped query
+            attention, `r` indices are selected along both dimensions, so that all layers select `r` indices of the
+            hidden size. No dimension gets more indices than its size. The indices of a dimension of size `n` are
+            always the first ones of the same random permutation of `range(n)`, so they are aligned across layers: the
+            output indices of one layer are the input indices of the next one, e.g. between the MLP up and down
+            projection, and the indices of the hidden (residual) dimension are the same in all layers. Thus, the
+            trainable weights form pathways that are consistent across layers and residual connections. As with PaCA,
+            only the selected input channels are kept in memory for the backward pass. `r` must not exceed the
+            `in_features` of the targeted layers.
         init_weights (`bool`, *optional*, defaults to `True`):
             If `True`, the update of the selected columns is initialized to zero, i.e. the adapted model is identical
             to the base model at initialization. Set to `False` to initialize with random values; this is only intended
@@ -158,6 +180,19 @@ class PacaConfig(PeftConfig):
             )
         },
     )
+    use_rapa: bool = field(
+        default=False,
+        metadata={
+            "help": (
+                "Enable RAPA (Recursively Aligned Pathway Adaptation, https://aclanthology.org/2026.emnlp-main.2360/). "
+                "Instead of `r` full columns, a submatrix of selected rows and columns of each targeted weight is "
+                "fine-tuned: `r` indices along the shorter dimension of a weight and `int(r * long / short)` along the "
+                "longer one, or `r` along both if the longer one is the hidden size of the model config. The indices "
+                "of a dimension of size `n` are the first ones of the same random permutation of `range(n)` in "
+                "all layers, which aligns them across layers and residual connections."
+            )
+        },
+    )
     init_weights: bool = field(
         default=True,
         metadata={
@@ -192,6 +227,8 @@ class PacaConfig(PeftConfig):
             raise ValueError("When `layers_pattern` is specified, `layers_to_transform` must also be specified. ")
         if self.r <= 0:
             raise ValueError(f"`r` should be a positive integer value but the value passed is {self.r}")
+        if self.use_rapa and self.paca_indices_pattern:
+            raise ValueError("`paca_indices_pattern` cannot be used together with `use_rapa=True`.")
         for key, indices in self.paca_indices_pattern.items():
             # the upper bound (in_features) is checked when the layer is created
             if not isinstance(indices, (list, tuple)) or not all(isinstance(i, int) for i in indices):

@@ -832,6 +832,20 @@ TEST_CASES = [
         PacaConfig,
         {"r": 2, "target_modules": ["lin0", "lin1"], "random_seed": 1, "paca_indices_pattern": {"lin0": [0, 3, 7]}},
     ),
+    # RAPA: lin0 (10 -> 20) trains a 4 x 2 submatrix and lin1 (20 -> 2) a 2 x 20 one, i.e. its whole weight
+    ("Vanilla MLP 8 RAPA", "MLP", PacaConfig, {"r": 2, "target_modules": ["lin0"], "use_rapa": True}),
+    (
+        "Vanilla MLP 9 RAPA",
+        "MLP",
+        PacaConfig,
+        {"r": 2, "target_modules": ["lin0", "lin1"], "use_rapa": True, "random_seed": 0},
+    ),
+    (
+        "Vanilla MLP 10 RAPA",
+        "MLP",
+        PacaConfig,
+        {"r": 2, "paca_alpha": 4, "target_modules": ["lin0"], "use_rapa": True, "modules_to_save": ["lin1"]},
+    ),
     ###############
     # Supertuning #
     ###############
@@ -1663,6 +1677,28 @@ MULTIPLE_ACTIVE_ADAPTERS_TEST_CASES = [
             "init_weights": False,
             "paca_indices_pattern": {"lin0": [2, 4, 7, 9]},
         },
+    ),
+    (
+        "RAPA Same",
+        "paca",
+        PacaConfig,
+        {"r": 2, "target_modules": ["lin0"], "init_weights": False, "use_rapa": True},
+        {"r": 2, "target_modules": ["lin0"], "init_weights": False, "use_rapa": True},
+    ),
+    (
+        "RAPA Different",
+        "paca",
+        PacaConfig,
+        {"r": 2, "target_modules": ["lin0"], "init_weights": False, "use_rapa": True},
+        {"r": 2, "target_modules": ["lin1"], "init_weights": False, "use_rapa": True},
+    ),
+    # a PaCA and a RAPA adapter on the same layer
+    (
+        "PaCA RAPA Mixed",
+        "paca",
+        PacaConfig,
+        {"r": 2, "target_modules": ["lin0"], "init_weights": False},
+        {"r": 2, "target_modules": ["lin0"], "init_weights": False, "use_rapa": True},
     ),
     # Check Supra (r set) here: if the hybrid works with multiple adapters, pure Super does too.
     (

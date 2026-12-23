@@ -38,6 +38,7 @@ from transformers import (
     DistilBertForSequenceClassification,
     LlamaConfig,
     LlamaForSequenceClassification,
+    PretrainedConfig,
 )
 from transformers.pytorch_utils import Conv1D
 
@@ -100,7 +101,7 @@ from peft.tuners.lora.config import AstraConfig, CordaConfig, LoraGAConfig
 from peft.tuners.lora.corda import preprocess_corda
 from peft.tuners.lora.layer import LoraLayer
 from peft.tuners.lora.loraga import preprocess_loraga
-from peft.tuners.paca.layer import PacaLayer
+from peft.tuners.paca.layer import PacaLayer, _rapa_shape
 from peft.utils import infer_device
 from peft.utils.hotswap import hotswap_adapter, prepare_model_for_compiled_hotswap
 from peft.utils.other import ModulesToSaveWrapper
@@ -3880,6 +3881,125 @@ class TestPacaInitialization:
         model = nn.Sequential(nn.Linear(16, 32)).to(self.torch_device)
         with pytest.raises(ValueError, match="must be smaller than in_features"):
             get_peft_model(model, PacaConfig(r=4, target_modules=["0"], paca_indices_pattern={"0": [3, 16]}))
+
+    def get_rapa_model(self, random_seed=42):
+        # two MLP blocks of a model with hidden size 16 and intermediate size 48
+        model = nn.Sequential(nn.Linear(16, 48), nn.Linear(48, 16), nn.Linear(16, 48), nn.Linear(48, 16))
+        config = PacaConfig(r=4, target_modules=["0", "1", "2", "3"], use_rapa=True, random_seed=random_seed)
+        return get_peft_model(model.to(self.torch_device), config)
+
+    def test_rapa_selects_balanced_submatrices(self):
+        model = self.get_rapa_model()
+        up0, down0, up1, down1 = model.base_model.model
+        # r indices along the hidden size, int(r * 48 / 16) along the intermediate size
+        for up, down in [(up0, down0), (up1, down1)]:
+            assert up.paca_delta["default"].shape == (12, 4)
+            assert up.paca_row_indices["default"].shape == (12,)
+            assert up.paca_indices["default"].shape == (4,)
+            assert down.paca_delta["default"].shape == (4, 12)
+        # the update is non-zero only in the selected submatrix
+        nn.init.ones_(up0.paca_delta["default"])
+        delta_weight = up0.get_delta_weight("default")
+        rows, cols = torch.nonzero(delta_weight, as_tuple=True)
+        assert set(rows.tolist()) == set(up0.paca_row_indices["default"].tolist())
+        assert set(cols.tolist()) == set(up0.paca_indices["default"].tolist())
+        assert len(rows) == 12 * 4
+
+    @pytest.mark.parametrize("random_seed", [42, None])
+    def test_rapa_indices_are_aligned(self, random_seed):
+        torch.manual_seed(0)
+        model = self.get_rapa_model(random_seed=random_seed)
+        up0, down0, up1, down1 = model.base_model.model
+        hidden = up0.paca_indices["default"]
+        intermediate = up0.paca_row_indices["default"]
+        # layer-wise: the output indices of the up projection are the input indices of the down projection
+        assert torch.equal(down0.paca_indices["default"], intermediate)
+        assert torch.equal(down1.paca_indices["default"], up1.paca_row_indices["default"])
+        # block-wise and global: all layers select the same indices of the hidden (residual) dimension
+        for layer in (down0, down1):
+            assert torch.equal(layer.paca_row_indices["default"], hidden)
+        assert torch.equal(up1.paca_indices["default"], hidden)
+        assert torch.equal(up1.paca_row_indices["default"], intermediate)
+
+    def test_rapa_indices_are_prefixes_of_seeded_permutation(self):
+        # The indices of a dimension of size n are the first ones of torch.randperm(n) seeded with random_seed, the
+        # same selection as the reference implementation of RAPA.
+        model = self.get_rapa_model(random_seed=42)
+        up0 = model.base_model.model[0]
+        expected_rows = torch.randperm(48, generator=torch.Generator().manual_seed(42))[:12]
+        expected_cols = torch.randperm(16, generator=torch.Generator().manual_seed(42))[:4]
+        assert up0.paca_row_indices["default"].tolist() == sorted(expected_rows.tolist())
+        assert up0.paca_indices["default"].tolist() == sorted(expected_cols.tolist())
+
+    def test_rapa_random_seed_none_is_reproducible_with_global_seed(self):
+        indices = []
+        for _ in range(2):
+            torch.manual_seed(0)
+            model = self.get_rapa_model(random_seed=None)
+            indices.append(model.base_model.model[0].paca_indices["default"].clone())
+        assert torch.equal(*indices)
+
+    def test_rapa_shape_does_not_depend_on_the_other_targeted_layers(self):
+        # the down projection of an MLP with hidden size 16 and intermediate size 48, alone and with the up projection
+        def get_layers(target_modules):
+            model = nn.Sequential(nn.Linear(16, 48), nn.Linear(48, 16)).to(self.torch_device)
+            config = PacaConfig(r=4, target_modules=target_modules, use_rapa=True, random_seed=0)
+            return get_peft_model(model, config).base_model.model
+
+        down = get_layers(["1"])[1]
+        down_with_up = get_layers(["0", "1"])[1]
+        assert down.paca_delta["default"].shape == down_with_up.paca_delta["default"].shape == (4, 12)
+        assert torch.equal(down.paca_indices["default"], down_with_up.paca_indices["default"])
+        assert torch.equal(down.paca_row_indices["default"], down_with_up.paca_row_indices["default"])
+
+    @pytest.mark.parametrize("hidden_size, shape", [(16, (4, 4)), (None, (4, 8))])
+    def test_rapa_layers_between_hidden_size_and_a_smaller_dimension_select_r_indices(self, hidden_size, shape):
+        # e.g. the key and value projections with grouped query attention, independent of the module name
+        model = nn.ModuleDict({"k_proj": nn.Linear(16, 8), "narrow_proj": nn.Linear(16, 8)}).to(self.torch_device)
+        if hidden_size is not None:
+            model.config = PretrainedConfig(hidden_size=hidden_size)
+        config = PacaConfig(r=4, target_modules=["k_proj", "narrow_proj"], use_rapa=True, random_seed=0)
+        model = get_peft_model(model, config).base_model.model
+        assert model.k_proj.paca_delta["default"].shape == model.narrow_proj.paca_delta["default"].shape == shape
+        assert torch.equal(model.k_proj.paca_indices["default"], model.narrow_proj.paca_indices["default"])
+
+    @pytest.mark.parametrize(
+        "out_features, in_features, hidden_size, shape",
+        [
+            # r indices along the shorter dimension, int(r * longer / shorter) along the longer one
+            (8192, 3072, 3072, (10, 4)),  # Llama-3.2-3B up projection: int(4 * 8192 / 3072) = 10
+            # if the longer dimension is the hidden size, r indices along both
+            (1024, 3072, 3072, (4, 4)),  # Llama-3.2-3B key projection
+            (576, 7168, 7168, (4, 4)),  # DeepSeek-V3 kv_a_proj_with_mqa
+            # the longer dimension is not the hidden size, as for the up projection
+            (32768, 512, 7168, (256, 4)),  # DeepSeek-V3 kv_b_proj: int(4 * 32768 / 512) = 256
+        ],
+    )
+    def test_rapa_shape(self, out_features, in_features, hidden_size, shape):
+        # the submatrix shapes (num_rows, num_columns) for r=4 of layers of real models, without creating these layers
+        assert _rapa_shape(out_features, in_features, 4, hidden_size) == shape
+
+    def test_rapa_r_larger_than_a_smaller_dimension_selects_all_of_it(self):
+        model = nn.ModuleDict({"k_proj": nn.Linear(8, 4)}).to(self.torch_device)
+        model.config = PretrainedConfig(hidden_size=8)
+        config = PacaConfig(r=5, target_modules=["k_proj"], init_weights=False, use_rapa=True, random_seed=0)
+        layer = get_peft_model(model, config).base_model.model.k_proj
+        assert layer.paca_delta["default"].shape == (4, 5)
+        assert layer.paca_row_indices["default"].tolist() == [0, 1, 2, 3]
+        weight = layer.get_base_layer().weight.clone()
+        layer(torch.randn(2, 8, device=self.torch_device)).sum().backward()
+        assert torch.equal(layer.get_base_layer().weight, weight)
+        assert layer.paca_delta["default"].grad is not None
+        assert torch.isfinite(layer.paca_delta["default"].grad).all()
+
+    def test_rapa_r_larger_than_in_features_raises(self):
+        model = nn.Sequential(nn.Linear(16, 8)).to(self.torch_device)
+        with pytest.raises(ValueError, match="cannot be larger than in_features"):
+            get_peft_model(model, PacaConfig(r=17, target_modules=["0"], use_rapa=True))
+
+    def test_rapa_with_indices_pattern_raises(self):
+        with pytest.raises(ValueError, match="cannot be used together with `use_rapa=True`"):
+            PacaConfig(r=4, target_modules=["0"], use_rapa=True, paca_indices_pattern={"0": [0, 1]})
 
 
 class TestNoInfiniteRecursionDeepspeed:
