@@ -529,6 +529,7 @@ class _ExpertParameterModel(nn.Module):
         return self.experts(x)
 
 
+@pytest.mark.skipif(platform.system() != "Linux", reason="Run distributed tests only on Linux")
 @pytest.mark.skipif(not dist.is_available(), reason="These tests require torch.distributed")
 @pytest.mark.skipif(
     packaging.version.parse(torch.__version__) < packaging.version.parse("2.6"), reason="DTensor requires torch >= 2.6"
