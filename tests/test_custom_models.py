@@ -96,6 +96,7 @@ from peft import (
     set_peft_model_state_dict,
 )
 from peft.tuners import lora
+from peft.tuners.lokr.layer import make_weight_cp
 from peft.tuners.lora.config import BdLoraConfig
 from peft.tuners.lora.monteclora import MontecloraSampler
 from peft.tuners.oft.layer import MultiplicativeDropoutLayer
@@ -2806,6 +2807,63 @@ class TestPeftCustomModel(PeftCommonTester):
             torch.testing.assert_close(conv_output, expected_conv, atol=1e-5, rtol=1e-4)
         else:
             assert not torch.equal(conv_output, expected_conv)
+
+    @pytest.mark.parametrize("r", [1, 2, 4])
+    @pytest.mark.parametrize("use_effective_conv2d", [False, True])
+    @pytest.mark.parametrize(
+        "conv, kron_einsum",
+        [
+            pytest.param(nn.Conv1d(16, 16, 3), "ab,cdk->acbdk", id="conv1d"),
+            pytest.param(nn.Conv1d(8, 8, 3, groups=2), "ab,cdk->acbdk", id="conv1d-groups"),
+            pytest.param(nn.Conv1d(3, 10, 1), "ab,cdk->acbdk", id="conv1d-kernel1"),
+            pytest.param(nn.Conv2d(16, 16, (3, 1)), "ab,cdkl->acbdkl", id="conv2d-kernel-3-1"),
+        ],
+    )
+    def test_lokr_conv_delta_weight_matches_kron(self, conv, kron_einsum, r, use_effective_conv2d):
+        # The delta weight of a LoKr layer must be the Kronecker product of the two factors, taken axis by axis.
+        # For Conv1d, w2 has shape (out, in, kernel_size), but make_kron only padded w1 when w2 was 4D. torch.kron
+        # then right-aligned the shapes, which mixed the kernel dimension into the channel dimensions, so the
+        # delta weight was a scrambled Kronecker product. The same code raised for r=1 with use_effective_conv2d,
+        # because the einsum in make_weight_cp returns non-standard strides in its trailing size-1 dimension,
+        # which torch.kron cannot handle.
+        #
+        # The expected delta weight is computed with an einsum instead of torch.kron, so that the check does not
+        # inherit the shape and stride handling of the function under test. The einsum equation is a parameter
+        # because it depends on the rank of the weight: Conv1d weights are 3D ("ab,cdk->acbdk", i.e. shape
+        # (out1, out2, in1, in2, kernel_size)), Conv2d weights are 4D.
+        #
+        # The parametrization covers:
+        # - r=4, and r=2 for the layers whose channels factorize into two equal parts, store w2 as a full tensor,
+        #   i.e. the scrambled delta weight. At r=1 with use_effective_conv2d=False, w2 is a product of two
+        #   matrices for all layers here, which was already correct and serves as a control.
+        # - use_effective_conv2d=True with r=1 makes w2 the einsum output of make_weight_cp, i.e. a tensor with a
+        #   trailing size-1 dimension, which is the RuntimeError. Conv1d with kernel size 1 does not take this
+        #   path, since use_effective_conv2d is disabled for it; Conv2d reaches it at r=1.
+        # - Conv2d with a kernel size of (3, 1) exercises the 4D branch of make_kron, which was already correct.
+        torch.manual_seed(0)
+        model = get_peft_model(
+            nn.Sequential(conv),
+            LoKrConfig(r=r, target_modules=["0"], use_effective_conv2d=use_effective_conv2d, init_weights=False),
+        )
+        layer = model.base_model.model[0]
+        w1 = layer.lokr_w1["default"]
+        if "default" in layer.lokr_w2:
+            w2 = layer.lokr_w2["default"]
+        elif "default" in layer.lokr_t2:
+            w2 = make_weight_cp(layer.lokr_t2["default"], layer.lokr_w2_a["default"], layer.lokr_w2_b["default"])
+        else:
+            w2 = layer.lokr_w2_a["default"] @ layer.lokr_w2_b["default"]
+
+        spatial = conv.weight.shape[2:]
+        w2 = w2.reshape(w2.shape[0], -1, *spatial)
+        expected = torch.einsum(kron_einsum, w1, w2).reshape(conv.weight.shape) * layer.scaling["default"]
+
+        delta = layer.get_delta_weight("default")
+        assert delta.shape == conv.weight.shape
+        # the factors are random (init_weights=False), so the delta weight must be non-zero. An all-zero delta
+        # weight would match an all-zero reference and the comparison would prove nothing.
+        assert delta.abs().max() > 0
+        assert torch.allclose(delta, expected, atol=1e-6)
 
     @pytest.mark.parametrize("test_name, model_id, config_cls, config_kwargs", TEST_CASES)
     def test_merge_layers_after_adding_adapter(self, test_name, model_id, config_cls, config_kwargs):
