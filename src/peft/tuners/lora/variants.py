@@ -1620,6 +1620,10 @@ def _kasa_layer_regularization_loss(module: Linear, adapter_name: str, beta: flo
 
 
 class BoraLinearVariant(LoraVariant):
+    def supports_lora_conversion(self) -> bool:
+        # The magnitude vectors rescale the whole weight, so BoRA is not an additive low-rank update.
+        return False
+
     @staticmethod
     def init(module: Linear, adapter_name: str, **kwargs: Any) -> None:
         if not module.lora_magnitude_vector:
@@ -1719,6 +1723,8 @@ class BoraLinearVariant(LoraVariant):
         if base_layer.bias is not None:
             out = out + base_layer.bias
         return out.to(result.dtype)
+
+
 class BayesianLoraLinearVariant(LoraVariant):
     """
     Bayesian-LoRA variant, https://huggingface.co/papers/2601.21003.

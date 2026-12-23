@@ -32,6 +32,7 @@ At initialization, both magnitude vectors are set to the row and column norms of
 Current limitations:
 
 - BoRA only supports linear layers (`torch.nn.Linear` and `transformers.pytorch_utils.Conv1D`).
+- BoRA adapters cannot be converted to plain LoRA (`convert_to_lora`), because the magnitude vectors are not an additive low-rank update.
 - BoRA cannot be combined with `use_dora=True`.
 - The norms used to rescale the weight are treated as constants during backpropagation (as is done for DoRA).
 - Unlike DoRA, the forward pass cannot reuse the output of the base layer, since the column magnitudes rescale the input of the layer. BoRA is therefore somewhat slower than DoRA.

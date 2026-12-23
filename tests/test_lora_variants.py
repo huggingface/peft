@@ -352,6 +352,16 @@ class TestLoraVariants:
         with pytest.raises(ValueError, match="Invalid or unsupported variant combination"):
             get_peft_model(model, LoraConfig(target_modules=["0"], use_dora=True, use_bora=True))
 
+    def test_bora_unsupported_layer_raises(self):
+        model = nn.Sequential(nn.Embedding(10, 8))
+        with pytest.raises(ValueError, match="Invalid or unsupported variant combination"):
+            get_peft_model(model, LoraConfig(target_modules=["0"], use_bora=True))
+
+    def test_bora_does_not_support_lora_conversion(self):
+        model = nn.Sequential(nn.Linear(4, 6))
+        peft_model = get_peft_model(model, LoraConfig(target_modules=["0"], use_bora=True))
+        assert not peft_model.base_model.model[0].supports_lora_conversion()
+
     def test_invalid_variant_combination_raises_error(self):
         # 1. Create a config with no variants active
         config = LoraConfig()
