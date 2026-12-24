@@ -866,10 +866,10 @@ from peft import LoraConfig
 config = LoraConfig(alora_invocation_tokens=alora_invocation_tokens, task_type="CAUSAL_LM", ...)
 ```
 
-alora_invocation_tokens` is a list of integer token ids. Given a desired invocation string, this can be obtained as:
+`alora_invocation_tokens` is a list of integer token ids. Given a desired invocation string, this can be obtained as:
 ```py
 invocation_string = "placeholder"
-alora_invocation_tokens = tokenizer.encode(invocation_string, add_special_tokens=False).
+alora_invocation_tokens = tokenizer.encode(invocation_string, add_special_tokens=False)
 ```
 The tokenizer is the base model's tokenizer. Use `add_special_tokens=False` to avoid adding `SOS`/`EOS` tokens in our search string (which will most likely cause the search to fail).
 
@@ -894,7 +894,7 @@ and the goal is to train the adapter to generate a desired output.
 
 After deciding on an invocation string, get the model tokenizer and obtain `alora_invocation_tokens` as
 ```py
-alora_invocation_tokens = tokenizer.encode(invocation_string, add_special_tokens=False).
+alora_invocation_tokens = tokenizer.encode(invocation_string, add_special_tokens=False)
 ```
 
 An example inference setup is at [alora finetuning](https://github.com/huggingface/peft/blob/main/examples/alora_finetuning/alora_finetuning.py).
