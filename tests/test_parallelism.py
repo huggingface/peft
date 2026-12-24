@@ -30,7 +30,7 @@ import transformers
 from safetensors.torch import load_file as safe_load_file
 from torch import nn
 from torch.distributed.device_mesh import init_device_mesh
-from torch.distributed.tensor import DTensor
+from torch.distributed.tensor import DTensor, Replicate, Shard, distribute_tensor
 from torch.distributed.tensor.parallel import ColwiseParallel, RowwiseParallel, parallelize_module
 from transformers import AutoModelForCausalLM, Qwen3Config
 
@@ -46,11 +46,11 @@ from peft import (
 from peft.import_utils import is_transformers_dtensor_tp
 from peft.tuners.lora.layer import LoraLayer
 from peft.utils import infer_device
-from peft.utils.integrations import TpMeshDimRegistry
+from peft.utils.integrations import TpMeshDimRegistry, is_tp_or_ep_parameter, uses_local_dtensor_weights
 from peft.utils.save_and_load import _gather_state_dict_for_save
 
 from .test_custom_models import MLP
-from .testing_utils import set_init_weights_false
+from .testing_utils import require_torch_multi_gpu, set_init_weights_false
 
 
 @pytest.mark.skipif(platform.system() != "Linux", reason="Run distributed tests only on Linux")
@@ -502,6 +502,418 @@ def test_tp_mesh_dim_registry(monkeypatch):
     assert TpMeshDimRegistry.is_registered("model")
     assert TpMeshDimRegistry.is_registered("tp")
     assert not TpMeshDimRegistry.is_registered("fsdp")
+
+
+class _ExpertWeights(nn.Module):
+    def __init__(self, is_transposed, num_experts=4):
+        super().__init__()
+        self.is_transposed = is_transposed
+        shape = (num_experts, 6, 8) if is_transposed else (num_experts, 8, 6)
+        self.weight = nn.Parameter(torch.randn(shape))
+
+    def forward(self, x):
+        weight = self.weight
+        if not self.is_transposed:
+            weight = weight.transpose(-2, -1)
+        return torch.bmm(x, weight)
+
+
+class _ExpertParameterModel(nn.Module):
+    """A single expert stack for placement cases the Transformers loader cannot select."""
+
+    def __init__(self, is_transposed, num_experts=4):
+        super().__init__()
+        self.experts = _ExpertWeights(is_transposed, num_experts)
+
+    def forward(self, x):
+        return self.experts(x)
+
+
+@pytest.mark.skipif(platform.system() != "Linux", reason="Run distributed tests only on Linux")
+@pytest.mark.skipif(not dist.is_available(), reason="These tests require torch.distributed")
+@pytest.mark.skipif(
+    packaging.version.parse(torch.__version__) < packaging.version.parse("2.6"), reason="DTensor requires torch >= 2.6"
+)
+class TestExpertParameterParallelism:
+    """
+    Tests LoRA `target_parameters` on 3D MoE expert weights under tensor and expert parallelism (DTensor).
+
+    What is tested:
+    - Batched synthetic `_ExpertParameterModel` checks covering placement combinations that Qwen3-MoE's fixed
+      Transformers TP/EP plan cannot select independently: both transposed and non-transposed 3D layouts, uneven expert
+      counts (`num_experts=3`), 2D `(ep, tp)` meshes, differing per-rank RNG seeds at adapter init, and
+      singleton-submesh recomputation transitions.
+    - End-to-end tiny `Qwen3MoeForCausalLM` TP (`ep_size=1`) and TP + EP (`ep_size=2`) parity against an unsharded
+      reference (forward, backward, gradient checkpointing, save/reload with `low_cpu_mem_usage=False/True`, merge).
+
+    What is not tested here:
+    - Multi-rank FSDP + EP (`fsdp_size > 1`), which is outside this support scope (#4161).
+    - Multi-GPU CUDA tests are skipped unless >= 2 GPUs are available.
+    """
+
+    @staticmethod
+    def _run_cases(rank, init_uri, world_size, worker_fn, cases):
+        dist.init_process_group("gloo", init_method=init_uri, rank=rank, world_size=world_size)
+        try:
+            torch.set_num_threads(1)
+            for kwargs in cases:
+                with torch.random.fork_rng(devices=[]):
+                    try:
+                        worker_fn(rank=rank, **kwargs)
+                    except Exception as exc:
+                        exc.add_note(f"{worker_fn.__name__} kwargs: {kwargs!r}")
+                        raise
+        finally:
+            dist.destroy_process_group()
+
+    @classmethod
+    def _spawn_cases(cls, tmp_path, world_size, worker_fn, cases):
+        mp.spawn(
+            cls._run_cases,
+            args=((tmp_path / "dist_init").as_uri(), world_size, worker_fn, cases),
+            nprocs=world_size,
+            join=True,
+        )
+
+    @staticmethod
+    def _check_synthetic_expert(
+        *,
+        rank,
+        shard_dim,
+        is_transposed,
+        num_experts=4,
+        mesh_shape=(2,),
+        squeeze_mesh=False,
+        per_rank_seed=False,
+    ):
+        torch.manual_seed(42)
+        base = _ExpertParameterModel(is_transposed, num_experts)
+        weight = base.experts.weight.detach().clone()
+        reference_base = _ExpertParameterModel(is_transposed, num_experts)
+        reference_base.experts.weight = nn.Parameter(weight.clone())
+
+        shard_dims = shard_dim if isinstance(shard_dim, tuple) else (shard_dim,)
+        mesh_names = ("efsdp", "ep") if squeeze_mesh else tuple("ep" if dim == 0 else "tp" for dim in shard_dims)
+        mesh = init_device_mesh("cpu", mesh_shape, mesh_dim_names=mesh_names)
+        placements = [Shard(dim) if dim is not None else Replicate() for dim in shard_dims]
+        base.experts.weight = nn.Parameter(distribute_tensor(weight.clone(), mesh, placements))
+
+        config = LoraConfig(r=2, lora_alpha=2, target_parameters=["experts.weight"], init_lora_weights=False)
+        torch.manual_seed(7 + rank if per_rank_seed else 7)
+        model = get_peft_model(base, config)
+
+        if squeeze_mesh:
+            # Model the recomputation view: FSDP has dropped its size-one axis from the base, but adapter storage
+            # still uses the original mesh. Both views address the same local expert shard.
+            wrapper = base.experts
+            original = wrapper.get_param()
+            wrapper.get_base_layer().weight = nn.Parameter(
+                DTensor.from_local(
+                    original.to_local(), mesh["ep"], [Shard(0)], shape=original.shape, stride=original.stride()
+                ),
+                requires_grad=False,
+            )
+
+        torch.manual_seed(7)
+        reference = get_peft_model(reference_base, LoraConfig(**config.to_dict()))
+        x = torch.randn(num_experts, 3, 6)
+        input_dim = 1 if is_transposed else 2
+        input_placements = [
+            Shard(0) if dim == 0 else Shard(2) if dim == input_dim else Replicate() for dim in shard_dims
+        ]
+        input_mesh = mesh["ep"] if squeeze_mesh else mesh
+        distributed_x = distribute_tensor(x, input_mesh, input_placements[1:] if squeeze_mesh else input_placements)
+
+        actual = model(distributed_x).full_tensor()
+        expected = reference(x)
+        torch.testing.assert_close(actual, expected)
+
+        actual.square().sum().backward()
+        expected.square().sum().backward()
+
+        actual_params = {name: param for name, param in model.named_parameters() if "lora_" in name}
+        expected_params = {name: param for name, param in reference.named_parameters() if "lora_" in name}
+        for name, param in actual_params.items():
+            assert isinstance(param, DTensor)
+            assert param.grad is not None
+            torch.testing.assert_close(param.full_tensor(), expected_params[name])
+            torch.testing.assert_close(param.grad.full_tensor(), expected_params[name].grad)
+
+        # Distributed checkpoints keep the ordinary unsharded two-dimensional LoRA format.
+        state = get_peft_model_state_dict(model)
+        expected_state = get_peft_model_state_dict(reference)
+        assert state.keys() == expected_state.keys()
+        for name, value in state.items():
+            assert not isinstance(value, DTensor)
+            torch.testing.assert_close(value, expected_state[name])
+
+        # Clear the factors so a no-op load cannot pass the forward comparison.
+        state = {name: value.detach().clone() for name, value in state.items()}
+        with torch.no_grad():
+            for param in actual_params.values():
+                param.zero_()
+        set_peft_model_state_dict(model, state)
+        torch.testing.assert_close(model(distributed_x).full_tensor(), expected)
+
+    def test_expert_parameters_2rank(self, tmp_path):
+        # Reuse one 2-rank process group across all 1D/singleton placement cases to avoid per-case spawn overhead.
+        cases = [
+            {"shard_dim": shard_dim, "is_transposed": is_transposed}
+            for shard_dim in (None, 0, 1, 2)
+            for is_transposed in (False, True)
+        ] + [
+            {"shard_dim": 0, "is_transposed": False, "num_experts": 3},
+            {"shard_dim": 0, "is_transposed": True, "num_experts": 3},
+            {"shard_dim": (0, 0), "is_transposed": False, "mesh_shape": (1, 2), "squeeze_mesh": True},
+            {"shard_dim": (0, 0), "is_transposed": True, "mesh_shape": (1, 2), "squeeze_mesh": True},
+            # Differing per-rank RNG seeds confirm distribute_tensor(src_data_rank=0) keeps rank 0 authoritative.
+            {"shard_dim": 0, "is_transposed": True, "per_rank_seed": True},
+        ]
+        self._spawn_cases(tmp_path, world_size=2, worker_fn=self._check_synthetic_expert, cases=cases)
+
+    def test_expert_parameters_4rank_2d_mesh(self, tmp_path):
+        cases = [
+            {"shard_dim": shard_dim, "is_transposed": is_transposed, "mesh_shape": (2, 2)}
+            for shard_dim in ((0, 1), (0, 2))
+            for is_transposed in (False, True)
+        ]
+        self._spawn_cases(tmp_path, world_size=4, worker_fn=self._check_synthetic_expert, cases=cases)
+
+    @staticmethod
+    def _check_local_proxy_checkpoint(*, rank):
+        from torch.utils.checkpoint import checkpoint
+
+        from peft.tuners.lora.layer import _LoraFactorsProxy
+
+        torch.manual_seed(7)
+
+        mesh = init_device_mesh("cpu", (1, 2), mesh_dim_names=("efsdp", "ep"))
+        placements = [Shard(0), Shard(0)]
+        weight = distribute_tensor(torch.randn(4, 6, 8), mesh, placements)
+        lhs = nn.Parameter(distribute_tensor(torch.randn(4, 6, 2), mesh, placements))
+        rhs = nn.Parameter(distribute_tensor(torch.randn(4, 2, 8), mesh, placements))
+        x = torch.randn(2, 3, 6, requires_grad=True)
+
+        # Reference gradients from a single uncheckpointed local bmm.
+        expected = torch.bmm(x, weight.to_local() + 0.5 * torch.bmm(lhs.to_local(), rhs.to_local()))
+        expected.square().sum().backward()
+        expected_grads = [param.grad.full_tensor().clone() for param in (lhs, rhs)]
+        lhs.grad = rhs.grad = x.grad = None
+
+        calls = 0
+
+        def forward(local_x):
+            nonlocal calls
+            # Simulate FSDP + activation checkpointing: the initial forward sees the 2D (efsdp=1, ep) mesh,
+            # while recomputation exposes the same local shard on the 1D (ep,) submesh.
+            tensors = (weight, lhs, rhs)
+            if calls:
+                tensors = tuple(
+                    DTensor.from_local(t.to_local(), mesh["ep"], [Shard(0)], shape=t.shape, stride=t.stride())
+                    for t in tensors
+                )
+
+            calls += 1
+            base, left, right = tensors
+            return torch.bmm(local_x, _LoraFactorsProxy(left, right, 0.5, local_tensor=True)(base))
+
+        actual = checkpoint(forward, x, use_reentrant=False)
+        torch.testing.assert_close(actual, expected)
+
+        actual.square().sum().backward()
+        assert calls == 2
+        for param, expected_grad in zip((lhs, rhs), expected_grads):
+            torch.testing.assert_close(param.grad.full_tensor(), expected_grad)
+
+    def test_local_expert_proxy_checkpoint_mesh_transition(self, tmp_path):
+        self._spawn_cases(tmp_path, world_size=2, worker_fn=self._check_local_proxy_checkpoint, cases=[{}])
+
+    @staticmethod
+    def _check_transformers(rank, init_uri, kwargs):
+        """Compare a real tiny Qwen3-MoE loaded with TP/EP against the same unsharded checkpoint."""
+        from transformers.distributed import DistributedConfig
+
+        checkpoint = kwargs["checkpoint"]
+        ep_size = kwargs["ep_size"]
+        device_type = kwargs["device_type"]
+
+        # Transformers chooses the CUDA device from LOCAL_RANK, independently of torch.cuda.set_device.
+        os.environ.update(RANK=str(rank), LOCAL_RANK=str(rank), WORLD_SIZE="2")
+        if device_type == "cuda":
+            torch.cuda.set_device(rank)
+        dist.init_process_group(
+            "nccl" if device_type == "cuda" else "gloo", init_method=init_uri, rank=rank, world_size=2
+        )
+        try:
+            torch.set_num_threads(1)
+            device = torch.device(device_type, rank) if device_type == "cuda" else torch.device("cpu")
+            model_kwargs = {"dtype": torch.float32, "attn_implementation": "eager", "experts_implementation": "eager"}
+
+            base = AutoModelForCausalLM.from_pretrained(
+                checkpoint, distributed_config=DistributedConfig(tp_size=2, ep_size=ep_size), **model_kwargs
+            )
+            config = LoraConfig(
+                r=2,
+                lora_alpha=2,
+                target_parameters=["experts.gate_up_proj", "experts.down_proj"],
+                init_lora_weights=False,
+            )
+            torch.manual_seed(7)
+            model = get_peft_model(base, config)
+
+            reference_base = AutoModelForCausalLM.from_pretrained(checkpoint, **model_kwargs).to(device)
+            torch.manual_seed(7)
+            reference = get_peft_model(reference_base, LoraConfig(**config.to_dict()))
+
+            ids = torch.tensor([[1, 2, 3, 4, 5, 6]], device=device)
+            model.train()
+            reference.train()
+
+            # 1. Verify forward logits, loss, and adapter gradients match the unsharded reference.
+            actual = model(input_ids=ids, labels=ids)
+            expected = reference(input_ids=ids, labels=ids)
+            torch.testing.assert_close(actual.logits, expected.logits, atol=2e-6, rtol=2e-5)
+            torch.testing.assert_close(actual.loss, expected.loss)
+
+            actual.loss.backward()
+            expected.loss.backward()
+            reference_params = dict(reference.named_parameters())
+
+            def assert_adapter_gradients_match():
+                for name, param in model.named_parameters():
+                    if "lora_" in name:
+                        assert param.grad is not None
+                        grad = param.grad.full_tensor() if isinstance(param.grad, DTensor) else param.grad
+                        torch.testing.assert_close(grad, reference_params[name].grad, atol=2e-6, rtol=2e-5)
+
+            assert_adapter_gradients_match()
+
+            # 2. Under EP, verify gradient checkpointing recomputation produces identical logits and gradients.
+            if ep_size > 1:
+                model.zero_grad(set_to_none=True)
+                model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+                recomputed = model(input_ids=ids, labels=ids)
+                torch.testing.assert_close(recomputed.logits, expected.logits, atol=2e-6, rtol=2e-5)
+                recomputed.loss.backward()
+                assert_adapter_gradients_match()
+                model.gradient_checkpointing_disable()
+
+            # 3. Verify distributed adapter state dicts save and reload in the ordinary unsharded layout.
+            state, expected_state = get_peft_model_state_dict(model), get_peft_model_state_dict(reference)
+            assert state.keys() == expected_state.keys()
+            for name, value in state.items():
+                assert not isinstance(value, DTensor)
+                # Distributed checkpoints are gathered onto CPU; compare portable values, not devices.
+                torch.testing.assert_close(value.cpu(), expected_state[name].cpu())
+
+            adapter_dir = os.path.join(checkpoint, "adapter")
+            model.save_pretrained(adapter_dir, is_main_process=rank == 0)
+            dist.barrier()
+
+            for low_cpu_mem_usage in (False, True):
+                restored_base = AutoModelForCausalLM.from_pretrained(
+                    checkpoint, distributed_config=DistributedConfig(tp_size=2, ep_size=ep_size), **model_kwargs
+                )
+                restored = PeftModel.from_pretrained(
+                    restored_base,
+                    adapter_dir,
+                    adapter_name="restored",
+                    is_trainable=True,
+                    low_cpu_mem_usage=low_cpu_mem_usage,
+                )
+                torch.testing.assert_close(restored(input_ids=ids).logits, expected.logits, atol=2e-6, rtol=2e-5)
+
+            # 4. Verify merging and unmerging into the sharded expert weights preserves outputs.
+            model.merge_adapter()
+            torch.testing.assert_close(model(input_ids=ids).logits, expected.logits, atol=2e-6, rtol=2e-5)
+            model.unmerge_adapter()
+            torch.testing.assert_close(model(input_ids=ids).logits, expected.logits, atol=2e-6, rtol=2e-5)
+        finally:
+            dist.destroy_process_group()
+
+    @staticmethod
+    def _save_base(path):
+        from transformers import Qwen3MoeConfig, Qwen3MoeForCausalLM
+
+        torch.manual_seed(42)
+        config = Qwen3MoeConfig(
+            hidden_size=16,
+            intermediate_size=32,
+            moe_intermediate_size=8,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            head_dim=8,
+            num_experts=4,
+            num_experts_per_tok=2,
+            vocab_size=32,
+        )
+        Qwen3MoeForCausalLM(config).save_pretrained(path)
+
+    @pytest.mark.skipif(
+        packaging.version.parse(transformers.__version__) < packaging.version.parse("5.19"),
+        reason="DistributedConfig expert parallelism requires transformers >= 5.19",
+    )
+    @pytest.mark.skipif(torch.cuda.is_available(), reason="The CPU loader test requires a CPU accelerator runtime")
+    @pytest.mark.parametrize("ep_size", [1, 2], ids=["tp", "tp-ep"])
+    def test_transformers_experts_cpu(self, tmp_path, ep_size):
+        checkpoint = str(tmp_path / "base")
+        self._save_base(checkpoint)
+        mp.spawn(
+            self._check_transformers,
+            args=(
+                (tmp_path / "dist_init").as_uri(),
+                {"checkpoint": checkpoint, "ep_size": ep_size, "device_type": "cpu"},
+            ),
+            nprocs=2,
+        )
+
+    @pytest.mark.skipif(
+        packaging.version.parse(transformers.__version__) < packaging.version.parse("5.19"),
+        reason="DistributedConfig expert parallelism requires transformers >= 5.19",
+    )
+    @pytest.mark.multi_gpu_tests
+    @require_torch_multi_gpu
+    @pytest.mark.parametrize("ep_size", [1, 2], ids=["tp", "tp-ep"])
+    def test_transformers_experts_cuda(self, tmp_path, ep_size):
+        checkpoint = str(tmp_path / "base")
+        self._save_base(checkpoint)
+        mp.spawn(
+            self._check_transformers,
+            args=(
+                (tmp_path / "dist_init").as_uri(),
+                {"checkpoint": checkpoint, "ep_size": ep_size, "device_type": "cuda"},
+            ),
+            nprocs=2,
+        )
+
+
+def test_dtensor_expert_parallel_detection_helpers(monkeypatch):
+    class _FakeMesh:
+        def __init__(self, mesh_dim_names):
+            self.mesh_dim_names = mesh_dim_names
+
+    class _FakeDTensor(torch.Tensor):
+        pass
+
+    param = torch.zeros(2, 2).as_subclass(_FakeDTensor)
+    param.device_mesh = _FakeMesh(("fsdp",))
+    layer = nn.Linear(2, 2)
+
+    assert not is_tp_or_ep_parameter(param, layer)
+    assert not uses_local_dtensor_weights(layer, param)
+
+    # Newer Transformers EP wrappers stamp `_is_expert_parallel` without setting `_hf_tp_plan`.
+    layer._is_expert_parallel = True
+    assert is_tp_or_ep_parameter(param, layer)
+    assert uses_local_dtensor_weights(layer, param)
+
+    # Custom registered TP mesh dimension names are recognized without a Transformers plan.
+    layer._is_expert_parallel = False
+    param.device_mesh = _FakeMesh(("custom_tp",))
+    assert not is_tp_or_ep_parameter(param, layer)
+    monkeypatch.setattr(TpMeshDimRegistry, "_names", TpMeshDimRegistry._names | {"custom_tp"})
+    assert is_tp_or_ep_parameter(param, layer)
 
 
 def test_gather_plain_state_dict_preserves_tensors():

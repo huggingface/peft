@@ -54,6 +54,63 @@ class TpInfo:
     tp_size: int
 
 
+def is_dtensor(tensor: Any) -> bool:
+    """Return whether `tensor` is a PyTorch DTensor without importing `torch.distributed.tensor`."""
+    return isinstance(tensor, torch.Tensor) and getattr(tensor, "device_mesh", None) is not None
+
+
+def has_dtensor_parameters(model: nn.Module) -> bool:
+    """Return whether `model` contains any DTensor parameters."""
+    return any(is_dtensor(param) for param in model.parameters())
+
+
+def is_tp_or_ep_parameter(param: torch.Tensor, base_layer: Optional[nn.Module] = None) -> bool:
+    """Return whether `param` is a DTensor sharded for tensor or expert parallelism rather than FSDP alone."""
+    if not is_dtensor(param):
+        return False
+
+    # `DeviceMesh.mesh_dim_names` is a PyTorch DeviceMesh attribute, but can be `None` for unnamed meshes.
+    mesh_dim_names = getattr(param.device_mesh, "mesh_dim_names", None) or ()
+    if any(TpMeshDimRegistry.is_registered(name) or name == "ep" for name in mesh_dim_names):
+        return True
+
+    if base_layer is None:
+        return False
+
+    return getattr(base_layer, "_hf_tp_plan", None) is not None or getattr(base_layer, "_is_expert_parallel", False)
+
+
+def uses_local_dtensor_weights(base_layer: nn.Module, param: torch.Tensor) -> bool:
+    """Return whether Transformers' TP/EP wrapper runs `base_layer` with unwrapped local weight tensors."""
+    if not is_dtensor(param):
+        return False
+
+    # Newer Transformers EP wrappers unwrap expert parameters locally without stamping `_hf_tp_plan` on `experts`.
+    if getattr(base_layer, "_is_expert_parallel", False):
+        return True
+
+    from peft.import_utils import is_transformers_dtensor_tp
+
+    tp_plan = getattr(base_layer, "_hf_tp_plan", None)
+    if tp_plan is None or not is_transformers_dtensor_tp:
+        return False
+
+    from transformers.distributed.tensor_parallel import ALL_PARALLEL_STYLES
+
+    return ALL_PARALLEL_STYLES[tp_plan].should_use_local_tensors(base_layer)
+
+
+def dtensor_shard_like(dim: int, placement):
+    """Build a `Shard` or `_StridedShard` placement on `dim` preserving the sharding style of `placement`."""
+    from torch.distributed.tensor import Shard
+    from torch.distributed.tensor.placement_types import _StridedShard
+
+    if isinstance(placement, _StridedShard):
+        return _StridedShard(dim, split_factor=placement.split_factor)
+
+    return Shard(dim)
+
+
 # Vendored from:
 # https://github.com/huggingface/transformers/blob/4815a0a6a064214f2d8208c094464a5a6b76ca8d/src/transformers/distributed/sharding_utils.py#L321
 def dtensor_from_local_like(local_tensor: torch.Tensor, ref: torch.Tensor) -> torch.Tensor:
@@ -68,6 +125,100 @@ def dtensor_from_local_like(local_tensor: torch.Tensor, ref: torch.Tensor) -> to
         shape=ref.shape,
         stride=tuple(ref.stride()),
     )
+
+
+def dtensor_to_singleton_submesh(tensor: torch.Tensor, target_mesh: torch.distributed.DeviceMesh) -> torch.Tensor:
+    """
+    Rewrap a DTensor on a lower-dimensional submesh by dropping size-one mesh axes without moving data.
+
+    During activation-checkpoint recomputation under combined meshes (e.g. a 2D `("efsdp", "ep")` mesh where `efsdp`
+    has size 1), the recomputed base parameter can be exposed on the 1D `("ep",)` submesh while the stored adapter
+    factors still live on the original 2D mesh. Dropping size-one axes aligns the mesh metadata without any collective
+    communication or change to gradients, since both views address the same local shard.
+    """
+    from torch.distributed.tensor import DTensor
+
+    source_mesh = tensor.device_mesh
+    source_names = getattr(source_mesh, "mesh_dim_names", None)
+    target_names = getattr(target_mesh, "mesh_dim_names", None)
+    if not source_names or not target_names or any(name not in source_names for name in target_names):
+        raise ValueError(
+            f"Cannot project DTensor from mesh dimensions {source_names!r} onto {target_names!r}: both meshes must be "
+            "named and every target dimension must exist in the source mesh. Ensure adapter factors and the base "
+            "parameter share compatible named DeviceMeshes."
+        )
+
+    retained_dims = [source_names.index(name) for name in target_names]
+    dropped_dims = [
+        (source_names[dim], source_mesh.size(dim)) for dim in range(source_mesh.ndim) if dim not in retained_dims
+    ]
+    if source_mesh[target_names] != target_mesh or any(size != 1 for _, size in dropped_dims):
+        raise ValueError(
+            f"Cannot project DTensor from mesh {source_mesh} onto {target_mesh}: only size-1 mesh dimensions can be "
+            f"dropped without redistribution, got dropped dimensions {dropped_dims}. This typically indicates an "
+            "unsupported multi-rank mesh transition (for example, FSDP + EP with fsdp_size > 1)."
+        )
+
+    return DTensor.from_local(
+        tensor.to_local(),
+        target_mesh,
+        [tensor.placements[dim] for dim in retained_dims],
+        shape=tensor.shape,
+        stride=tensor.stride(),
+    )
+
+
+def align_dtensor_low_rank_factors(
+    target: torch.Tensor, lhs: torch.Tensor, rhs: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """
+    Redistribute batched two-factor low-rank DTensor adapters `(lhs, rhs)` to match a 3D `target` DTensor.
+
+    Intended for low-rank methods that represent a 3D weight update as a batched matrix product `lhs @ rhs` (such as
+    LoRA targeting 3D MoE expert stacks). Expected shapes:
+    - `target`: `(batch, rows, cols)` (e.g. `(experts, in_features, out_features)`)
+    - `lhs`: `(batch, rows, rank)` — shares `dim=0` (`batch`) and `dim=1` (`rows`) with `target`
+    - `rhs`: `(batch, rank, cols)` — shares `dim=0` (`batch`) and `dim=2` (`cols`) with `target`
+
+    Neither factor is sharded along its contraction (`rank`) axis: a `target` column shard (`dim=2`) is replicated on
+    `lhs` (whose dim 2 is `rank`), and a `target` row shard (`dim=1`) is replicated on `rhs` (whose dim 1 is `rank`).
+    """
+    from torch.distributed.tensor import Replicate, Shard
+    from torch.distributed.tensor.placement_types import _StridedShard
+
+    mesh = target.device_mesh
+    if lhs.device_mesh != mesh:
+        # During activation-checkpoint recomputation, `target` may be exposed on a submesh after a size-one axis is
+        # dropped while the stored adapter factors still carry that singleton axis.
+        lhs = dtensor_to_singleton_submesh(lhs, mesh)
+        rhs = dtensor_to_singleton_submesh(rhs, mesh)
+
+    def placements_replicating_dim(dim: int):
+        return [
+            Replicate() if isinstance(p, (Shard, _StridedShard)) and p.dim == dim else p for p in target.placements
+        ]
+
+    lhs = lhs.redistribute(mesh, placements_replicating_dim(2))
+    rhs = rhs.redistribute(mesh, placements_replicating_dim(1))
+    return lhs, rhs
+
+
+def dtensor_to_local_matmul_operand(factor: torch.Tensor, other: torch.Tensor) -> torch.Tensor:
+    """
+    Convert one factor of a two-factor low-rank DTensor matmul (`lhs @ rhs`) to a local tensor for backward parity.
+
+    When a local kernel computes `lhs_local @ rhs_local`, if `factor` is replicated along a mesh axis where `other` is
+    sharded, each rank only computes the gradient contribution from its local shard of `other`. Marking those axes as
+    `Partial()` tells DTensor autograd to sum the partial gradients across ranks during backward.
+    """
+    from torch.distributed.tensor import Partial, Replicate, Shard
+    from torch.distributed.tensor.placement_types import _StridedShard
+
+    grad_placements = [
+        Partial() if isinstance(p, Replicate) and isinstance(q, (Shard, _StridedShard)) else p
+        for p, q in zip(factor.placements, other.placements)
+    ]
+    return factor.to_local(grad_placements=grad_placements)
 
 
 def check_deepspeed_zero3_enabled() -> bool:
