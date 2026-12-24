@@ -540,8 +540,8 @@ class TestExpertParameterParallelism:
 
     What is tested:
     - Batched synthetic `_ExpertParameterModel` checks covering placement combinations that Qwen3-MoE's fixed
-      Transformers TP/EP plan cannot select independently: both transposed and non-transposed 3D layouts, uneven
-      expert counts (`num_experts=3`), 2D `(ep, tp)` meshes, differing per-rank RNG seeds at adapter init, and
+      Transformers TP/EP plan cannot select independently: both transposed and non-transposed 3D layouts, uneven expert
+      counts (`num_experts=3`), 2D `(ep, tp)` meshes, differing per-rank RNG seeds at adapter init, and
       singleton-submesh recomputation transitions.
     - End-to-end tiny `Qwen3MoeForCausalLM` TP (`ep_size=1`) and TP + EP (`ep_size=2`) parity against an unsharded
       reference (forward, backward, gradient checkpointing, save/reload with `low_cpu_mem_usage=False/True`, merge).

@@ -131,10 +131,10 @@ def dtensor_to_singleton_submesh(tensor: torch.Tensor, target_mesh: torch.distri
     """
     Rewrap a DTensor on a lower-dimensional submesh by dropping size-one mesh axes without moving data.
 
-    During activation-checkpoint recomputation under combined meshes (e.g. a 2D `("efsdp", "ep")` mesh where
-    `efsdp` has size 1), the recomputed base parameter can be exposed on the 1D `("ep",)` submesh while the stored
-    adapter factors still live on the original 2D mesh. Dropping size-one axes aligns the mesh metadata without any
-    collective communication or change to gradients, since both views address the same local shard.
+    During activation-checkpoint recomputation under combined meshes (e.g. a 2D `("efsdp", "ep")` mesh where `efsdp`
+    has size 1), the recomputed base parameter can be exposed on the 1D `("ep",)` submesh while the stored adapter
+    factors still live on the original 2D mesh. Dropping size-one axes aligns the mesh metadata without any collective
+    communication or change to gradients, since both views address the same local shard.
     """
     from torch.distributed.tensor import DTensor
 
@@ -177,8 +177,8 @@ def align_dtensor_low_rank_factors(
     Intended for low-rank methods that represent a 3D weight update as a batched matrix product `lhs @ rhs` (such as
     LoRA targeting 3D MoE expert stacks). Expected shapes:
     - `target`: `(batch, rows, cols)` (e.g. `(experts, in_features, out_features)`)
-    - `lhs`:    `(batch, rows, rank)` — shares `dim=0` (`batch`) and `dim=1` (`rows`) with `target`
-    - `rhs`:    `(batch, rank, cols)` — shares `dim=0` (`batch`) and `dim=2` (`cols`) with `target`
+    - `lhs`: `(batch, rows, rank)` — shares `dim=0` (`batch`) and `dim=1` (`rows`) with `target`
+    - `rhs`: `(batch, rank, cols)` — shares `dim=0` (`batch`) and `dim=2` (`cols`) with `target`
 
     Neither factor is sharded along its contraction (`rank`) axis: a `target` column shard (`dim=2`) is replicated on
     `lhs` (whose dim 2 is `rank`), and a `target` row shard (`dim=1`) is replicated on `rhs` (whose dim 1 is `rank`).
