@@ -5480,6 +5480,63 @@ class TestPeftCustomModel(PeftCommonTester):
 
         assert loaded.base_model.model.norm.modules_to_save["default"].num_batches_tracked.item() == 7
 
+    def test_ignore_mismatched_sizes_rank_2_into_rank_1_lora(self):
+        # Regression test for #4385: a non-quantized LoRA weight with shape (out, 1) must not be mistaken for a
+        # packed 4-bit parameter when loading a rank-2 checkpoint with shape (out, 2).
+        def make(rank):
+            base = nn.Sequential(nn.Linear(10, 20))
+            return get_peft_model(base, LoraConfig(r=rank, target_modules=["0"]))
+
+        target = make(1)
+        source_sd = get_peft_model_state_dict(make(2))
+        with pytest.warns(UserWarning, match="lora_B.default.weight"):
+            incompatible = set_peft_model_state_dict(target, source_sd, ignore_mismatched_sizes=True)
+
+        assert "base_model.model.0.lora_A.default.weight" in incompatible.missing_keys
+        assert "base_model.model.0.lora_B.default.weight" in incompatible.missing_keys
+
+    @pytest.mark.parametrize("storage_dtype", [torch.uint8, torch.bfloat16, torch.float32])
+    def test_find_mismatched_keys_packed_4bit_storage_dtypes(self, storage_dtype):
+        # Regression test for #4385: preserve the packed 4-bit exemption across supported storage dtypes while
+        # still flagging genuine size mismatches and ordinary floating-point parameters.
+        from peft.utils.save_and_load import _find_mismatched_keys
+
+        class Params4bit(nn.Parameter):
+            def __new__(cls, data, quant_storage):
+                param = super().__new__(cls, data, requires_grad=False)
+                param.quant_storage = quant_storage
+                return param
+
+        num_bytes = torch.empty((), dtype=storage_dtype).element_size()
+        packed_numel = 8  # represents 8 * 2 * num_bytes unpacked 4-bit elements
+        unpacked_numel = packed_numel * 2 * num_bytes
+
+        class DummyModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.qweight = Params4bit(torch.zeros((packed_numel, 1), dtype=storage_dtype), storage_dtype)
+                self.regular = nn.Parameter(torch.zeros((20, 1), dtype=torch.float32))
+
+        model = DummyModel()
+
+        # Valid unpacked checkpoint tensor for Params4bit is preserved (not flagged as mismatched)
+        sd_valid = {"qweight": torch.zeros((unpacked_numel // 4, 4), dtype=torch.float32)}
+        filtered, mismatched = _find_mismatched_keys(model, sd_valid, ignore_mismatched_sizes=True)
+        assert mismatched == []
+        assert "qweight" in filtered
+
+        # Genuine mismatch on Params4bit is still flagged
+        sd_bad_qweight = {"qweight": torch.zeros((unpacked_numel + 4,), dtype=torch.float32)}
+        filtered, mismatched = _find_mismatched_keys(model, sd_bad_qweight, ignore_mismatched_sizes=True)
+        assert len(mismatched) == 1 and mismatched[0][0] == "qweight"
+        assert "qweight" not in filtered
+
+        # Ordinary floating-point (20, 1) parameter vs (20, 2) checkpoint is flagged as mismatched
+        sd_regular = {"regular": torch.zeros((20, 2), dtype=torch.float32)}
+        filtered, mismatched = _find_mismatched_keys(model, sd_regular, ignore_mismatched_sizes=True)
+        assert len(mismatched) == 1 and mismatched[0][0] == "regular"
+        assert "regular" not in filtered
+
     @pytest.mark.parametrize(
         "config0",
         [

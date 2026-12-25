@@ -410,6 +410,25 @@ def get_peft_model_state_dict(
     return to_return
 
 
+def _is_packed_4bit_weight_match(
+    param: torch.nn.Parameter | None,
+    target_tensor: torch.Tensor,
+    source_tensor: torch.Tensor,
+) -> bool:
+    """Return True when `param` is a packed 4-bit parameter matching the unpacked `source_tensor` size."""
+    if param is None or param.__class__.__name__ != "Params4bit":
+        return False
+    if target_tensor.ndim == 0 or target_tensor.shape[-1] != 1:
+        return False
+    if hasattr(param, "element_size"):
+        num_bytes = param.element_size()
+    elif hasattr(param, "quant_storage"):
+        num_bytes = param.quant_storage.itemsize
+    else:
+        num_bytes = 1
+    return target_tensor.numel() * 2 * num_bytes == source_tensor.numel()
+
+
 def _find_mismatched_keys(
     model: torch.nn.Module, peft_model_state_dict: dict[str, torch.Tensor], ignore_mismatched_sizes: bool = False
 ) -> tuple[dict[str, torch.Tensor], list[tuple[str, tuple[int, ...], tuple[int, ...]]]]:
@@ -418,19 +437,15 @@ def _find_mismatched_keys(
 
     mismatched = []
     state_dict = model.state_dict()
+    named_params = dict(model.named_parameters())
     for key, tensor in peft_model_state_dict.items():
         if key not in state_dict:
             continue
 
         # see https://github.com/huggingface/transformers/blob/09f9f566de83eef1f13ee83b5a1bbeebde5c80c1/src/transformers/modeling_utils.py#L3858-L3864
-        if (
-            state_dict[key].ndim > 0
-            and (state_dict[key].shape[-1] == 1)
-            and (state_dict[key].numel() * 2 == tensor.numel())
-        ):
-            # This skips size mismatches for 4-bit weights. Two 4-bit values share an 8-bit container, causing size
-            # differences. Without matching with module type or parameter type it seems like a practical way to detect
-            # valid 4bit weights.
+        if _is_packed_4bit_weight_match(named_params.get(key), state_dict[key], tensor):
+            # Two 4-bit values share each byte of a packed Params4bit container, causing expected size differences
+            # against unpacked checkpoint weights.
             continue
 
         if state_dict[key].shape != tensor.shape:
