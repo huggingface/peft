@@ -213,3 +213,8 @@ class TestEnableProbabilisticSampling:
         with pytest.raises(TypeError, match="not supported for IA3Model"):
             with enable_probabilistic_sampling(model):
                 pass
+
+
+def test_bayesian_lora_with_lora_bias_raises():
+    with pytest.raises(ValueError, match="lora_bias=True is not supported for Bayesian-LoRA"):
+        LoraConfig(target_modules=["lin0"], lora_bias=True, bayesian_lora_config=BayesianLoraConfig())
