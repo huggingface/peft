@@ -624,6 +624,40 @@ class TestDoraCaching:
         assert torch.allclose(cached_result_permanent, dora_result, atol=atol, rtol=rtol)
         DoraCaching()(enabled=False)
 
+    def test_dora_cache_cleared_on_state_dict_load_and_to(self):
+        from peft import get_peft_model_state_dict, set_peft_model_state_dict
+
+        torch.manual_seed(0)
+        x = torch.randn(4, 16)
+        cfg = LoraConfig(target_modules=["0"], r=4, use_dora=True, init_lora_weights=False)
+
+        # 1. Reloading adapter weights in eval mode must invalidate _dora_cache
+        m1 = get_peft_model(nn.Sequential(nn.Linear(16, 24)), cfg).eval()
+        with torch.no_grad():
+            with DoraCaching():
+                _ = m1(x)
+            sd2 = {k: torch.randn_like(v) for k, v in get_peft_model_state_dict(m1).items()}
+            set_peft_model_state_dict(m1, sd2)
+            with DoraCaching():
+                y_cached = m1(x)
+            y_uncached = m1(x)
+        assert torch.allclose(y_cached, y_uncached, atol=1e-5, rtol=1e-5)
+
+        # 2. Moving dtype via .to() in eval mode must invalidate _dora_cache
+        m2 = get_peft_model(nn.Sequential(nn.Linear(16, 24)), cfg).eval()
+        with torch.no_grad():
+            with DoraCaching():
+                _ = m2(x)
+            m2.to(torch.bfloat16)
+            with DoraCaching():
+                y_bf16_cached = m2(x.to(torch.bfloat16))
+                cached_norm = (
+                    m2.base_model.model[0].lora_magnitude_vector["default"]._dora_cache["weight-norm-default"]
+                )
+                assert cached_norm.dtype == torch.bfloat16
+            y_bf16_uncached = m2(x.to(torch.bfloat16))
+        assert torch.allclose(y_bf16_cached, y_bf16_uncached, atol=1e-2, rtol=1e-2)
+
 
 class _TinyLinearModel(nn.Module):
     """Tiny module containing several Linear layers with common projection names."""

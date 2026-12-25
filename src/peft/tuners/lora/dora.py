@@ -82,6 +82,14 @@ class DoraLinearLayer(nn.Module):
         super().train(mode=mode)
         return self
 
+    def _apply(self, fn, recurse: bool = True):
+        self._cache_clear()
+        return super()._apply(fn, recurse=recurse)
+
+    def _load_from_state_dict(self, *args, **kwargs):
+        self._cache_clear()
+        return super()._load_from_state_dict(*args, **kwargs)
+
     @cache_decorator("weight-norm")
     def get_weight_norm(self, weight, lora_weight, scaling, adapter_name: Optional[str] = None) -> torch.Tensor:
         # calculate L2 norm of weight matrix, column-wise
