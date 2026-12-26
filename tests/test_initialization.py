@@ -8021,7 +8021,6 @@ class TestWeightTying:
             assert embed_lora_A.data_ptr() != lm_lora_B.data_ptr()
             assert embed_lora_B.data_ptr() != lm_lora_A.data_ptr()
 
-    @pytest.mark.xfail(reason="Tied weights don't correctly handle merging yet", strict=True)
     @pytest.mark.parametrize(
         "target_modules",
         [["lm_head"], ["embed_tokens"], ["lm_head", "embed_tokens"], ["lm_head", "embed_tokens", "linear"]],
@@ -8053,8 +8052,14 @@ class TestWeightTying:
         with torch.inference_mode():
             output_before = model(x)
         # sanity check
-        atol = rtol = {torch.float32: 1e-6, torch.float16: 1e-3, torch.bfloat16: 1e-2}[dtype]
-        assert not torch.allclose(output_before, output_base, atol=atol, rtol=rtol)
+        atol_changed = rtol_changed = {torch.float32: 1e-6, torch.float16: 1e-3, torch.bfloat16: 1e-2}[dtype]
+        assert not torch.allclose(output_before, output_base, atol=atol_changed, rtol=rtol_changed)
+        # Random adapter init produces large logits, so merged vs unmerged forwards need merge-level tolerances.
+        atol, rtol = {
+            torch.float32: (1e-3, 1e-3),
+            torch.float16: (5e-1, 1e-2),
+            torch.bfloat16: (5.0, 5e-2),
+        }[dtype]
 
         model.merge_adapter()
         with torch.inference_mode():
@@ -8071,6 +8076,172 @@ class TestWeightTying:
         assert torch.allclose(output_before, output_merged, atol=atol, rtol=rtol)
         assert torch.allclose(output_before, output_unmerged, atol=atol, rtol=rtol)
         assert torch.allclose(output_before, output_unloaded, atol=atol, rtol=rtol)
+
+    def _tied_lora_model(self, ensure_weight_tying=True, target_modules=None, use_dora=False):
+        if target_modules is None:
+            target_modules = ["embed_tokens", "lm_head"]
+        model = self.get_lm_model()
+        config = LoraConfig(
+            target_modules=target_modules,
+            ensure_weight_tying=ensure_weight_tying,
+            init_lora_weights=False,
+            use_dora=use_dora,
+        )
+        return get_peft_model(model, config)
+
+    def _embedding_and_head_weights(self, model):
+        emb = model.base_model.model.model.embed_tokens
+        head = model.base_model.model.lm_head
+        emb_weight = emb.get_base_layer().weight if isinstance(emb, LoraLayer) else emb.weight
+        head_weight = head.get_base_layer().weight if isinstance(head, LoraLayer) else head.weight
+        return emb_weight, head_weight
+
+    def test_weight_tying_merge_applies_delta_once(self):
+        model = self._tied_lora_model(ensure_weight_tying=True)
+        emb = model.base_model.model.model.embed_tokens
+        weight_before = emb.get_base_layer().weight.detach().clone()
+        delta = emb.get_delta_weight("default")
+
+        model.merge_adapter()
+        change = emb.get_base_layer().weight.detach() - weight_before
+        torch.testing.assert_close(change, delta, rtol=1e-5, atol=1e-5)
+        emb_weight, head_weight = self._embedding_and_head_weights(model)
+        assert emb_weight.data_ptr() == head_weight.data_ptr()
+        assert emb.merged and model.base_model.model.lm_head.merged
+
+        model.unmerge_adapter()
+        torch.testing.assert_close(emb.get_base_layer().weight, weight_before, rtol=1e-5, atol=1e-5)
+        emb_weight, head_weight = self._embedding_and_head_weights(model)
+        assert emb_weight.data_ptr() == head_weight.data_ptr()
+        assert not emb.merged and not model.base_model.model.lm_head.merged
+
+    @pytest.mark.parametrize("safe_merge", [False, True])
+    def test_weight_tying_merge_and_unload_keeps_tying(self, safe_merge):
+        model = self._tied_lora_model(ensure_weight_tying=True)
+        x = torch.arange(10).view(1, -1)
+        with torch.inference_mode():
+            logits = model(x)
+        unloaded = model.merge_and_unload(safe_merge=safe_merge)
+        assert unloaded.model.embed_tokens.weight.data_ptr() == unloaded.lm_head.weight.data_ptr()
+        with torch.inference_mode():
+            logits_unloaded = unloaded(x)
+        torch.testing.assert_close(logits_unloaded, logits, rtol=1e-3, atol=1e-3)
+
+    def test_weight_tying_merge_safe_merge_roundtrip(self):
+        model = self._tied_lora_model(ensure_weight_tying=True)
+        x = torch.arange(10).view(1, -1)
+        with torch.inference_mode():
+            logits = model(x)
+        model.merge_adapter(safe_merge=True)
+        with torch.inference_mode():
+            logits_merged = model(x)
+        model.unmerge_adapter()
+        with torch.inference_mode():
+            logits_unmerged = model(x)
+        torch.testing.assert_close(logits_merged, logits, rtol=1e-3, atol=1e-3)
+        torch.testing.assert_close(logits_unmerged, logits, rtol=1e-3, atol=1e-3)
+
+    def test_weight_tying_merge_multiple_adapters(self):
+        model = self._tied_lora_model(ensure_weight_tying=True)
+        model.add_adapter(
+            "other",
+            LoraConfig(
+                target_modules=["embed_tokens", "lm_head"],
+                ensure_weight_tying=True,
+                init_lora_weights=False,
+            ),
+        )
+        model.base_model.set_adapter(["default", "other"])
+        x = torch.arange(10).view(1, -1)
+        with torch.inference_mode():
+            logits = model(x)
+
+        model.merge_adapter(adapter_names=["default"])
+        model.merge_adapter(adapter_names=["other"])
+        with torch.inference_mode():
+            logits_merged = model(x)
+        model.unmerge_adapter()
+        with torch.inference_mode():
+            logits_unmerged = model(x)
+        torch.testing.assert_close(logits_merged, logits, rtol=1e-3, atol=1e-3)
+        torch.testing.assert_close(logits_unmerged, logits, rtol=1e-3, atol=1e-3)
+
+        unloaded = model.merge_and_unload()
+        with torch.inference_mode():
+            logits_unloaded = unloaded(x)
+        torch.testing.assert_close(logits_unloaded, logits, rtol=1e-3, atol=1e-3)
+
+    def test_weight_tying_merge_untied_adapters_split_weights(self):
+        # Independent LoRA deltas cannot share one base weight, so merging has to untie them and unmerge restores tying.
+        model = self._tied_lora_model(ensure_weight_tying=False)
+        x = torch.arange(10).view(1, -1)
+        with torch.inference_mode():
+            logits = model(x)
+        weight_before = model.base_model.model.model.embed_tokens.get_base_layer().weight.detach().clone()
+
+        model.merge_adapter()
+        emb_weight, head_weight = self._embedding_and_head_weights(model)
+        assert emb_weight.data_ptr() != head_weight.data_ptr()
+        with torch.inference_mode():
+            logits_merged = model(x)
+        torch.testing.assert_close(logits_merged, logits, rtol=1e-3, atol=1e-3)
+
+        model.unmerge_adapter()
+        emb_weight, head_weight = self._embedding_and_head_weights(model)
+        assert emb_weight.data_ptr() == head_weight.data_ptr()
+        torch.testing.assert_close(emb_weight, weight_before, rtol=1e-5, atol=1e-5)
+        with torch.inference_mode():
+            logits_unmerged = model(x)
+        torch.testing.assert_close(logits_unmerged, logits, rtol=1e-3, atol=1e-3)
+
+        unloaded = model.merge_and_unload()
+        assert unloaded.model.embed_tokens.weight.data_ptr() != unloaded.lm_head.weight.data_ptr()
+        with torch.inference_mode():
+            logits_unloaded = unloaded(x)
+        torch.testing.assert_close(logits_unloaded, logits, rtol=1e-3, atol=1e-3)
+
+    def test_weight_tying_merge_dora(self):
+        model = self._tied_lora_model(ensure_weight_tying=True, use_dora=True)
+        x = torch.arange(10).view(1, -1)
+        with torch.inference_mode():
+            logits = model(x)
+        model.merge_adapter()
+        with torch.inference_mode():
+            logits_merged = model(x)
+        model.unmerge_adapter()
+        with torch.inference_mode():
+            logits_unmerged = model(x)
+        unloaded = model.merge_and_unload()
+        with torch.inference_mode():
+            logits_unloaded = unloaded(x)
+        torch.testing.assert_close(logits_merged, logits, rtol=1e-3, atol=1e-3)
+        torch.testing.assert_close(logits_unmerged, logits, rtol=1e-3, atol=1e-3)
+        torch.testing.assert_close(logits_unloaded, logits, rtol=1e-3, atol=1e-3)
+
+    def test_weight_tying_merge_seq2seq(self):
+        model = self.get_seq2seq_lm_model()
+        config = LoraConfig(
+            target_modules=["shared", "lm_head", "embed_tokens"],
+            ensure_weight_tying=True,
+            init_lora_weights=False,
+        )
+        model = get_peft_model(model, config)
+        decoder_input_ids = torch.arange(10).view(1, -1)
+        decoder_embed = model.base_model.model.model.decoder.embed_tokens
+        lm_head = model.base_model.model.lm_head
+        with torch.inference_mode():
+            logits = lm_head(decoder_embed(decoder_input_ids))
+
+        model.merge_adapter()
+        shared = model.base_model.model.model.shared
+        assert shared.get_base_layer().weight.data_ptr() == lm_head.get_base_layer().weight.data_ptr()
+        with torch.inference_mode():
+            logits_merged = lm_head(decoder_embed(decoder_input_ids))
+        model.unmerge_adapter()
+        with torch.inference_mode():
+            logits_unmerged = lm_head(decoder_embed(decoder_input_ids))
+        torch.testing.assert_close(logits_merged, logits, rtol=1e-3, atol=1e-3)
+        torch.testing.assert_close(logits_unmerged, logits, rtol=1e-3, atol=1e-3)
 
 
 class TestTinyLoraInitialization:

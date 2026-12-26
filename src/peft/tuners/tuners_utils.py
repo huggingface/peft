@@ -756,6 +756,7 @@ class BaseTuner(nn.Module, ABC):
         safe_merge: bool = False,
         adapter_names: Optional[list[str]] = None,
     ) -> None:
+        merged_before_unload = False
         if merge:
             self._check_merge_allowed(adapter_names=adapter_names)
             if adapter_names:
@@ -763,6 +764,9 @@ class BaseTuner(nn.Module, ABC):
                 for module in self.model.modules():
                     if isinstance(module, ModulesToSaveWrapper):
                         module.check_set_adapter(adapter_names)
+            # Merge first so tied embeddings can be coordinated once, then unload the already merged layers.
+            self._merge_tuner_layers(adapter_names=adapter_names, safe_merge=safe_merge)
+            merged_before_unload = True
 
         # visit all modules except those inside tuner layers (e.g. lora_A), note that the tuner layers themselves must
         # be part of the list, as they are the ones being unloaded; a module lies inside a tuner layer if its parent
@@ -787,7 +791,7 @@ class BaseTuner(nn.Module, ABC):
                     )
                     self._replace_module(parent, target_name, unloaded_module, target)
                 elif hasattr(target, "base_layer"):
-                    if merge:
+                    if merge and not merged_before_unload:
                         target.merge(safe_merge=safe_merge, adapter_names=adapter_names)
                     self._replace_module(parent, target_name, target.get_base_layer(), target)
 
@@ -1423,6 +1427,178 @@ class BaseTuner(nn.Module, ABC):
                 if not any(p.device == meta for p in module.parameters()):
                     module.to(weight.device)
 
+    def _pending_adapters_to_merge(self, module: BaseTunerLayer, adapter_names: Optional[list[str]]) -> list[str]:
+        names = module.active_adapters if adapter_names is None else adapter_names
+        available = set(module._all_available_adapter_names())
+        merged = set(module.merged_adapters)
+        return [name for name in names if name in available and name not in merged]
+
+    def _iter_shared_weight_groups(self) -> list[list[tuple[str, nn.Module, nn.Module]]]:
+        """Group top-level modules that share the same base weight tensor.
+
+        Each entry is `(name, module, weight_holder)`, where `weight_holder` is the module that owns `.weight`. Tuner
+        internals such as `base_layer` are skipped so a wrapped embedding is counted once.
+        """
+        tuner_layer_names = {key for key, module in self.model.named_modules() if isinstance(module, BaseTunerLayer)}
+        groups: dict[tuple, list[tuple[str, nn.Module, nn.Module]]] = {}
+        for name, module in self.model.named_modules():
+            if name and _is_key_under_prefixes(name.rpartition(".")[0], tuner_layer_names):
+                continue
+            holder = module.get_base_layer() if isinstance(module, BaseTunerLayer) else module
+            weight = getattr(holder, "weight", None)
+            if not isinstance(weight, torch.Tensor) or weight.is_meta:
+                continue
+            # Sharded DTensors can report colliding local pointers, and tied embeddings are plain tensors.
+            if getattr(weight, "device_mesh", None) is not None:
+                continue
+            key = (weight.data_ptr(), tuple(weight.shape), weight.dtype, weight.device)
+            groups.setdefault(key, []).append((name, module, holder))
+        return [group for group in groups.values() if len(group) > 1]
+
+    def _aliases_share_merge_update(
+        self,
+        left: nn.Module,
+        right: nn.Module,
+        adapter_names: Optional[list[str]],
+    ) -> bool:
+        left_pending = self._pending_adapters_to_merge(left, adapter_names) if isinstance(left, BaseTunerLayer) else []
+        right_pending = (
+            self._pending_adapters_to_merge(right, adapter_names) if isinstance(right, BaseTunerLayer) else []
+        )
+        if not left_pending and not right_pending:
+            return True
+        if left_pending != right_pending:
+            return False
+        if not isinstance(left, BaseTunerLayer) or not isinstance(right, BaseTunerLayer):
+            return False
+
+        for module in (left, right):
+            variants = getattr(module, "lora_variant", None) or {}
+            if any(adapter in variants for adapter in left_pending) or not hasattr(module, "get_delta_weight"):
+                # Variants such as DoRA keep per-layer state that is not tied with the LoRA weights.
+                return False
+
+        with onload_layer(left):
+            references = {adapter: left.get_delta_weight(adapter) for adapter in left_pending}
+        with onload_layer(right):
+            for adapter in left_pending:
+                reference = references[adapter]
+                delta = right.get_delta_weight(adapter)
+                if delta.shape != reference.shape:
+                    return False
+                if delta.dtype != reference.dtype or delta.device != reference.device:
+                    delta = delta.to(device=reference.device, dtype=reference.dtype)
+                if not torch.equal(delta, reference):
+                    return False
+        return True
+
+    def _cluster_shared_weight_group(
+        self, group: list[tuple[str, nn.Module, nn.Module]], adapter_names: Optional[list[str]]
+    ) -> list[list[tuple[str, nn.Module, nn.Module]]]:
+        clusters: list[list[tuple[str, nn.Module, nn.Module]]] = []
+        for alias in group:
+            for cluster in clusters:
+                if self._aliases_share_merge_update(alias[1], cluster[0][1], adapter_names):
+                    cluster.append(alias)
+                    break
+            else:
+                clusters.append([alias])
+        return clusters
+
+    def _split_shared_weight_clusters(self, clusters: list[list[tuple[str, nn.Module, nn.Module]]]) -> None:
+        holders = [holder for cluster in clusters for _, _, holder in cluster]
+        canonical = holders[0].weight
+        # Keep the original tensor for the first cluster and give every other cluster its own copy.
+        for cluster in clusters[1:]:
+            clone = nn.Parameter(canonical.detach().clone(), requires_grad=canonical.requires_grad)
+            for _, _, holder in cluster:
+                holder.weight = clone
+        split_groups = getattr(self, "_tied_weight_split_groups", None)
+        if split_groups is None:
+            split_groups = []
+            self._tied_weight_split_groups = split_groups
+        split_groups.append(holders)
+        # After the aliases no longer share a tensor, each tuner layer has to merge and unmerge on its own.
+        followers = getattr(self, "_tied_merge_followers", None)
+        if followers:
+            for holder_group in clusters:
+                for _, module, _ in holder_group:
+                    followers.discard(id(module))
+
+    def _prepare_tied_weights_for_merge(self, adapter_names: Optional[list[str]]) -> set[int]:
+        """Coordinate merging of layers that share a base weight.
+
+        Tied embeddings store one tensor for `embed_tokens` and `lm_head`. Merging each wrapper independently would
+        apply the same update twice. Aliases that need the same merged weight keep sharing one tensor and apply the
+        update once. Aliases that need different weights receive their own copy of the tensor.
+
+        Returns:
+            The `id`s of tuner layers that must not write the shared weight themselves.
+        """
+        followers: set[int] = set()
+        for group in self._iter_shared_weight_groups():
+            pending_tuners = [
+                module
+                for _, module, _ in group
+                if isinstance(module, BaseTunerLayer) and self._pending_adapters_to_merge(module, adapter_names)
+            ]
+            if not pending_tuners:
+                continue
+
+            clusters = self._cluster_shared_weight_group(group, adapter_names)
+            if len(clusters) > 1:
+                self._split_shared_weight_clusters(clusters)
+
+            for cluster in clusters:
+                cluster_tuners = [
+                    module
+                    for _, module, _ in cluster
+                    if isinstance(module, BaseTunerLayer) and self._pending_adapters_to_merge(module, adapter_names)
+                ]
+                if len(cluster_tuners) < 2:
+                    continue
+                representative = cluster_tuners[0]
+                followers.update(id(tuner) for tuner in cluster_tuners if tuner is not representative)
+        return followers
+
+    def _mark_tied_follower_merged(self, module: BaseTunerLayer, adapter_names: Optional[list[str]]) -> None:
+        for adapter_name in self._pending_adapters_to_merge(module, adapter_names):
+            module.merged_adapters.append(adapter_name)
+
+    def _merge_tuner_layers(
+        self,
+        adapter_names: Optional[list[str]] = None,
+        safe_merge: bool = False,
+        layers: Optional[list[BaseTunerLayer]] = None,
+    ) -> None:
+        stored_followers = getattr(self, "_tied_merge_followers", None)
+        if stored_followers is None:
+            stored_followers = set()
+            self._tied_merge_followers = stored_followers
+        followers = self._prepare_tied_weights_for_merge(adapter_names)
+        stored_followers.update(followers)
+
+        if layers is None:
+            layers = [module for module in self.model.modules() if isinstance(module, BaseTunerLayer)]
+
+        # Apply the shared update first, then mark the tied aliases so a failed merge cannot leave them flagged.
+        for module in layers:
+            if id(module) in stored_followers:
+                continue
+            with onload_layer(module):
+                module.merge(adapter_names=adapter_names, safe_merge=safe_merge)
+        for module in layers:
+            if id(module) in stored_followers:
+                with onload_layer(module):
+                    self._mark_tied_follower_merged(module, adapter_names)
+
+    def _retie_split_weights(self) -> None:
+        for holders in getattr(self, "_tied_weight_split_groups", []):
+            canonical = holders[0].weight
+            for holder in holders[1:]:
+                holder.weight = canonical
+        self._tied_weight_split_groups = []
+
     def merge_adapter(self, adapter_names: Optional[list[str]] = None, safe_merge: bool = False) -> None:
         """
         This method merges the adapter layers into the base model.
@@ -1453,19 +1629,23 @@ class BaseTuner(nn.Module, ABC):
         # This is not so nice but this method here started with only adapter_names, thus putting safe_merge first would
         # be a backwards incompatible change.
         self._check_merge_allowed(adapter_names=adapter_names)
-        for module in self.model.modules():
-            if isinstance(module, BaseTunerLayer):
-                with onload_layer(module):
-                    module.merge(adapter_names=adapter_names, safe_merge=safe_merge)
+        self._merge_tuner_layers(adapter_names=adapter_names, safe_merge=safe_merge)
 
     def unmerge_adapter(self):
         """
         This method unmerges all merged adapter layers from the base model.
         """
+        followers = getattr(self, "_tied_merge_followers", set())
         for module in self.model.modules():
             if isinstance(module, BaseTunerLayer):
                 with onload_layer(module):
-                    module.unmerge()
+                    if id(module) in followers:
+                        # The shared weight was updated through the representative tied layer.
+                        module.merged_adapters.clear()
+                    else:
+                        module.unmerge()
+        self._tied_merge_followers = set()
+        self._retie_split_weights()
 
     def set_adapter(self, adapter_name: str | list[str], inference_mode: bool = False) -> None:
         """Set the active adapter(s).

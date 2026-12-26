@@ -26,7 +26,6 @@ from peft.tuners.tuners_utils import (
     BaseTunerLayer,
     _check_adapters_not_merged,
     _delete_auxiliary_adapter,
-    onload_layer,
 )
 from peft.utils import (
     TRANSFORMERS_MODELS_TO_LORA_TARGET_MODULES_MAPPING,
@@ -245,14 +244,14 @@ class MixedModel(BaseTuner):
         Nested tuner layers are merged innermost first, like in the forward pass. The inherited `unmerge_adapter`
         unmerges outermost first, which is the inverse.
         """
-        self._check_merge_allowed()
+        self._check_merge_allowed(adapter_names=adapter_names)
+        layers = []
         for name, module in self.model.named_modules():
             # nested tuner layers (the base_layer of another tuner layer) are merged as part of the outermost layer's chain
             if not isinstance(module, BaseTunerLayer) or name.endswith(".base_layer"):
                 continue
-            for layer in _get_nested_tuner_layers(module):
-                with onload_layer(layer):
-                    layer.merge(adapter_names=adapter_names, safe_merge=safe_merge)
+            layers.extend(_get_nested_tuner_layers(module))
+        self._merge_tuner_layers(adapter_names=adapter_names, safe_merge=safe_merge, layers=layers)
 
     def _unload_and_optionally_merge(
         self,
@@ -265,6 +264,12 @@ class MixedModel(BaseTuner):
             self._check_merge_allowed(adapter_names=adapter_names)
             if getattr(self.model, "quantization_method", None) == "gptq":
                 raise ValueError("Cannot merge layers when the model is gptq quantized")
+            layers = []
+            for name, module in self.model.named_modules():
+                if not isinstance(module, BaseTunerLayer) or name.endswith(".base_layer"):
+                    continue
+                layers.extend(_get_nested_tuner_layers(module))
+            self._merge_tuner_layers(adapter_names=adapter_names, safe_merge=safe_merge, layers=layers)
 
         key_list = [key for key, _ in self.model.named_modules() if not any(prefix in key for prefix in PREFIXES)]
         desc = "Unloading " + ("and merging " if merge else "") + "model"
@@ -276,9 +281,7 @@ class MixedModel(BaseTuner):
                 continue
 
             if hasattr(target, "base_layer"):
-                if merge:
-                    for layer in _get_nested_tuner_layers(target):
-                        layer.merge(safe_merge=safe_merge, adapter_names=adapter_names)
+                # Layers were already merged above so tied embeddings are updated only once.
                 self._replace_module(parent, target_name, target.get_base_layer(), target)
             elif isinstance(target, ModulesToSaveWrapper):
                 # save any additional trainable modules part of `modules_to_save`
