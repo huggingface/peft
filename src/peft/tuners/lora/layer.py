@@ -2271,54 +2271,39 @@ class MultiheadAttention(nn.Module, LoraLayer):
         for active_adapter in adapter_names:
             if active_adapter in self.lora_A.keys():
                 base_layer = self.get_base_layer()
-                orig_dtype = base_layer.out_proj.weight.dtype
+                out_proj_base = base_layer.out_proj.get_base_layer()
+                orig_dtype = out_proj_base.weight.dtype
+                # Only detach on the first merge so earlier active adapters stay
+                # attached to the autograd graph.
+                in_proj_cur = (
+                    base_layer.in_proj_weight.data.detach() if not self.merged_adapters else base_layer.in_proj_weight
+                )
+                out_proj_cur = out_proj_base.weight.data.detach() if not self.merged_adapters else out_proj_base.weight
+                delta_in = self.get_delta_weight(active_adapter).to(orig_dtype)
+                delta_out = base_layer.out_proj.get_delta_weight(active_adapter).to(orig_dtype)
+                weight_merged_in = in_proj_cur + delta_in
+                weight_merged_out = out_proj_cur + delta_out
+
                 if safe_merge:
-                    # TODO: work with separate weights
-                    # merging in_proj (nn.Parameter)
-                    orig_weight_in = base_layer.in_proj_weight.data.detach().clone()
-                    orig_weight_in += self.get_delta_weight(active_adapter).to(orig_dtype)
-                    if not torch.isfinite(orig_weight_in).all():
+                    if not torch.isfinite(weight_merged_in).all():
+                        raise ValueError(
+                            f"NaNs detected in the merged weights. The adapter {active_adapter} seems to be broken"
+                        )
+                    if not torch.isfinite(weight_merged_out).all():
                         raise ValueError(
                             f"NaNs detected in the merged weights. The adapter {active_adapter} seems to be broken"
                         )
 
-                    # merging out_proj (subclass of nn.Linear)
-                    orig_weight_out = base_layer.out_proj.weight.data.detach().clone()
-                    orig_weight_out += base_layer.out_proj.get_delta_weight(active_adapter).to(orig_dtype)
-                    if not torch.isfinite(orig_weight_out).all():
-                        raise ValueError(
-                            f"NaNs detected in the merged weights. The adapter {active_adapter} seems to be broken"
-                        )
+                del base_layer.in_proj_weight
+                base_layer.in_proj_weight = weight_merged_in
 
-                    # unregister parameter implicitly and overwrite using merged weights; gradients are computed after
-                    # forward and, thus, after unmerging (see forward()), therefore this is safe to do.
-                    del base_layer.in_proj_weight
-                    base_layer.in_proj_weight = orig_weight_in
-
-                    # Call out_proj.merge to handle lora_bias if present and mark the adapter as merged. Don't use the
-                    # merged weight though but the weight computed above.
-                    base_layer.out_proj.merge(safe_merge=True, adapter_names=[active_adapter])
-                    del base_layer.out_proj.get_base_layer().weight
-                    base_layer.out_proj.get_base_layer().weight = orig_weight_out
-                else:
-                    # merging in_proj (nn.Parameter)
-                    # TODO: work with separate weights
-                    delta_weight = self.get_delta_weight(active_adapter).to(orig_dtype)
-                    weight_merged = base_layer.in_proj_weight.data.detach() + delta_weight
-
-                    # unregister parameter implicitly and overwrite using merged weights; gradients are computed after
-                    # forward and, thus, after unmerging (see forward()), therefore this is safe to do.
-                    del base_layer.in_proj_weight
-                    base_layer.in_proj_weight = weight_merged
-
-                    # merging out_proj (subclass of nn.Linear)
-                    delta_weight = base_layer.out_proj.get_delta_weight(active_adapter).to(orig_dtype)
-                    weight_merged = base_layer.out_proj.weight.data.detach() + delta_weight
-                    # Call out_proj.merge to handle lora_bias if present and mark the adapter as merged. Don't use the
-                    # merged weight though but the weight computed above.
-                    base_layer.out_proj.merge(adapter_names=[active_adapter])
-                    del base_layer.out_proj.get_base_layer().weight
-                    base_layer.out_proj.get_base_layer().weight = weight_merged
+                # Avoid in-place `.data +=` inside out_proj.merge mutating a
+                # previously merged tensor that autograd still references.
+                if self.merged_adapters:
+                    out_proj_base.weight = out_proj_base.weight.detach().clone()
+                base_layer.out_proj.merge(safe_merge=safe_merge, adapter_names=[active_adapter])
+                del out_proj_base.weight
+                out_proj_base.weight = weight_merged_out
                 self.merged_adapters.append(active_adapter)
 
     def unmerge(self) -> None:
@@ -2344,9 +2329,12 @@ class MultiheadAttention(nn.Module, LoraLayer):
                 del base_layer.in_proj_weight
                 base_layer.register_parameter("in_proj_weight", nn.Parameter(old_weight, requires_grad=False))
 
-        # out_proj
-        base_layer.out_proj.unmerge()
+        # out_proj: clone before unmerge so Linear.unmerge's in-place `.data -=`
+        # does not overwrite the merged weight tensor saved by autograd.
         out_proj_base = base_layer.out_proj.get_base_layer()
+        if "weight" not in out_proj_base._parameters:
+            out_proj_base.weight = out_proj_base.weight.detach().clone()
+        base_layer.out_proj.unmerge()
         old_weight = out_proj_base.weight.data
         del out_proj_base.weight
         out_proj_base.register_parameter("weight", nn.Parameter(old_weight, requires_grad=False))

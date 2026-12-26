@@ -5574,6 +5574,67 @@ class TestPeftCustomModel(PeftCommonTester):
             config_kwargs={"target_modules": ["mha"], "init_lora_weights": False},
         )
 
+    @pytest.mark.parametrize("active_adapters", [["default"], ["default", "other"]])
+    def test_mha_lora_gradients(self, active_adapters):
+        # Regression test for #4383: MultiheadAttention.unmerge mutated the merged
+        # out_proj weight saved by autograd, and multi-adapter merge detached earlier adapters.
+        torch.manual_seed(0)
+
+        class TinyMHA(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.mha = nn.MultiheadAttention(8, 2, batch_first=True)
+
+            def forward(self, x):
+                return self.mha(x, x, x, need_weights=False)[0]
+
+        model = TinyMHA().double().to(self.torch_device)
+        config = LoraConfig(target_modules=["mha"], r=2, lora_alpha=4, init_lora_weights=False)
+        model = get_peft_model(model, config)
+        if len(active_adapters) > 1:
+            model.add_adapter("other", config)
+            model.base_model.set_adapter(active_adapters)
+        model.double().to(self.torch_device)
+
+        x = torch.randn(2, 4, 8, dtype=torch.float64, device=self.torch_device, requires_grad=True)
+        w_out = torch.randn(2, 4, 8, dtype=torch.float64, device=self.torch_device)
+
+        def loss_fn():
+            return (model(x) * w_out).sum()
+
+        loss_fn().backward()
+
+        mha = model.base_model.model.mha
+        out_proj = mha.get_base_layer().out_proj
+        targets = [x]
+        for adapter in active_adapters:
+            targets.extend(
+                [
+                    mha.lora_A[adapter].weight,
+                    mha.lora_B[adapter].weight,
+                    out_proj.lora_A[adapter].weight,
+                    out_proj.lora_B[adapter].weight,
+                ]
+            )
+
+        eps = 1e-6
+        for t in targets:
+            assert t.grad is not None
+            grad = t.grad.detach().clone()
+            num_grad = torch.zeros_like(t)
+            with torch.no_grad():
+                flat = t.view(-1)
+                num_flat = num_grad.view(-1)
+                for idx in range(flat.numel()):
+                    orig = flat[idx].item()
+                    flat[idx] = orig + eps
+                    l_pos = loss_fn().item()
+                    flat[idx] = orig - eps
+                    l_neg = loss_fn().item()
+                    flat[idx] = orig
+                    num_flat[idx] = (l_pos - l_neg) / (2 * eps)
+            assert torch.allclose(grad, num_grad, atol=1e-5, rtol=1e-5)
+
     def test_dora_save_and_load_remapping(self):
         # Here we test the refactor of DoRA which changed lora_magnitude_vector from a ParameterDict to a ModuleDict
         # with a DoraLayer instance. The old parameter is now the "weight" attribute of that layer. Since we want the
