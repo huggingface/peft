@@ -25,6 +25,7 @@ from torch import nn
 from peft.tuners._buffer_dict import BufferDict
 from peft.tuners.tuners_utils import BaseTunerLayer, _get_in_out_features, check_adapters_to_merge
 from peft.utils.integrations import check_deepspeed_zero3_enabled, gather_params_ctx
+from peft.utils.other import infer_device
 
 from .config import TrainableTokensConfig
 
@@ -88,8 +89,8 @@ class TrainableTokensLayer(nn.Module, BaseTunerLayer):
         ranks.
         """
         src_rank = 0
-        # right now, only CUDA is implemented
-        device = torch.device("cuda", torch.cuda.current_device())
+        device_type = infer_device()
+        device = torch.device(device_type, getattr(torch, device_type).current_device())
 
         with gather_params_ctx([weight], modifier_rank=None):
             if dist.is_available() and dist.is_initialized() and dist.get_rank() == src_rank:
@@ -244,6 +245,8 @@ class TrainableTokensLayer(nn.Module, BaseTunerLayer):
             self._check_overlapping_tokens(active_adapters)
 
             W = self.get_merged_weights(active_adapters)
+            # Functional calls bypass the base layer's Accelerate hook, which would align the input device.
+            x = x.to(W.device)
 
             # Normally it should be very clear that we're wrapping Embedding layers but there are cases, such as
             # tying weights with an LM head where the layer we wrap is a Linear layer. Therefore we must choose

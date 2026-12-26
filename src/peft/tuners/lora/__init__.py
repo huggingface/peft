@@ -20,6 +20,7 @@ from .astra import preprocess_astra
 from .config import (
     ArrowConfig,
     AstraConfig,
+    BayesianLoraConfig,
     BdLoraConfig,
     EvaConfig,
     KasaConfig,
@@ -41,6 +42,7 @@ from .model import LoraModel
 __all__ = [
     "ArrowConfig",
     "AstraConfig",
+    "BayesianLoraConfig",
     "BdLoraConfig",
     "Conv2d",
     "Conv3d",
@@ -81,6 +83,7 @@ def __getattr__(name):
 
         return Linear4bit
 
+    # TODO: Remove the lazy EETQ export in PEFT v1.2.
     if (name == "EetqLoraLinear") and is_eetq_available():
         from .eetq import EetqLoraLinear
 
