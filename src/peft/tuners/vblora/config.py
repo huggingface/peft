@@ -34,8 +34,8 @@ class VBLoRAConfig(PeftConfig):
         num_vectors (`int`):
             Number of vectors in the vector bank. Use higher values when the model size increases.
         vector_length (`int`):
-            The length of the vectors in the vector bank. The length of the vectors should be divisible by the hidden
-            dimension of the model.
+            The length of the vectors in the vector bank. The input and output dimensions of every targeted layer must
+            be divisible by this value.
         topk (`int`):
             The K value for top-K selection. A larger value of K increases the size of the saved model. In practice,
             setting K=2 typically provides the best performance and parameter efficiency. For more details, refer to
@@ -92,8 +92,8 @@ class VBLoRAConfig(PeftConfig):
     vector_length: int = field(
         default=256,
         metadata={
-            "help": "The length of the vectors in the vector bank. The length of the vectors should be divisible by "
-            "the hidden dimension of the model."
+            "help": "The length of the vectors in the vector bank. The input and output dimensions of every targeted "
+            "layer must be divisible by this value."
         },
     )
     topk: int = field(
