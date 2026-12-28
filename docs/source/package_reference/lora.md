@@ -390,6 +390,7 @@ The same logic applies to `alpha_pattern`. If you're in doubt, don't try to get 
 Use [`peft.helpers.find_kappa_target_modules`] as a one-liner to get the optimal `target_modules` for `LoraConfig`:
 
 ```python
+from transformers import AutoModelForCausalLM
 from peft import LoraConfig, get_peft_model
 from peft.helpers import find_kappa_target_modules
 
@@ -398,7 +399,7 @@ model = AutoModelForCausalLM.from_pretrained("mistralai/Mixtral-8x7B-Instruct-v0
 targets = find_kappa_target_modules(model, top_p=0.2)
 config = LoraConfig(
     target_modules=targets["target_modules"],
-    target_parameters=targets["target_parameters"] if stable_modules_dic["target_parameters"] else None,
+    target_parameters=targets["target_parameters"],
     r=64,
     lora_alpha=32,
     task_type="CAUSAL_LM",
