@@ -24,6 +24,7 @@ from collections.abc import Sequence
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, Literal, Optional, Self, Union
 
 import torch
@@ -2292,6 +2293,21 @@ class PeftModelForSequenceClassification(PeftModel):
             )
 
 
+def _refresh_alora_offsets(offsets, starts, module, args, kwargs):
+    """
+    Forward pre-hook for `generate` with aLoRA. The offsets count from the end of the forward input, but the forward
+    input is not always the whole prompt (no cache, prompt lookup, chunked prefill). Recompute them in place from the
+    position of the end of this forward input in the full sequence.
+    """
+    input_ids = kwargs.get("input_ids", args[0] if args else None)
+    if input_ids is None:
+        return
+    cache = kwargs.get(get_transformers_cache_name())
+    past_length = cache.get_seq_length() if isinstance(cache, transformers.Cache) else 0
+    end = past_length + input_ids.shape[-1]
+    offsets[:] = [None if start is None else max(end - start, 0) for start in starts]
+
+
 class PeftModelForCausalLM(PeftModel):
     """
     Peft model for causal language modeling.
@@ -2499,10 +2515,26 @@ class PeftModelForCausalLM(PeftModel):
         try:
             if not peft_config.is_prompt_learning:
                 # Adds alora_offsets to kwargs if relevant. No other changes.
+                offsets_given = kwargs.get("alora_offsets") is not None
                 kwargs = get_alora_offsets_for_generate(self, *args, **kwargs)
-                with self._enable_peft_forward_hooks(*args, **kwargs):
-                    kwargs = {k: v for k, v in kwargs.items() if k not in self.special_peft_forward_args}
-                    outputs = self.base_model.generate(*args, **kwargs)
+                refresh_handle = None
+                if not offsets_given and kwargs.get("alora_offsets") is not None:
+                    # The offsets are counted from the end of the forward input, which changes between forward calls
+                    # when generating without cache, with prompt lookup or with chunked prefill. Remember where the
+                    # invocation starts in the sequence and refresh the (shared) offsets list before each forward.
+                    input_ids = kwargs.get("input_ids", args[0] if args else None)
+                    seq_len = input_ids.shape[-1]
+                    starts = [None if o is None else seq_len - o for o in kwargs["alora_offsets"]]
+                    refresh_handle = self.get_base_model().register_forward_pre_hook(
+                        partial(_refresh_alora_offsets, kwargs["alora_offsets"], starts), with_kwargs=True
+                    )
+                try:
+                    with self._enable_peft_forward_hooks(*args, **kwargs):
+                        kwargs = {k: v for k, v in kwargs.items() if k not in self.special_peft_forward_args}
+                        outputs = self.base_model.generate(*args, **kwargs)
+                finally:
+                    if refresh_handle is not None:
+                        refresh_handle.remove()
             else:
                 outputs = self.base_model.generate(*args, **kwargs)
         except Exception:

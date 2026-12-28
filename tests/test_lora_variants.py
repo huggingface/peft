@@ -420,6 +420,33 @@ class TestActivatedLora:
                 lora_out = lora_model(X=input_ids, num_beams=2, alora_offsets=[3])
         assert "Beam search not yet supported for aLoRA." in str(e.value)
 
+    @pytest.mark.parametrize(
+        "generate_kwargs", [{"use_cache": False}, {"prompt_lookup_num_tokens": 3}, {"prefill_chunk_size": 5}]
+    )
+    def test_generate_modes_match_default_generation(self, generate_kwargs):
+        # The aLoRA offsets must stay correct when a forward pass does not see "whole prompt, then one token per
+        # step", i.e. without cache, with prompt lookup decoding and with chunked prefill.
+        model_id = "peft-internal-testing/tiny-random-LlamaForCausalLM"
+
+        with hub_online_once(model_id):
+            base_model = AutoModelForCausalLM.from_pretrained(model_id)
+        cfg = LoraConfig(
+            task_type=TaskType.CAUSAL_LM,
+            target_modules="all-linear",
+            alora_invocation_tokens=[5, 6],
+            init_lora_weights=False,
+        )
+        model = get_peft_model(base_model, cfg).eval()
+        # [40, 41] also occurs at index 1, so that prompt lookup has candidates
+        prompt = torch.tensor([[1, 40, 41, 42, 43, 44, 25, 26, 27, 28, 29, 30, 5, 6, 40, 41]])
+        kwargs = {"max_new_tokens": 4, "do_sample": False}
+
+        with torch.no_grad():
+            expected = model.generate(prompt, **kwargs)
+            output = model.generate(prompt, **kwargs, **generate_kwargs)
+
+        assert torch.equal(output, expected)
+
     def test_gradient_checkpointing_double_forward_raises(self):
         model_id = "peft-internal-testing/tiny-random-LlamaForCausalLM"
 
