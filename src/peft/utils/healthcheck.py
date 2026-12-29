@@ -135,6 +135,7 @@ def _get_environment() -> dict[str, Any]:
         "transformers_version": transformers.__version__,
         "accelerate_version": accelerate.__version__,
         "cuda_version": torch.version.cuda,
+        "hip_version": getattr(torch.version, "hip", None),
     }
 
 
