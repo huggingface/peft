@@ -14,13 +14,14 @@
 import copy
 import json
 import os
+import pickle
 import platform
 import re
 import shutil
 import tempfile
 import time
 from contextlib import contextmanager
-from dataclasses import fields
+from dataclasses import fields, replace
 from functools import partial
 from unittest.mock import MagicMock, patch
 
@@ -8827,13 +8828,62 @@ class TestMixedAdapterBatches:
     @pytest.mark.parametrize("test_name, config0, config1", MIXED_ADAPTER_TEST_CASES)
     def test_mixed_adapter_batches_length_mismatch_raises(self, test_name, config0, config1):
         mlp_peft = self.get_mlp_peft(config0, config1)
-        inputs = {
-            "X": torch.arange(90).view(-1, 10).to(self.torch_device),
-            "adapter_names": ["__base__"] * 5,  # wrong length!
-        }
+        x = torch.arange(90).view(-1, 10).to(self.torch_device)
+        adapter_names = ["__base__"] * 5
+        retry = x[: len(adapter_names)]
+        expected = mlp_peft(X=retry)
         msg = r"Length of `adapter_names` should be the same as the number of inputs, but got "
         with pytest.raises(ValueError, match=msg):
-            mlp_peft.forward(**inputs)
+            mlp_peft(X=x, adapter_names=adapter_names)
+
+        # a stale hook would skip the adapter here
+        torch.testing.assert_close(mlp_peft(X=retry), expected)
+
+    @pytest.mark.parametrize("test_name, config0, config1", MIXED_ADAPTER_TEST_CASES)
+    def test_mixed_adapter_batches_generate_error(self, test_name, config0, config1):
+        config = replace(config0, target_modules=["v_proj"], task_type=TaskType.CAUSAL_LM)
+        model = get_peft_model(get_tiny_llama(), config).eval()
+        input_ids = torch.tensor([[1, 3], [1, 4]])
+        expected = model(input_ids).logits
+
+        with pytest.raises(ValueError, match="Length of `adapter_names`"):
+            model.generate(input_ids, adapter_names=["__base__"], max_new_tokens=1, pad_token_id=0)
+
+        torch.testing.assert_close(model(input_ids).logits, expected)
+
+    @pytest.mark.parametrize("test_name, config0, config1", MIXED_ADAPTER_TEST_CASES)
+    def test_mixed_adapter_batches_pickle_active_hooks(self, test_name, config0, config1):
+        model = self.get_mlp_peft(config0, config1)
+        layer = model.get_base_model().lin0
+        num_hooks = len(layer._forward_pre_hooks)
+        with model._enable_peft_forward_hooks(adapter_names=["__base__", "adapter1"]):
+            assert len(layer._forward_pre_hooks) > num_hooks
+            pickle.dumps(model)
+
+    @pytest.mark.parametrize("tuner", ["lora", "glora", "road"])
+    def test_mixed_adapter_batches_unpickle_legacy_hook(self, tuner):
+        # the old hook path in pickle protocol 0
+        hook = pickle.loads(f"cpeft.tuners.{tuner}.model\n_adapter_names_pre_forward_hook\n.".encode())
+        names = ["__base__", "adapter1"]
+        assert hook(None, (), {}, adapter_names=names) == ((), {"adapter_names": names})
+
+    @pytest.mark.parametrize("test_name, config0, config1", MIXED_ADAPTER_TEST_CASES)
+    def test_mixed_adapter_batches_partial_registration_failure(self, test_name, config0, config1):
+        model = self.get_mlp_peft(replace(config0, target_modules=["lin0", "lin1"]), config1)
+        base = model.get_base_model()
+        x = torch.arange(20).view(2, 10).to(self.torch_device)
+        expected = model(X=x)
+
+        user_hook = MagicMock(return_value=None)
+        with base.lin0.register_forward_pre_hook(user_hook):
+            original_hooks = tuple(base.lin0._forward_pre_hooks)
+            with patch.object(base.lin1, "register_forward_pre_hook", side_effect=RuntimeError("registration failed")):
+                with pytest.raises(RuntimeError, match="registration failed"):
+                    model(X=x, adapter_names=["__base__", "adapter1"])
+
+            assert tuple(base.lin0._forward_pre_hooks) == original_hooks
+            torch.testing.assert_close(model(X=x), expected)
+            user_hook.assert_called_once()
 
     @pytest.mark.parametrize("test_name, config0, config1", MIXED_ADAPTER_TEST_CASES)
     def test_mixed_adapter_batches_training_mode_raises(self, test_name, config0, config1):

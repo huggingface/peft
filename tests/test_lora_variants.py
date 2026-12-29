@@ -415,12 +415,14 @@ class TestActivatedLora:
         lora_model.eval()
 
         input_ids = torch.tensor([[0, 1, 2, 3]])
-        with pytest.raises(ValueError) as e:
-            with torch.no_grad():
-                lora_out = lora_model(X=input_ids, num_beams=2, alora_offsets=[3])
-        assert "Beam search not yet supported for aLoRA." in str(e.value)
+        with torch.no_grad():
+            expected = lora_model(X=input_ids)
+            with pytest.raises(ValueError, match="Beam search not yet supported for aLoRA"):
+                lora_model(X=input_ids, num_beams=2, alora_offsets=[3])
+            torch.testing.assert_close(lora_model(X=input_ids), expected)
 
-    def test_gradient_checkpointing_double_forward_raises(self):
+    @pytest.mark.parametrize("use_reentrant", [True, False])
+    def test_gradient_checkpointing_double_forward_raises(self, use_reentrant):
         model_id = "peft-internal-testing/tiny-random-LlamaForCausalLM"
 
         with hub_online_once(model_id):
@@ -430,14 +432,36 @@ class TestActivatedLora:
             lora_model.train()
 
             lora_model.prepare_model_for_gradient_checkpointing(lora_model)
-            activation_checkpointing_enable(lora_model)
+            activation_checkpointing_enable(lora_model, {"use_reentrant": use_reentrant})
 
-            inputs = {"input_ids": torch.tensor([[0, 1, 2, 3]])}
+            def hook_ids():
+                return [(tuple(m._forward_pre_hooks), tuple(m._backward_hooks)) for m in lora_model.modules()]
 
-            lora_model.forward(**inputs)
+            original_hooks = hook_ids()
+            # fail after the blocks have installed their hooks
+            with patch.object(base_model.lm_head, "forward", side_effect=RuntimeError("lm_head failed")):
+                with pytest.raises(RuntimeError, match="lm_head failed"):
+                    lora_model(input_ids=torch.tensor([[0, 1, 2, 3]]))
+            assert hook_ids() == original_hooks
 
+            inputs = {"input_ids": torch.tensor([[1, 2, 0, 3]])}
+            output = lora_model(**inputs)
+            pending_hooks = hook_ids()
+            assert pending_hooks != original_hooks
             with pytest.raises(ValueError, match="Multiple invocations of PEFT forward hooks.*"):
-                lora_model.forward(**inputs)
+                lora_model(input_ids=torch.tensor([[1, 2, 3, 0]]))
+            assert hook_ids() == pending_hooks
+
+            # only the retry has an offset of 2
+            with patch.object(ALoraLinearVariant, "forward", wraps=ALoraLinearVariant.forward) as recompute:
+                output.logits.sum().backward()
+            assert recompute.called
+            for call in recompute.call_args_list:
+                assert call.kwargs["alora_offsets"] == [2]
+            assert hook_ids() == original_hooks
+
+            lora_model(**inputs).logits.sum().backward()
+            assert hook_ids() == original_hooks
 
     def test_gradient_checkpointing_dpo_doesnt_raise(self):
         model_id = "peft-internal-testing/tiny-random-LlamaForCausalLM"

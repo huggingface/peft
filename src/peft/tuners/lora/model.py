@@ -18,7 +18,7 @@ import operator
 import os
 import re
 import warnings
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from functools import cached_property, partial, reduce
 from typing import Literal, Optional, Union
@@ -36,6 +36,8 @@ from peft.import_utils import (
 from peft.tuners.tuners_utils import (
     BaseTuner,
     BaseTunerLayer,
+    _adapter_names_forward_hooks,
+    _adapter_names_pre_forward_hook,  # noqa: F401
     find_parameter_name_by_module,
     get_device_map,
     replicate_layers,
@@ -74,12 +76,6 @@ from .layer import (
 from .te import dispatch_transformer_engine
 from .torchao import dispatch_torchao
 from .tp_layer import dispatch_megatron
-
-
-def _adapter_names_pre_forward_hook(target, args, kwargs, adapter_names):
-    # pre-forward hook to inject the adapter_names argument when using mixed adapter batches inference
-    kwargs["adapter_names"] = adapter_names
-    return args, kwargs
 
 
 def _alora_offsets_pre_forward_hook(target, args, kwargs, alora_offsets):
@@ -717,63 +713,55 @@ class LoraModel(BaseTuner):
         return new_module
 
     @contextmanager
-    def _enable_peft_forward_hooks(self, *args, **kwargs):
-        # If adapter_names is passed as an argument, we inject it into the forward arguments.
-        adapter_names = kwargs.pop("adapter_names", None)
-        alora_offsets = kwargs.pop("alora_offsets", None)
+    def _alora_forward_hooks(self, alora_offsets):
+        from transformers.modeling_layers import GradientCheckpointingLayer
 
-        if adapter_names is None and alora_offsets is None:
-            # nothing to do
-            yield
-            return
-        hook_handles = []
+        pre_forward = partial(_alora_offsets_pre_forward_hook, alora_offsets=alora_offsets)
 
-        if alora_offsets is not None:
-            from transformers.modeling_layers import GradientCheckpointingLayer
+        def checkpoint_forward(module, inputs):
+            for submodule in module.modules():
+                if isinstance(submodule, LoraLayer):
+                    handle = submodule.register_forward_pre_hook(pre_forward, with_kwargs=True)
+                    module._peft_gradient_checkpointing_forward_hooks.append(handle)
 
-            for n, layer in self.named_modules():
-                # gradient checkpointing layer are executed concurrently to the 'normal' forward call
-                # (in the backward step the gradient checkpointing layer's forward will be executed again).
-                # this means that when the gradient checkpointing layer is called, the _enable_peft_forward_hooks
-                # context manager is long gone. to be consistent with the normal forward we need to register the pre
-                # hooks for this concurrent forward call as well.
-                #
-                # Note that this will lead to double application of whatever the callbacks do in normal forward.
-                # Make sure that whatever change is done, can be applied more than once without harm (idempotency).
+        def remove_checkpoint_hooks(module, *grad_output):
+            while module._peft_gradient_checkpointing_forward_hooks:
+                module._peft_gradient_checkpointing_forward_hooks.pop().remove()
+
+        with ExitStack() as hooks, ExitStack() as checkpoint_cleanup:
+            for layer in self.modules():
                 if isinstance(layer, GradientCheckpointingLayer) and layer.gradient_checkpointing:
-
-                    def forward_pre_hook(name, module, inputs, **kwargs):
-                        for submodule in module.modules():
-                            if isinstance(submodule, LoraLayer):
-                                handle = submodule.register_forward_pre_hook(
-                                    partial(_alora_offsets_pre_forward_hook, alora_offsets=kwargs["alora_offsets"]),
-                                    with_kwargs=True,
-                                )
-                                module._peft_gradient_checkpointing_forward_hooks.append(handle)
-
-                    def backward_hook(name, module, *grad_output, **kwargs):
-                        while module._peft_gradient_checkpointing_forward_hooks:
-                            module._peft_gradient_checkpointing_forward_hooks.pop().remove()
-
                     if getattr(layer, "_peft_gradient_checkpointing_forward_hooks", []):
                         raise ValueError(
                             "Multiple invocations of PEFT forward hooks before .backward() with enabled gradient "
                             "checkpointing. Disable gradient checkpointing or only call forward once per backward."
                         )
                     layer._peft_gradient_checkpointing_forward_hooks = []
-                    handle = layer.register_forward_pre_hook(partial(forward_pre_hook, n, alora_offsets=alora_offsets))
+                    checkpoint_cleanup.callback(remove_checkpoint_hooks, layer)
+                    handle = layer.register_forward_pre_hook(checkpoint_forward)
                     layer._peft_gradient_checkpointing_forward_hooks.append(handle)
-                    handle = layer.register_full_backward_hook(partial(backward_hook, n))
+                    handle = layer.register_full_backward_hook(remove_checkpoint_hooks)
                     layer._peft_gradient_checkpointing_forward_hooks.append(handle)
                 if isinstance(layer, LoraLayer):
-                    pre_forward = partial(_alora_offsets_pre_forward_hook, alora_offsets=alora_offsets)
-                    handle = layer.register_forward_pre_hook(pre_forward, with_kwargs=True)
-                    hook_handles.append(handle)
+                    hooks.enter_context(layer.register_forward_pre_hook(pre_forward, with_kwargs=True))
+
+            yield
+            # backward still needs these hooks for recomputation
+            checkpoint_cleanup.pop_all()
+
+    @contextmanager
+    def _enable_peft_forward_hooks(self, *args, **kwargs):
+        adapter_names = kwargs.pop("adapter_names", None)
+        alora_offsets = kwargs.pop("alora_offsets", None)
+
+        if adapter_names is None and alora_offsets is None:
+            yield
+            return
+
         num_beams = kwargs.get("num_beams", None)
         uses_beam_search = isinstance(num_beams, int) and (num_beams > 1)
-        if uses_beam_search:
-            if alora_offsets is not None:
-                raise ValueError("Beam search not yet supported for aLoRA.")
+        if uses_beam_search and alora_offsets is not None:
+            raise ValueError("Beam search not yet supported for aLoRA.")
         if adapter_names is not None:
             if self.training:
                 raise ValueError("Cannot pass `adapter_names` when the model is in training mode.")
@@ -803,28 +791,15 @@ class LoraModel(BaseTuner):
                 # encoder part. Further below, the original argument is thus restored for the encoder.
                 adapter_names = [n for n in adapter_names for _ in range(kwargs["num_beams"])]
 
-            for module in self.modules():
-                if isinstance(module, (LoraLayer, AuxiliaryTrainingWrapper)):
-                    pre_forward = partial(_adapter_names_pre_forward_hook, adapter_names=adapter_names)
-                    handle = module.register_forward_pre_hook(pre_forward, with_kwargs=True)
-                    hook_handles.append(handle)
-
-            encoder = _get_encoder(self.model)
-            if uses_beam_search and (encoder is not None):
-                # For encoder-decoder models, even when applying beam search, the encoder part of the model should not use
-                # the extended adapter_names. This is because the encoder still uses the original, non-extended samples.
-                for module in encoder.modules():
-                    if isinstance(module, (LoraLayer, AuxiliaryTrainingWrapper)):
-                        # Add another hook to overwrite the kwargs with the original adapter names -- this is easier than
-                        # trying to exclude the encoder.
-                        pre_forward = partial(_adapter_names_pre_forward_hook, adapter_names=original_adapter_names)
-                        handle = module.register_forward_pre_hook(pre_forward, with_kwargs=True)
-                        hook_handles.append(handle)
-
-        yield
-
-        for handle in hook_handles:
-            handle.remove()
+        with ExitStack() as hooks:
+            if alora_offsets is not None:
+                hooks.enter_context(self._alora_forward_hooks(alora_offsets))
+            if adapter_names is not None:
+                layer_types = (LoraLayer, AuxiliaryTrainingWrapper)
+                hooks.enter_context(_adapter_names_forward_hooks(self, layer_types, adapter_names))
+                if uses_beam_search and (encoder := _get_encoder(self.model)) is not None:
+                    hooks.enter_context(_adapter_names_forward_hooks(encoder, layer_types, original_adapter_names))
+            yield
 
     def _check_merge_allowed(self, adapter_names: Optional[list[str]] = None):
         """Verify that the configuration supports merging.

@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import operator
 from contextlib import contextmanager
-from functools import partial
 
 from torch import nn
 
@@ -23,17 +22,13 @@ from peft.import_utils import is_bnb_4bit_available, is_bnb_available
 from peft.tuners.road.config import RoadConfig
 from peft.tuners.tuners_utils import (
     BaseTuner,
+    _adapter_names_forward_hooks,
+    _adapter_names_pre_forward_hook,  # noqa: F401
     get_device_map,
 )
 from peft.utils import TRANSFORMERS_MODELS_TO_ROAD_TARGET_MODULES_MAPPING
 
 from .layer import RoadLayer, dispatch_default
-
-
-def _adapter_names_pre_forward_hook(target, args, kwargs, adapter_names):
-    # pre-forward hook to inject the adapter_names argument when using mixed adapter batches inference
-    kwargs["adapter_names"] = adapter_names
-    return args, kwargs
 
 
 class RoadModel(BaseTuner):
@@ -138,16 +133,6 @@ class RoadModel(BaseTuner):
         if unexpected_adapters:
             raise ValueError(f"Trying to infer with non-existing adapter(s): {', '.join(sorted(unexpected_adapters))}")
 
-        hook_handles = []
-        for module in self.modules():
-            if isinstance(module, RoadLayer):
-                pre_forward = partial(_adapter_names_pre_forward_hook, adapter_names=adapter_names)
-                handle = module.register_forward_pre_hook(pre_forward, with_kwargs=True)
-                hook_handles.append(handle)
-
         # TODO LoRA also has hooks for beam search, ignore this for now
-
-        yield
-
-        for handle in hook_handles:
-            handle.remove()
+        with _adapter_names_forward_hooks(self, RoadLayer, adapter_names):
+            yield

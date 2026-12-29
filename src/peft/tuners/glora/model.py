@@ -13,22 +13,21 @@
 # limitations under the License.
 
 from contextlib import contextmanager
-from functools import partial
 from typing import Any
 
 from torch import nn
 
 from peft.tuners.glora.layer import GloraLayer
-from peft.tuners.tuners_utils import BaseTuner, BaseTunerLayer
+from peft.tuners.tuners_utils import (
+    BaseTuner,
+    BaseTunerLayer,
+    _adapter_names_forward_hooks,
+    _adapter_names_pre_forward_hook,  # noqa: F401
+)
 from peft.utils import TRANSFORMERS_MODELS_TO_GLORA_TARGET_MODULES_MAPPING
 
 from .config import GloraConfig
 from .layer import GloraLinear
-
-
-def _adapter_names_pre_forward_hook(target, args, kwargs, adapter_names):
-    kwargs["adapter_names"] = adapter_names
-    return args, kwargs
 
 
 class GloraModel(BaseTuner):
@@ -102,14 +101,5 @@ class GloraModel(BaseTuner):
         if unexpected_adapters:
             raise ValueError(f"Trying to infer with non-existing adapter(s): {', '.join(sorted(unexpected_adapters))}")
 
-        hook_handles = []
-        for module in self.modules():
-            if isinstance(module, GloraLayer):
-                pre_forward = partial(_adapter_names_pre_forward_hook, adapter_names=adapter_names)
-                handle = module.register_forward_pre_hook(pre_forward, with_kwargs=True)
-                hook_handles.append(handle)
-
-        yield
-
-        for handle in hook_handles:
-            handle.remove()
+        with _adapter_names_forward_hooks(self, GloraLayer, adapter_names):
+            yield

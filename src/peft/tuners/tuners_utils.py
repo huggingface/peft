@@ -21,7 +21,8 @@ import textwrap
 import warnings
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
+from functools import partial
 from typing import Any, Optional, Union, overload
 
 import torch
@@ -71,6 +72,23 @@ warn_msg_weight_tying = (
     "Check the discussion here: https://github.com/huggingface/peft/issues/2777"
 )
 _torch_supports_distributed = torch.distributed.is_available()
+
+
+def _adapter_names_pre_forward_hook(module, args, kwargs, adapter_names):
+    kwargs["adapter_names"] = adapter_names
+    return args, kwargs
+
+
+@contextmanager
+def _adapter_names_forward_hooks(model, layer_cls, adapter_names):
+    """Pass per-sample adapter names to matching layers for the duration of a forward or generate call"""
+    pre_forward = partial(_adapter_names_pre_forward_hook, adapter_names=adapter_names)
+
+    with ExitStack() as hooks:
+        for module in model.modules():
+            if isinstance(module, layer_cls):
+                hooks.enter_context(module.register_forward_pre_hook(pre_forward, with_kwargs=True))
+        yield
 
 
 @contextmanager
