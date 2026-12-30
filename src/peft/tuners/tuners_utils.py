@@ -532,25 +532,55 @@ class BaseTuner(nn.Module, ABC):
                 continue
             p.requires_grad = False
 
-        for active_adapter in self.active_adapters:
-            bias = getattr(self.peft_config[active_adapter], "bias", "none")
-            if bias == "none":
-                continue
-
-            if bias == "all":
-                for n, p in model.named_parameters():
-                    if (n == "bias") or n.endswith(".bias"):
-                        p.requires_grad = True
-            elif bias.endswith("_only"):  # e.g. "lora_only" or "boft_only"
-                for m in model.modules():
-                    if isinstance(m, self.tuner_layer_cls) and hasattr(m, "bias") and m.bias is not None:
-                        m.bias.requires_grad = True
-            else:
-                raise NotImplementedError(f"Requested bias: {bias}, is not implemented.")
+        inference_mode = any(
+            getattr(self.peft_config[adapter_name], "inference_mode", False)
+            for adapter_name in self.active_adapters
+            if adapter_name in self.peft_config
+        )
+        self._set_shared_base_bias_trainability(model, self.active_adapters, inference_mode=inference_mode)
 
         for module in model.modules():
             if isinstance(module, self.tuner_layer_cls):
                 module._freeze_non_trainable_peft_weights()
+
+    def _set_shared_base_bias_trainability(
+        self, model: nn.Module, adapter_names: str | list[str], inference_mode: bool = False
+    ) -> None:
+        """Synchronize shared base-model bias trainability with the active adapters' `bias` config."""
+        if isinstance(adapter_names, str):
+            adapter_names = [adapter_names]
+
+        adapter_prefixes = _get_tuner_state_dict_key_prefixes(model)
+        aux_module_names = {n for n, m in model.named_modules() if isinstance(m, AuxiliaryTrainingWrapper)}
+        shared_bias_params = {
+            n: p
+            for n, p in model.named_parameters()
+            if (n == "bias" or n.endswith(".bias"))
+            and not _is_key_under_prefixes(remove_torch_wrapper_names(n), adapter_prefixes)
+            and not _is_key_under_prefixes(n, aux_module_names)
+        }
+
+        for p in shared_bias_params.values():
+            p.requires_grad = False
+        if inference_mode:
+            return
+
+        shared_bias_ids = {id(p) for p in shared_bias_params.values()}
+        for adapter_name in adapter_names:
+            bias = getattr(self.peft_config[adapter_name], "bias", "none")
+            if bias == "none":
+                continue
+
+            if bias == "all":
+                for p in shared_bias_params.values():
+                    p.requires_grad = True
+            elif bias.endswith("_only"):  # e.g. "lora_only" or "boft_only"
+                for m in model.modules():
+                    if isinstance(m, BaseTunerLayer) and hasattr(m, "bias") and m.bias is not None:
+                        if id(m.bias) in shared_bias_ids:
+                            m.bias.requires_grad = True
+            else:
+                raise NotImplementedError(f"Requested bias: {bias}, is not implemented.")
 
     def _get_adapter_modules_training(self, model: nn.Module) -> list[tuple[nn.Module, bool]]:
         """Return `(adapter_module, training)` pairs for adapter-owned module roots in `model`.
@@ -1479,6 +1509,7 @@ class BaseTuner(nn.Module, ABC):
         set_adapter(
             self.model, adapter_name=adapter_name, inference_mode=inference_mode, layer_cls=self.tuner_layer_cls
         )
+        self._set_shared_base_bias_trainability(self.model, adapter_name, inference_mode=inference_mode)
         self.active_adapter = adapter_name
 
     @staticmethod

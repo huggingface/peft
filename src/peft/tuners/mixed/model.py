@@ -174,21 +174,12 @@ class MixedModel(BaseTuner):
             if not any(prefix in n for prefix in PREFIXES):
                 p.requires_grad = False
 
-        for active_adapter in self.active_adapters:
-            bias = getattr(self.peft_config[active_adapter], "bias", "none")
-            if bias == "none":
-                continue
-
-            if bias == "all":
-                for n, p in model.named_parameters():
-                    if "bias" in n:
-                        p.requires_grad = True
-            elif bias.endswith("_only"):  # e.g. "lora_only" or "oft_only"
-                for m in model.modules():
-                    if isinstance(m, Layers) and hasattr(m, "bias") and m.bias is not None:
-                        m.bias.requires_grad = True
-            else:
-                raise ValueError(f"Requested bias: {bias}, is not implemented.")
+        inference_mode = any(
+            getattr(self.peft_config[adapter_name], "inference_mode", False)
+            for adapter_name in self.active_adapters
+            if adapter_name in self.peft_config
+        )
+        self._set_shared_base_bias_trainability(model, self.active_adapters, inference_mode=inference_mode)
 
     @staticmethod
     def _create_new_module(config, adapter_name, target, **kwargs):
@@ -225,6 +216,7 @@ class MixedModel(BaseTuner):
                     warnings.warn("Adapter cannot be set when the model is merged. Unmerging the model first.")
                     module.unmerge()
                 module.set_adapter(adapter_name, inference_mode=inference_mode)
+        self._set_shared_base_bias_trainability(self.model, adapter_name, inference_mode=inference_mode)
         self.active_adapter = adapter_name
 
     @staticmethod

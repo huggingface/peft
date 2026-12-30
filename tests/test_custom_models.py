@@ -8573,6 +8573,90 @@ class TestRequiresGrad:
                 f"requires_grad changed from {val_before} to {val_after} on {key} for {test_name}"
             )
 
+    def test_set_adapter_syncs_shared_base_bias_trainability(self):
+        # Regression test for #4402: switching adapters must update the trainability of shared base-model biases
+        # according to the newly active adapter's bias config.
+        lora_a = "base_model.model.lin0.lora_A.{adapter}.weight"
+        lora_b = "base_model.model.lin0.lora_B.{adapter}.weight"
+        lora_a1 = "base_model.model.lin1.lora_A.{adapter}.weight"
+        lora_b1 = "base_model.model.lin1.lora_B.{adapter}.weight"
+        bias0 = "base_model.model.lin0.base_layer.bias"
+        bias1 = "base_model.model.lin1.base_layer.bias"
+
+        # A bias="none" adapter should freeze the shared base biases when it becomes active.
+        model = get_peft_model(MLP(), LoraConfig(target_modules=["lin0", "lin1"], init_lora_weights=False, bias="all"))
+        model.add_adapter("b", LoraConfig(target_modules=["lin0", "lin1"], init_lora_weights=False, bias="none"))
+        assert model.base_model.model.lin0.base_layer.bias.requires_grad
+        model.set_adapter("b")
+        self.check_requires_grad(
+            model,
+            lora_a.format(adapter="b"),
+            lora_b.format(adapter="b"),
+            lora_a1.format(adapter="b"),
+            lora_b1.format(adapter="b"),
+        )
+
+        # A bias="none" adapter must not update the shared base biases during training.
+        before = {name: param.detach().clone() for name, param in model.named_parameters() if name in (bias0, bias1)}
+        opt = torch.optim.SGD([p for p in model.parameters() if p.requires_grad], lr=0.1)
+        model(torch.randn(2, 10)).sum().backward()
+        opt.step()
+        for name, value in before.items():
+            assert torch.equal(value, model.get_parameter(name)), f"{name} was updated by a bias='none' adapter"
+
+        # A bias="all" adapter should make the shared base biases trainable when it becomes active.
+        model = get_peft_model(
+            MLP(), LoraConfig(target_modules=["lin0", "lin1"], init_lora_weights=False, bias="none")
+        )
+        model.add_adapter("b", LoraConfig(target_modules=["lin0", "lin1"], init_lora_weights=False, bias="all"))
+        assert not model.base_model.model.lin0.base_layer.bias.requires_grad
+        model.set_adapter("b")
+        self.check_requires_grad(
+            model,
+            lora_a.format(adapter="b"),
+            lora_b.format(adapter="b"),
+            lora_a1.format(adapter="b"),
+            lora_b1.format(adapter="b"),
+            bias0,
+            bias1,
+        )
+
+        # inference_mode=True freezes both adapter and shared base-bias parameters; switching back restores them.
+        model.set_adapter("b", inference_mode=True)
+        self.check_requires_grad(model)
+        model.set_adapter("b", inference_mode=False)
+        self.check_requires_grad(
+            model,
+            lora_a.format(adapter="b"),
+            lora_b.format(adapter="b"),
+            lora_a1.format(adapter="b"),
+            lora_b1.format(adapter="b"),
+            bias0,
+            bias1,
+        )
+
+    def test_initial_injection_with_bias_and_inference_mode_freezes_shared_base_bias(self):
+        # Regression test for #4402: an adapter injected with inference_mode=True and bias="all" must not leave
+        # shared base-model biases trainable.
+        model = get_peft_model(
+            MLP(),
+            LoraConfig(target_modules=["lin0"], init_lora_weights=False, bias="all", inference_mode=True),
+        )
+        self.check_requires_grad(model)
+
+    def test_lora_only_bias_only_enables_targeted_base_bias(self):
+        # bias="<method>_only" should enable only the shared base biases of targeted layers.
+        model = get_peft_model(
+            MLP(),
+            LoraConfig(target_modules=["lin0"], init_lora_weights=False, bias="lora_only"),
+        )
+        self.check_requires_grad(
+            model,
+            "base_model.model.lin0.lora_A.default.weight",
+            "base_model.model.lin0.lora_B.default.weight",
+            "base_model.model.lin0.base_layer.bias",
+        )
+
 
 # this is for PEFT methods that support mixed adapter batches.
 MIXED_ADAPTER_TEST_CASES = [
