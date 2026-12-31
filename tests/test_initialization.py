@@ -1900,6 +1900,8 @@ class TestLoraInitialization:
         "extra_kwargs",
         [
             {"use_dora": True},
+            {"bayesian_lora_config": BayesianLoraConfig()},  # see #4392
+            {"bayesian_lora_config": {}},  # see #4392
             {"init_lora_weights": "eva"},
             {"init_lora_weights": "gaussian"},
             {"init_lora_weights": "loftq", "loftq_config": LoftQConfig()},

@@ -1386,6 +1386,10 @@ class LoraConfig(PeftConfig):
                 )
             if self.use_dora:
                 raise ValueError("The argument lora_bias=True is not supported for DoRA, please pass use_dora=False")
+            if self.bayesian_lora_config is not None:
+                raise ValueError(
+                    "The argument lora_bias=True is not supported for Bayesian-LoRA, please pass lora_bias=False"
+                )
 
         if self.alora_invocation_tokens is not None and self.task_type != "CAUSAL_LM":
             warnings.warn("aLoRA is currently only supported for CAUSAL_LM task.")
