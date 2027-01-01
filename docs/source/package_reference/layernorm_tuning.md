@@ -27,23 +27,20 @@ The abstract from the paper is:
 
 ## Usage
 
-For the task of sequence classification, one can initialize the LN Tuning config as follows. BERT has no entry in PEFT's LN Tuning target-module mapping, so `target_modules` must be set explicitly:
+For a simple example, load a base model without a task-specific head and initialize the LN Tuning config as follows. BERT has no entry in PEFT's LN Tuning target-module mapping, so `target_modules` must be set explicitly:
 
 ```py
-from transformers import AutoModelForSequenceClassification
-from peft import LNTuningConfig, TaskType, get_peft_model
+from transformers import AutoModel
+from peft import LNTuningConfig, get_peft_model
 
-model = AutoModelForSequenceClassification.from_pretrained(
-    "google-bert/bert-base-uncased",
-    num_labels=2,
-)
-peft_config = LNTuningConfig(
-    task_type=TaskType.SEQ_CLS,
-    target_modules=["LayerNorm"],
-)
+model = AutoModel.from_pretrained("google-bert/bert-base-uncased")
+peft_config = LNTuningConfig(target_modules=["LayerNorm"])
 model = get_peft_model(model, peft_config)
 model.print_trainable_parameters()
+model.print_healthcheck()
 ```
+
+Using a base model keeps the example honest: there is no classifier head to leave untrained, and `print_healthcheck()` shows which layers were wrapped and how many parameters are trainable.
 
 ### When to use LayerNorm Tuning
 
